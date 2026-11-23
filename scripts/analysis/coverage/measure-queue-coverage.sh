@@ -17,6 +17,8 @@ LINE_COVERAGE_HTML=${COVERAGE_CSV%.csv}_html
 SESSIONS_PER_SAMPLE=$3
 COVERAGE_REPLAY_ENV=${COVERAGE_REPLAY_ENV:-$WORKDIR/coverage-replay.env}
 DRIVER_PYTHON=${DRIVER_PYTHON:-/home/ubuntu/driver/bin/python}
+SUT_LD_PRELOAD=${LD_PRELOAD:-}
+unset LD_PRELOAD
 
 source "$COVERAGE_REPLAY_ENV"
 GCOV_ROOT=$(eval echo "$GCOV_ROOT")
@@ -43,7 +45,11 @@ if [ -d "${QUEUE%/}-side-messages" ]; then
   DRIVER_OPTIONS+=(--side-party-spec "$SIDE_PARTY_SPEC")
   DRIVER_PYTHON=${SIDE_PARTY_PYTHON:-/home/ubuntu/fandango/bin/python}
 fi
-"$DRIVER_PYTHON" -m fandango_driver replay "${DRIVER_OPTIONS[@]}" -- sh -c "exec $SUT"
+SUT_COMMAND=(sh -c "exec $SUT")
+if [ -n "$SUT_LD_PRELOAD" ]; then
+  SUT_COMMAND=(env "LD_PRELOAD=$SUT_LD_PRELOAD" "${SUT_COMMAND[@]}")
+fi
+"$DRIVER_PYTHON" -m fandango_driver replay "${DRIVER_OPTIONS[@]}" -- "${SUT_COMMAND[@]}"
 cp "$DRIVER_OUT/cov_over_time.csv" "$COVERAGE_CSV"
 gcovr -r "$GCOV_ROOT" --json -o "$LINE_COVERAGE_JSON"
 MISSING_SOURCE_FILTERS=()
