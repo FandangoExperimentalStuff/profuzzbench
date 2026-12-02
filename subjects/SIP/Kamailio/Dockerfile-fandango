@@ -16,6 +16,9 @@ COPY --from=fandango-workspace --exclude=**/__pycache__ --exclude=.pytest_cache 
 RUN cd /home/ubuntu/fandango-workspace && \
     uv sync --frozen --no-dev --python 3.11 --package fandango-driver --no-editable
 
+# Replace the coverage script of the base image with the current one, which replays Fandango's session trees
+COPY --from=fandango-workspace --chown=ubuntu:ubuntu profuzzbench/scripts/analysis/coverage/measure-queue-coverage.sh ${WORKDIR}/measure-queue-coverage
+
 # Replace the run script of the base image with its Fandango version
 COPY --chown=ubuntu:ubuntu fandango-run.sh ${WORKDIR}/run
 
