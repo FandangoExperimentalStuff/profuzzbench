@@ -54,9 +54,9 @@ done
 export DRIVER_PYTHON
 EXTRACTED=$(mktemp -d)
 tar -xzf /opt/archive.tar.gz -C "$EXTRACTED" --wildcards "*/replayable-queue/*" "*/fuzzer_stats"
-tar -xzf /opt/archive.tar.gz -C "$EXTRACTED" --wildcards "*/replayable-queue-side-messages/*" 2>/dev/null || true
+tar -xzf /opt/archive.tar.gz -C "$EXTRACTED" --wildcards "*/replayable-queue-trees/*" 2>/dev/null || true
 QUEUE=$(find "$EXTRACTED" -type d -name replayable-queue | head -1)
-if [ -d "$QUEUE-side-messages" ]; then
+if [ -d "$QUEUE-trees" ]; then
   export SIDE_PARTY_SPEC=$(ls /opt/fan-specs/*.fan | head -1)
 fi
 COVERAGE_FILE=cov_over_time.csv
