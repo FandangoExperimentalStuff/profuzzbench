@@ -1,6 +1,14 @@
 # syntax=docker/dockerfile:1-labs
 FROM bftpd
 
+COPY --chown=ubuntu:ubuntu fuzzing-fandango.patch gcov-fandango.patch ${WORKDIR}/
+USER ubuntu
+RUN cd ${WORKDIR} && rm -rf bftpd bftpd-gcov && \
+    tar -zxf bftpd-5.7.tar.gz && cd bftpd && patch -p1 < ${WORKDIR}/fuzzing-fandango.patch && \
+    AFL_USE_ASAN=1 CC=afl-clang-fast make clean all $MAKE_OPT && \
+    mkdir ${WORKDIR}/bftpd-gcov && tar -zxf ${WORKDIR}/bftpd-5.7.tar.gz -C ${WORKDIR}/bftpd-gcov --strip-components=1 && \
+    cd ${WORKDIR}/bftpd-gcov && patch -p1 < ${WORKDIR}/gcov-fandango.patch && make $MAKE_OPT
+USER root
 # Set up Fandango in a Python 3.11 venv with the versions locked in uv.lock of the uv workspace
 COPY --from=ghcr.io/astral-sh/uv:0.13.0 /uv /uvx /bin/
 COPY --from=fandango-workspace --chown=ubuntu:ubuntu pyproject.toml uv.lock /home/ubuntu/fandango-workspace/
