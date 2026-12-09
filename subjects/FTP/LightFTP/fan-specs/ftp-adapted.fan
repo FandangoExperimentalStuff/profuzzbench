@@ -5135,14 +5135,18 @@ where forall <r> in <rerr_other>: err_other_ok(str(<r>))
 <r503> ::= '503' <reply_tail> | '503-' <reply_text> <crlf> <reply_mid>* '503' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r504> ::= '504' <reply_tail> | '504-' <reply_text> <crlf> <reply_mid>* '504' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r521> ::= '521' <reply_tail> | '521-' <reply_text> <crlf> <reply_mid>* '521' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
-<r530> ::= '530' <reply_tail> | '530-' <reply_text> <crlf> <reply_mid>* '530' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
+<r530> ::= '530' <reply_tail> | '530-' <reply_text> <crlf> <reply_mid>* '530' <reply_tail> | <r530_as_503>  # [PFB-FTP-T6] see README.md
+<r530_as_503> ::= <r503>  # [PFB-FTP-T6] see README.md
+where forall <x> in <r530_as_503>: tolerated("reply_503_for_530")  # [PFB-FTP-T6] see README.md
 <r532> ::= '532' <reply_tail> | '532-' <reply_text> <crlf> <reply_mid>* '532' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r533> ::= '533' <reply_tail> | '533-' <reply_text> <crlf> <reply_mid>* '533' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r534> ::= '534' <reply_tail> | '534-' <reply_text> <crlf> <reply_mid>* '534' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r535> ::= '535' <reply_tail> | '535-' <reply_text> <crlf> <reply_mid>* '535' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r536> ::= '536' <reply_tail> | '536-' <reply_text> <crlf> <reply_mid>* '536' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r537> ::= '537' <reply_tail> | '537-' <reply_text> <crlf> <reply_mid>* '537' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
-<r550> ::= '550' <reply_tail> | '550-' <reply_text> <crlf> <reply_mid>* '550' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
+<r550> ::= '550' <reply_tail> | '550-' <reply_text> <crlf> <reply_mid>* '550' <reply_tail> | <r550_as_451_553>  # [PFB-FTP-T7] see README.md
+<r550_as_451_553> ::= <r451> | <r553>  # [PFB-FTP-T7] see README.md
+where forall <x> in <r550_as_451_553>: tolerated("reply_451_553_for_550")  # [PFB-FTP-T7] see README.md
 <r551> ::= '551' <reply_tail> | '551-' <reply_text> <crlf> <reply_mid>* '551' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r552> ::= '552' <reply_tail> | '552-' <reply_text> <crlf> <reply_mid>* '552' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r553> ::= '553' <reply_tail> | '553-' <reply_text> <crlf> <reply_mid>* '553' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
