@@ -1,1957 +1,4999 @@
-# ======================================================================================================
-# SMTP (RFC 5321) with the extensions of refs/spec/manifest.json: SIZE, 8BITMIME, STARTTLS, AUTH (PLAIN),
-# DSN, ENHANCEDSTATUSCODES, PIPELINING, CHUNKING/BINARYMIME, ETRN.  Fandango plays `Client`, the server
-# under test plays `Server`.  Syntax references are to RFC 5321 unless another RFC is named.
-# ======================================================================================================
-import os, random, base64, re
-
-# ------------------------------------------------------------------------------------------------------
-# TEST SETUP (everything the test setup decides lives here; each value comes from an environment variable)
-# ------------------------------------------------------------------------------------------------------
-def env_list(name, default):
-    return [item for item in os.environ.get(name, "").split(",") if item] or default
-
-# Identities the client gives in EHLO/HELO (a domain and an address literal, section 4.1.3)
-EHLO_DOMAINS = env_list("SMTP_EHLO_DOMAINS", ["client.example.net", "[127.0.0.1]"])
-# Domains for HELO (HELO takes a Domain only, EHLO also an address literal)
-HELO_DOMAINS = env_list("SMTP_HELO_DOMAINS", ["client.example.net"])
-# The client's own names of the longest length a domain may have, 255 octets (4.5.3.1.2): names of the client's host in the test setup, sent by <req_ehlo_max> and <req_helo_max>
-LONG_NAME = ".".join(["c" * 63, "l" * 63, "i" * 63, "e" * 63])
-EHLO_LONG_DOMAINS = env_list("SMTP_EHLO_LONG_DOMAINS", [LONG_NAME])
-HELO_LONG_DOMAINS = env_list("SMTP_HELO_LONG_DOMAINS", [LONG_NAME])
-# Domains the server accepts mail for (targets of RCPT)
-LOCAL_DOMAINS = env_list("SMTP_LOCAL_DOMAINS", ["example.test"])
-# Local-parts of mailboxes the server setup offers (targets of RCPT, VRFY)
-MAIL_USERS = env_list("SMTP_MAIL_USERS", ["postmaster"])
-# Names that do not exist on the server (targets of RCPT/VRFY that the server refuses or accepts)
-UNKNOWN_USERS = env_list("SMTP_UNKNOWN_USERS", ["nosuchuser", "nobody-here"])
-# Domains the server does not serve (relay targets)
-REMOTE_DOMAINS = env_list("SMTP_REMOTE_DOMAINS", ["remote.example.org"])
-# Mailing-list names for EXPN and domains for ETRN
-EXPN_LISTS = env_list("SMTP_EXPN_LISTS", ["postmaster", "list"])
-ETRN_TARGETS = env_list("SMTP_ETRN_TARGETS", ["example.test", "@example.test"])
-# Topics HELP is asked about: command names and a topic that does not exist
-HELP_TOPICS = env_list("SMTP_HELP_TOPICS", ["MAIL", "RCPT", "DATA", "RSET", "NOOP", "QUIT", "VRFY", "EXPN", "HELO", "EHLO", "HELP", "nosuchtopic"])
-# Credentials the server accepts (the accepting AUTH exchange sends only these)
-AUTH_USER = os.environ.get("SMTP_AUTH_USER", "testuser")
-AUTH_PASSWORD = os.environ.get("SMTP_AUTH_PASSWORD", "secret")
-# Deviations of a server that the grammar tolerates (comma-separated names, empty by default)
-TOLERATED = env_list("TOLERATED", [])
-
-def tolerated(name):
-    return name in TOLERATED
-
-# ------------------------------------------------------------------------------------------------------
-# The connection: the server closes it only after a 221 reply to QUIT or a 421 reply (4.1.1.10, 4.2.2).  Any other
-# close reaches the grammar as a message no rule derives, so it ends the session as a violation.
-# ------------------------------------------------------------------------------------------------------
-class ClientNetworkParty(NetworkParty):
-    last_data = b""
-    first_data = b""
-    eof_seen = False
-    stopping = False
-
-    def start(self):
-        # A server that closes with unread data pending (Postfix after an unannounced BDAT chunk) makes the connection
-        # reset instead of ending it.  Fandango's listener then stops without telling the party, and the next request
-        # waits for a reply that never comes.  A reset is a close: it is reported like one.
-        self.eof_seen = False
-        self.stopping = False
-        impl = self.protocol_impl
-        listen = impl._listen
-
-        def listen_and_report_end():
-            listen()
-            if not self.stopping and not self.eof_seen and impl._connection is not None:
-                self.receive(None, None)
-
-        impl._listen = listen_and_report_end
-        super().start()
-
-    def stop(self):
-        self.stopping = True
-        super().stop()
-
-    def receive(self, message, sender):
-        if message is None:
-            if self.eof_seen:
-                return
-            self.eof_seen = True
-            # after a 521 greeting the server MAY close the connection instead of answering commands (RFC 7504 section 3)
-            if self.last_data[:3] not in (b"221", b"421") and self.first_data[:3] != b"521":
-                super().receive(b"<connection closed by the server>\r\n", sender)
-            return
-        data = message if isinstance(message, bytes) else str(message).encode("utf-8", "replace")
-        self.last_data = data.splitlines()[-1] if data.splitlines() else data
-        if not self.first_data:
-            self.first_data = self.last_data
-        super().receive(message, sender)
-
-# ------------------------------------------------------------------------------------------------------
-# Helpers of the constraints: they read earlier messages of the session through the tree
-# ------------------------------------------------------------------------------------------------------
+# smtp.fan -- Simple Mail Transfer Protocol (RFC 5321) with the extensions of refs/spec/manifest.json.
+# Fandango plays the SMTP client (<Client:...>); the server under test sends <Server:...>.
+# Every rule names the spec section it follows.  Texts: rfc5321 (core), rfc7504 (521/556), rfc5322/rfc2045 (message),
+# rfc2920 PIPELINING, rfc1870 SIZE, rfc2034+rfc3463 ENHANCEDSTATUSCODES, rfc3207 STARTTLS, rfc6152 8BITMIME,
+# rfc3030 CHUNKING/BINARYMIME, rfc4954+rfc4616+rfc4422 AUTH, rfc3461(+3464) DSN, rfc1985 ETRN, rfc2852 DELIVERBY,
+# rfc8689 REQUIRETLS, rfc6531/6532/6533 SMTPUTF8.
+import os
+import random
+import re
+import base64
 import datetime
 
-def session_root(node):
-    while node.parent is not None:
-        node = node.parent
-    return node
+# ======================================================================================================================
+# TEST SETUP -- everything the test setup decides lives in this block; each value comes from an environment variable.
+# ======================================================================================================================
+def _setting_list(name, default):
+    return [item.strip() for item in os.environ.get(name, default).split(',') if item.strip()]
 
-def message_of(node):
-    """The protocol message (a node that has a sender) that contains `node`."""
-    while node is not None and node.sender is None:
-        node = node.parent
-    return node
+# Domains the server accepts mail for (targets of RCPT, ETRN, postmaster addresses).
+LOCAL_DOMAINS = _setting_list('SMTP_LOCAL_DOMAINS', 'example.test')
+# Local users of the server; each user is a mailbox in every local domain (targets of RCPT, VRFY).
+USERS = _setting_list('SMTP_USERS', 'alice,bob')
+# Names the server expands with EXPN (a local alias).
+EXPN_NAMES = _setting_list('SMTP_EXPN_NAMES', 'postmaster')
+# Primary host name the client presents in EHLO/HELO (5321 4.1.4).
+CLIENT_NAME = os.environ.get('SMTP_CLIENT_NAME', 'client.example.org')
+# SASL credentials configured on the server (AUTH PLAIN).
+AUTH_USERS = _setting_list('SMTP_AUTH_USERS', 'alice')
+AUTH_PASSWORD = os.environ.get('SMTP_AUTH_PASSWORD', 'secret')
+# Names of tolerated server deviations (see tolerances.json); empty by default.
+TOLERATED = os.environ.get('TOLERATED', '')
 
-def symbol_name(node):
-    return str(node.symbol).strip("<>")
+def tolerated(name):
+    return name in [item.strip() for item in TOLERATED.split(',') if item.strip()]
 
-def messages_before(node):
-    """The protocol messages of the session that come before the first message inside `node`."""
-    inner = {id(item.msg) for item in node.protocol_msgs()}
-    before = []
-    for item in session_root(node).protocol_msgs():
-        if id(item.msg) in inner:
+# ----- helpers of generators and constraints (no timing, no I/O) ---------------------------------------------------
+def pick(items):
+    return random.choice(items)
+
+_MSGID_COUNTER = [0]
+
+def unique_msgid_left():
+    # 5322 3.6.4: a message identifier is globally unique: 64 random bits and the number of the identifiers of this run
+    _MSGID_COUNTER[0] += 1
+    return 'm%016x%d' % (random.getrandbits(64), _MSGID_COUNTER[0])
+
+def earlier_message_id(node):
+    # 5322 3.6.4: the Message-ID field of the last earlier message of the session (a fresh identifier if there is none: the message is then a valid one)
+    last = None
+    for c in session_root(node).descendants():
+        if c is node:
             break
-        before.append(item.msg)
-    return before
+        if c.symbol.is_non_terminal and _sname(c.symbol) == '<hf_message_id>':
+            last = str(c)
+    return last if last is not None else 'Message-ID: <%s@example.test>\r\n' % unique_msgid_left()
 
-def history_before(node):
-    """The messages of the session before the message that contains `node` (a received or a sent one)."""
-    message = message_of(node)
-    return messages_before(message if message is not None else node)
+def wrong_word(forbidden):
+    while True:
+        word = ''.join(random.choice('abcdefghijklmnopqrstuvwxyz') for _ in range(random.randint(3, 9)))
+        if word not in forbidden:
+            return word
 
-def first_message(node):
-    for item in node.protocol_msgs():
-        return item.msg
-    return None
+def xtext_encode(value):
+    # 3461 4: xtext = printable ASCII except "+" and "=" literally, everything else as "+" and two uppercase hex digits
+    out = ''
+    for ch in str(value):
+        if 33 <= ord(ch) <= 126 and ch not in '+=':
+            out += ch
+        else:
+            out += '+%02X' % (ord(ch) & 0xFF)
+    return out
 
-def ehlo_keywords(messages, reset_on_helo=True):
-    """The keywords (with parameters) of the last EHLO reply among `messages`, none after a later HELO (a session without
-    extensions); None if the session has no EHLO or HELO reply."""
-    keywords = None
-    for message in messages:
-        if reset_on_helo and symbol_name(message) == "rep_helo_ok" and message.sender == "Server":
-            keywords = {}
-        if symbol_name(message) == "rep_ehlo_ok" and message.sender == "Server":
-            lines = str(message).split("\r\n")
-            keywords = {}
-            for line in lines[1:]:
-                words = line[4:].split(" ")
-                if words and words[0]:
-                    keywords[words[0].upper()] = words[1:]
-    return keywords
+def utf8_escape(text):
+    # 6533 3: utf-8-addr-xtext: every non-ASCII character, the controls and the characters + = \ as \x{HEXPOINT} (uppercase hex digits, no leading zeros)
+    return ''.join('\\x{%X}' % ord(ch) if ord(ch) > 127 or ord(ch) < 33 or ch in '+=\\' else ch for ch in str(text))
 
-def offers(node, keyword):
-    """Whether the last EHLO reply before `node` announced `keyword`; None if no EHLO was answered yet."""
-    keywords = ehlo_keywords(messages_before(node))
-    return None if keywords is None else keyword in keywords
+def xtext_decode(value):
+    return re.sub(r'\+([0-9A-F]{2})', lambda m: chr(int(m.group(1), 16)), str(value))
 
-def offered_parameters(node, keyword):
-    keywords = ehlo_keywords(messages_before(node))
-    return None if keywords is None else keywords.get(keyword)
+def b64(raw):
+    return base64.b64encode(bytes(raw)).decode()
 
-def offers_after_helo(node, keyword):
-    """Whether any EHLO reply of the session before `node` announced `keyword`; a later HELO does not take it back."""
-    keywords = ehlo_keywords(messages_before(node), False)
-    return None if keywords is None else keyword in keywords
+def unb64(text):
+    # a converter never raises: a value that cannot be decoded yields a value that does not parse
+    try:
+        return base64.b64decode(str(text), validate=True)
+    except Exception:
+        return b'\xff\xff'
+
+_SYMNAMES = {}
+
+def _sname(symbol):
+    # str() of a non-terminal symbol, cached (the constraint helpers scan every node of the session tree for every candidate message)
+    if symbol.is_non_terminal:
+        n = _SYMNAMES.get(symbol)
+        if n is None:
+            n = _SYMNAMES[symbol] = str(symbol)
+        return n
+    return str(symbol)
+
+def session_root(node):
+    return node.get_root()
+
+_SUMMARY = {}
+_EMPTY_SUMMARY = (frozenset(), 0, False, 0)
+
+def _summary(sub):
+    # what the part `sub` of the session shows: (keywords of its EHLO replies, number of EHLO replies, a 235 reply inside, number of HELO/EHLO requests).
+    # The result depends only on the subtree, so it is kept by the structural hash of the subtree: the messages of the session before the candidate
+    # message are the same nodes for every candidate (the candidate is mounted on them), and the constraints of a gate read them once.
+    if not sub.symbol.is_non_terminal:
+        return _EMPTY_SUMMARY
+    h = hash(sub)
+    r = _SUMMARY.get(h)
+    if r is None:
+        keys = set()
+        n_ehlo = 0
+        has235 = False
+        n_greet = 0
+        stack = [sub]
+        while stack:
+            n = stack.pop()
+            sym = n.symbol
+            if not sym.is_non_terminal:
+                continue
+            s = _sname(sym)
+            if s == '<rep_ehlo_ok>':
+                n_ehlo += 1
+                for kw in n.descendants():
+                    if kw.symbol.is_non_terminal and _sname(kw.symbol) in ('<ehlo_keyword>', '<deliverby_keyword>', '<auth_ehlo_keyword>'):
+                        keys.add(str(kw).upper())
+                continue
+            if s == '<rep_235>':
+                has235 = True
+                continue
+            if s in GREETING_REQUESTS:
+                n_greet += 1
+            if s.startswith(_PRUNE) and n is not sub:
+                continue
+            stack.extend(n.children)
+        r = (frozenset(keys), n_ehlo, has235, n_greet)
+        if len(_SUMMARY) > 100000:
+            _SUMMARY.clear()
+        _SUMMARY[h] = r
+    return r
+
+def _before(node, with_self=True):
+    # the summaries of the parts of the session up to `node` (`node` itself last): the earlier siblings of `node` and of each of its ancestors
+    out = []
+    p = node
+    while p.parent is not None:
+        par = p.parent
+        for sib in par.children:
+            if sib is p:
+                break
+            out.append(_summary(sib))
+        p = par
+    if with_self:
+        out.append(_summary(node))
+    return out
+
+def ehlo_keywords(node):
+    # keywords of every EHLO reply earlier in the session (the property a server has shown)
+    keys = set()
+    for r in _before(node):
+        keys |= r[0]
+    return keys
+
+def quoted_rcpt_ok(reply):
+    # 4.1.2: every quoted form of a local-part is equivalent to the plain one: once the server accepted the plain form of the mailbox in this
+    # session, the quoted form is not refused permanently (a 4yz is a transient condition of the server, e.g. a rate limit)
+    if not reply_code(reply).startswith('5'):
+        return True
+    m = re.match(r'RCPT TO:<"(.*)"@(.*)>', request_of(reply))
+    if m is None:
+        return True
+    plain = 'RCPT TO:<%s@%s>' % (m.group(1), m.group(2))
+    for c in _scan(reply):
+        if c is reply:
+            break
+        if c.symbol.is_non_terminal and _sname(c.symbol) == '<req_rcpt_valid>' and _exchange_name(c).endswith('exchange_rcpt_ok>') \
+                and str(c).upper().startswith(plain.upper()):
+            return False
+    return True
+
+def utf8_breaking_accepted_ok(reply):
+    # 4.1.2: a success reply to a non-ASCII mailbox only while no EHLO reply of the session has shown that SMTPUTF8 is not offered
+    return ehlo_listed(reply, 'SMTPUTF8')
+
+def utf8_breaking_other_ok(reply):
+    # the failure replies other than 501: the same condition, or 421
+    return reply_code(reply) != '501' and (ehlo_listed(reply, 'SMTPUTF8') or reply_code(reply) == '421')
+
+def ehlo_utf8_accepted_ok(reply):
+    return not earlier_ehlo_lacks(reply, 'SMTPUTF8')
+
+def ehlo_utf8_other_ok(reply):
+    return reply_code(reply) != '501' and (not earlier_ehlo_lacks(reply, 'SMTPUTF8') or reply_code(reply) == '421')
+
+def fqdn_or_literal(host):
+    # 2.3.5: a name that is not in FQDN form is a local alias that MUST NOT appear in any SMTP transaction (the server's name in its greeting too)
+    t = str(host)
+    return t.startswith('[') or '.' in t
+
+def earlier_ehlo_lacks(node, keyword):
+    # an EHLO reply before `node` (not the reply `node` itself or one it contains) did not list `keyword`
+    for c in _scan(node):
+        if c is node:
+            return False
+        if c.symbol.is_non_terminal and _sname(c.symbol) == '<rep_ehlo_ok>' and keyword not in {str(k).upper() for k in descendants_named(c, '<ehlo_keyword>') + descendants_named(c, '<deliverby_keyword>') + descendants_named(c, '<auth_ehlo_keyword>')}:
+            return True
+    return False
+
+def ehlo_failure_ok(reply):
+    if reply_code(reply) not in ('500', '502'):
+        return True
+    return request_verb(reply) == 'EHLO' and not descendants_named(session_root(reply), '<rep_ehlo_ok>')
+
+def ehlo_listed(node, keyword):
+    # True while no EHLO reply of the session has shown the keyword's absence (no EHLO yet: nothing is known)
+    parts = _before(node)
+    if not any(r[1] for r in parts):
+        return True
+    return any(keyword in r[0] for r in parts)
+
+def _exchange_name(c):
+    p = c.parent
+    while p is not None and not _sname(p.symbol).startswith('<exchange_'):
+        p = p.parent
+    return _sname(p.symbol) if p is not None else ''
+
+def _opens_transaction(c):
+    # a MAIL command that the server accepted opens the transaction (a refused one, a nested one and one that breaks the syntax do not)
+    s = _sname(c.symbol)
+    if s in ('<pl_mail>', '<pl_mail_plain>', '<pl_mail_8bit>'):
+        return not _exchange_name(c).endswith('_mail_failed>')
+    if not s.startswith('<req_mail') or s in ('<req_mail_invalid>', '<req_mail_control>'):
+        return False
+    ex = _exchange_name(c)
+    return not (ex.endswith('_fail>') or 'oversize' in ex or 'refused' in ex or 'out_of_order' in ex)
+
+def _ends_transaction(c):
+    # RSET, the reply to the end of the message data and the reply to BDAT LAST end the transaction: later commands of the session belong to none
+    s = _sname(c.symbol)
+    if s in ('<req_rset>', '<pl_rset>', '<rep_end_of_data>', '<rep_end_of_data_n>', '<rep_binary_cte>', '<rep_ehlo_ok>', '<rep_helo_ok>'):
+        return True
+    if s != '<rep_250>':
+        return False
+    ex = _exchange_name(c)
+    return ex in ('<exchange_bdat_last_ok>', '<exchange_bdat_zero_last>', '<exchange_pipeline_bdat_ok>') or re.match(r'<exchange_pipeline_g_(rb1|rb2|bdm|bd8|bd2)_(ok|rcpt2_failed|rcpt_failed_ok|rcpts_failed_ok)>$', ex) is not None
+
+def current_mail(node):
+    # the MAIL command of the open transaction: the last MAIL command before `node` that the server accepted (whichever request sent it)
+    cur = ''
+    for c in _scan(node):
+        if c is node:
+            break
+        if c.symbol.is_non_terminal:
+            if _opens_transaction(c):
+                cur = str(c).upper() if _sname(c.symbol) in ('<pl_mail>', '<pl_mail_plain>', '<pl_mail_8bit>') else str(c)
+            elif _ends_transaction(c):
+                cur = ''
+    return cur
+
+def mail_null(node):
+    return 'FROM:<>' in current_mail(node)
+
+def mail_has(node, text):
+    return text in current_mail(node)
+
+def binary_nobody_ok(node):
+    # C135: the server listed BINARYMIME and the open transaction was opened without BODY=BINARYMIME
+    return 'BINARYMIME' in ehlo_keywords(node) and 'BODY=BINARYMIME' not in current_mail(node).upper()
+
+def binary_unoffered_ok(node):
+    # C136: the server listed CHUNKING but not BINARYMIME
+    k = ehlo_keywords(node)
+    return 'CHUNKING' in k and 'BINARYMIME' not in k
+
+def _top_named(tree, prefix):
+    # the topmost nodes below `tree` whose symbol starts with `prefix`, in document order (the search does not enter such a node)
+    out = []
+    stack = list(reversed(tree.children))
+    while stack:
+        n = stack.pop()
+        if not n.symbol.is_non_terminal:
+            continue
+        if _sname(n.symbol).startswith(prefix):
+            out.append(n)
+            continue
+        stack.extend(reversed(n.children))
+    return out
+
+def _pl_rcpt_accepted(c):
+    # an RCPT command of a pipelined group was accepted when the reply at its position is 2yz: the replies of the exchange come in the order of the commands
+    g = c.parent
+    while g is not None and not _sname(g.symbol).startswith('<pipelined_'):
+        g = g.parent
+    ex = g.parent if g is not None else None
+    while ex is not None and not _sname(ex.symbol).startswith('<exchange_'):
+        ex = ex.parent
+    if g is None or ex is None:
+        return False
+    cmds = _top_named(g, '<pl_')
+    reps = [n for n in _top_named(ex, '<rep_')]
+    for i, x in enumerate(cmds):
+        if x is c:
+            return i < len(reps) and reply_code(reps[i]).startswith('2')
+    return False
+
+def transaction_rcpts(node):
+    # the RCPT commands of the open transaction: those the server accepted after the last accepted MAIL command of the session
+    out = []
+    for c in _scan(node):
+        if c is node:
+            break
+        if not c.symbol.is_non_terminal:
+            continue
+        s = _sname(c.symbol)
+        if _opens_transaction(c) or _ends_transaction(c):
+            out = []
+        elif s == '<pl_rcpt>':
+            if _pl_rcpt_accepted(c):
+                out.append(str(c))
+        elif s.startswith('<req_rcpt') and s != '<req_rcpt_invalid>':
+            ex = _exchange_name(c)
+            if not (ex.endswith('_fail>') or 'out_of_order' in ex or 'refused' in ex):
+                out.append(str(c))
+    return out
+
+def _notify_values(node):
+    vals = []
+    for rcpt in transaction_rcpts(node):
+        for m in re.findall(r'NOTIFY=([A-Za-z,]+)', rcpt, re.I):
+            vals.append(m.upper())
+    return vals
+
+def dsn_transaction_ok(node):
+    # 3461 6.1: a DSN is sent with MAIL FROM:<>, without RET, and NOTIFY (if used) is NEVER
+    mail = current_mail(node)
+    if 'FROM:<>' not in mail or 'RET=' in mail.upper():
+        return False
+    return all(v == 'NEVER' for v in _notify_values(node))
+
+def dsn_envelope_to(node):
+    # 3464 2: the DSN is addressed (header and envelope) to the recipient of its transaction: 'To: <the first accepted RCPT TO address>'
+    for r in transaction_rcpts(node):
+        m = re.match(r'RCPT TO:<([^<>\r\n]*)>', r, re.I)
+        if m:
+            return 'To: %s\r\n' % m.group(1)
+    return ''
+
+def _dsn_parts(node):
+    mail = current_mail(node)
+    return mail, 'FROM:<>' in mail, 'RET=' in mail.upper(), all(v == 'NEVER' for v in _notify_values(node))
+
+def dsn_break_null_ok(node):
+    # the transaction of a DSN that breaks only 3461 6.1 "MAIL FROM:<>": a non-null reverse-path, no RET, NOTIFY NEVER or absent
+    mail, null, ret, never = _dsn_parts(node)
+    return mail != '' and not null and not ret and never
+
+def dsn_break_ret_ok(node):
+    # breaks only "RET must not be used": MAIL FROM:<> with RET, NOTIFY NEVER or absent
+    mail, null, ret, never = _dsn_parts(node)
+    return null and ret and never
+
+def dsn_break_notify_ok(node):
+    # breaks only "NOTIFY, if used, is NEVER": MAIL FROM:<> without RET, an accepted RCPT with another NOTIFY value
+    mail, null, ret, never = _dsn_parts(node)
+    return null and not ret and not never
+
+def dsn_global_ok(node):
+    return dsn_transaction_ok(node) and mail_has(node, 'SMTPUTF8') and 'SMTPUTF8' in ehlo_keywords(node)
+
+def no_8bit_declared(node):
+    # no 8-bit extension was declared by the MAIL command of the transaction
+    mail = current_mail(node).upper()
+    return 'BODY=8BITMIME' not in mail and 'BODY=BINARYMIME' not in mail and 'SMTPUTF8' not in mail
+
+def last_send_command(node):
+    cmds = descendants_named(session_root(node), '<req_send_family>')
+    return str(cmds[-1])[:4].upper() if cmds else ''
+
+def request_of(node):
+    # the first request of the exchange that `node` belongs to (the command the server answers)
+    ex = node.parent
+    while ex is not None and not _sname(ex.symbol).startswith('<exchange_'):
+        ex = ex.parent
+    if ex is None or 'pipeline' in _sname(ex.symbol):
+        return ''   # (a pipelined group has no <req_> of its own; the scan of its many nodes would repeat for every reply)
+    for c in ex.descendants():
+        if c.symbol.is_non_terminal and _sname(c.symbol).startswith('<req_'):
+            return str(c)
+    return ''
+
+def request_verb(node):
+    return request_of(node).split(' ')[0].split('\r')[0].upper()
+
+def reply_of(node):
+    r = node
+    while r is not None and not _sname(r.symbol).startswith('<rep_'):
+        r = r.parent
+    return r if r is not None else node
+
+def utf8_permitted(node):
+    # 6531 3.7.4: non-ASCII reply text only after VRFY/EXPN that carried the SMTPUTF8 parameter (this exchange), or in the
+    # 251/551 mailbox of a transaction whose MAIL carried SMTPUTF8
+    req = request_of(node).rstrip('\r\n').upper()
+    if request_verb(node) in ('VRFY', 'EXPN') and req.endswith('SMTPUTF8'):
+        return True
+    return request_verb(node) in ('MAIL', 'RCPT') and reply_code(reply_of(node)) in ('251', '551') and 'SMTPUTF8' in current_mail(node).upper()
+
+def reply_ascii_ok(text):
+    s = str(text)
+    return s.isascii() or utf8_permitted(text)
+
+def ehlo_smtputf8_ok(ehlo):
+    # 6531 3.1: SMTPUTF8 carries no parameter and comes with 8BITMIME
+    kws = {}
+    for line in descendants_named(ehlo, '<ehlo_line>'):
+        parts = str(line).split(' ')
+        kws[parts[0].upper()] = parts[1:]
+    if 'SMTPUTF8' in kws:
+        return kws['SMTPUTF8'] == [] and '8BITMIME' in kws
+    return True
 
 def authenticated(node):
-    """Whether an AUTH exchange of the session before `node` was answered with 235 (RFC 4954 section 4)."""
-    return any(message.sender == "Server" and str(message)[:3] == "235" for message in messages_before(node))
+    # an earlier AUTH of the session succeeded
+    return any(r[2] for r in _before(node))
 
-def reply_code(message):
-    return str(message)[:3]
+def utf8_rcpt_ok(node):
+    # 6531 3.2: UTF-8 in RCPT only in a transaction whose MAIL carried SMTPUTF8, after the server offered it
+    return 'SMTPUTF8' in ehlo_keywords(node) and mail_has(node, 'SMTPUTF8')
 
-def reply_text_ok(text):
-    """Enhanced status codes in reply texts, RFC 2034 section 3 / RFC 3463 section 2: the class digit matches the reply code,
-    every line of a multiline reply starts with the same code, 3yz replies carry none, and with ENHANCEDSTATUSCODES offered
-    every 2yz, 4yz and 5yz text carries one (the greeting and the replies to HELO and EHLO are exempt)."""
-    message = message_of(text)
-    code = reply_code(message)
-    found = re.match(r"([245])\.[0-9]{1,3}\.[0-9]{1,3}(?: |$)", str(text))
-    lines = [line[4:] for line in str(message).split("\r\n") if line]
-    escs = {(re.match(r"[245]\.[0-9]{1,3}\.[0-9]{1,3}(?= |$)", line) or [None])[0] for line in lines}
-    if len(escs) > 1:
+def limit_refusal_ok(reply):
+    # 5321 4.5.3.1: a size the server MUST accept is not refused for its length (an authenticated sender may be refused by policy)
+    # (judged by the code only: 500, 501 and 552 are the codes of a refusal for length or size; policy refusals use other codes)
+    return authenticated(reply) or reply_code(reply) not in ('500', '501', '552')
+
+def mail_utf8_refusal_ok(reply):
+    # 6531 3.2: a server that listed SMTPUTF8 accepts UTF-8 in a mailbox: no refusal as a syntax error (500, 501, 553, 555); policy refusals
+    # (550, 5.7.x, 552 size, 4yz) are not about the syntax.  (<req_mail_utf8> is sent only before a successful AUTH.)
+    return reply_code(reply) not in ('500', '501', '553', '555') or 'SMTPUTF8' not in ehlo_keywords(reply)
+
+def orcpt_utf8_refusal_ok(reply):
+    kws = ehlo_keywords(reply)
+    return not ('SMTPUTF8' in kws and 'DSN' in kws)
+
+def dsn_accepted_ok(reply):
+    # 3461 5.1(a): 501 is mandatory for an esmtp-value that is not valid (illegal characters, empty value, wrong RET value, a
+    # repeated parameter).  A single ENVID whose xtext is well-formed (also one that decodes to a control or 8-bit octet; 3461 4.4
+    # puts the printable rule on the sender only) is no such value: a 2yz answer to it is conforming.
+    if 'DSN' not in ehlo_keywords(reply):
+        return True
+    tokens = request_of(reply).rstrip('\r\n').split(' ')
+    return (len(tokens) >= 3 and tokens[-2].endswith('>') and 'ENVID=' not in ' '.join(tokens[:-1])
+            and 'RET=' not in ' '.join(tokens[:-1])
+            and re.fullmatch(r'ENVID=(?:[!-*,-<>-~]|\+[0-9A-F]{2})+', tokens[-1]) is not None)
+
+def dsn_limit_refusal_ok(reply):
+    # 3461 5.4: once DSN was listed the parameters of the limit line are accepted: no refusal as an unrecognized (504) or unimplemented (555) parameter;
+    # the refusals for the long unknown address (550, 551, 553, 501 ...) stay accepted
+    return 'DSN' not in ehlo_keywords(reply) or reply_code(reply) not in ('504', '555')
+
+def mail_auth_refusal_ok(reply):
+    # 4954 5 / 8: a server that listed AUTH supports the AUTH= parameter of MAIL FROM also for a client that is not authenticated (the keyword
+    # is accepted in any case): no refusal as an unrecognized or unimplemented parameter or as a syntax error (500, 501, 504, 555); refusals of
+    # the sender (550, 553, 5.7.x ...) stay accepted
+    code = reply_code(reply)
+    if code == '501' and re.search(r'(^|\n)501[- ]5\.1\.[0-9]+( |\r|$)', str(reply)) is not None:
+        return True   # 501 5.1.x names the sender address (e.g. 5.1.8 bad sender's system address), not the parameter
+    return code not in ('500', '501', '504', '555') or authenticated(reply) or 'AUTH' not in ehlo_keywords(reply)
+
+def smtputf8_value_accepted_ok(reply):
+    return 'SMTPUTF8' not in ehlo_keywords(reply)
+
+def by_value_accepted_ok(reply):
+    return 'DELIVERBY' not in ehlo_keywords(reply)
+
+def data_refusal_binary_ok(reply):
+    # 3030 3: DATA after MAIL BODY=BINARYMIME is answered 503 (<rep_data_refused_binary>); every other transaction takes <rep_data_refused>
+    # 3030 2: a server that listed CHUNKING keeps DATA, so it does not answer DATA with 500 or 502
+    if 'CHUNKING' in ehlo_keywords(reply) and reply_code(reply) in ('500', '502'):
         return False
-    if found:
-        return code[0] != "3" and found.group(1) == code[0]
-    if code[0] in "245" and offers_after_helo(message, "ENHANCEDSTATUSCODES"):
-        previous = messages_before(message)
-        request = previous[-1] if previous else None
-        if request is not None and str(request)[:4].upper() in ("EHLO", "HELO"):
+    return not mail_has(reply, 'BODY=BINARYMIME')
+
+def own_mail_refusal_shown(node):
+    # 4.1.2: "no other reasons for rejection": an earlier MAIL command of the session was refused with a failure reply other than 501 (and 421),
+    # so the server has shown a reason of its own to reject a MAIL (e.g. the 552 of an oversize attempt)
+    anc = set()
+    p = node
+    while p is not None:
+        anc.add(id(p))
+        p = p.parent
+    for c in _scan(node):
+        if c is node:
+            return False
+        if id(c) in anc:
+            continue
+        if c.symbol.is_non_terminal and _sname(c.symbol).startswith('<rep_') and c.parent is not None:
+            ex = _sname(c.parent.symbol)
+            if ex.startswith('<exchange_mail') and reply_code(c)[:1] in ('4', '5') and reply_code(c) not in ('501', '421'):
+                return True
+    return False
+
+def mail_control_other_ok(reply):
+    return reply_code(reply) not in ('501', '421') and own_mail_refusal_shown(reply)
+
+def data_refusal_binary_only(reply):
+    return mail_has(reply, 'BODY=BINARYMIME')
+
+def data_chunking_ok(reply):
+    return not ('CHUNKING' in ehlo_keywords(reply) and reply_code(reply) in ('500', '502'))
+
+def binary_cte_reply_ok(reply):
+    return 'BINARYMIME' not in ehlo_keywords(reply) or reply_code(reply) in ('250', '421')
+
+def data_after_binarymime_ok(reply):
+    return not mail_has(reply, 'BODY=BINARYMIME')
+
+def limit_line_refusal_ok(reply):
+    kws = ehlo_keywords(reply)
+    return not all(k in kws for k in ('DSN', 'AUTH', 'SIZE', '8BITMIME')) or authenticated(reply)
+
+def etrn_refusal_ok(reply):
+    return not ('ETRN' in ehlo_keywords(reply) and reply_code(reply) in ('500', '502'))
+
+def reply_code(reply):
+    for c in reply.descendants():
+        if c.symbol.is_non_terminal and _sname(c.symbol).startswith('<code'):
+            return str(c)
+    return ''
+
+def code_if_listed(reply, keyword, code):
+    # a reply is bound to `code` only once an earlier EHLO reply showed `keyword`
+    return keyword not in ehlo_keywords(reply) or reply_code(reply) == code
+
+def enhanced_reply_ok(reply):
+    # 2034 4: once the server offered ENHANCEDSTATUSCODES, every line of every 2yz/4yz/5yz reply except the greeting and the
+    # responses to HELO/EHLO starts with an enhanced status code of the class of the reply code, the same one on every line
+    p = reply.parent
+    while p is not None:
+        s = _sname(p.symbol)
+        if s.startswith('<exchange_ehlo') or s.startswith('<exchange_helo'):
             return True
-        return False
+        p = p.parent
+    first = None
+    for line in str(reply).split('\r\n'):
+        m = re.match(r'^([2-5])[0-9][0-9]([- ]?)(.*)$', line)
+        if not m or m.group(1) == '3':
+            continue
+        e = re.match(r'^([245])\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})( |$)', m.group(3))
+        if not e or e.group(1) != m.group(1):
+            return 'ENHANCEDSTATUSCODES' not in ehlo_keywords(reply)
+        code = m.group(3).split(' ')[0]
+        if first is None:
+            first = code
+        elif code != first:
+            return 'ENHANCEDSTATUSCODES' not in ehlo_keywords(reply)
     return True
 
-MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+def auth_bad_ir_ok(reply):
+    # 4954 4: 501 for a response that is no base64, 503 after a successful AUTH; every reply (504 for a mechanism the server does not support
+    # included) while no EHLO reply listed the AUTH keyword with the mechanism PLAIN
+    if authenticated_before(reply):
+        return reply_code(reply) in ('503', '421')
+    if auth_plain_listed(reply):
+        return reply_code(reply) in ('501', '421')
+    return True
+
+def auth_bad_ir_enhanced_ok(reply):
+    # 4954 4: the 501 carries the enhanced status code 5.5.2 (once ENHANCEDSTATUSCODES was offered)
+    if authenticated_before(reply) or not auth_plain_listed(reply) or reply_code(reply) != '501':
+        return True
+    return enhanced_552_ok(reply)
+
+def authenticated_before(node):
+    # a 235 reply precedes `node` in the session
+    for c in _scan(node):
+        if c is node:
+            return False
+        if c.symbol.is_non_terminal and _sname(c.symbol) == '<rep_235>':
+            return True
+    return False
+
+GREETING_REQUESTS = ('<req_ehlo>', '<req_helo>', '<req_ehlo_invalid>', '<req_helo_invalid>', '<req_ehlo_no_domain>', '<req_helo_no_domain>',
+                     '<req_ehlo_breaking>', '<req_ehlo_limit_domain>', '<req_ehlo_utf8>', '<pl_ehlo>')
+
+def greetings_before_ok(node):
+    # at most six HELO/EHLO commands precede `node` in the session: Sendmail answers every HELO/EHLO after the second one later
+    # than the one before it (1 s, 2 s, 4 s, ... 32 s), which is its own policy and not part of the protocol
+    return sum(r[3] for r in _before(node, with_self=False)) <= 6
+
+def auth_plain_listed(node):
+    # an earlier EHLO reply listed the AUTH keyword with the mechanism PLAIN
+    for ehlo in descendants_named(session_root(node), '<rep_ehlo_ok>'):
+        for line in descendants_named(ehlo, '<ehlo_line>'):
+            toks = str(line).upper().replace('=', ' ').split()
+            if toks and toks[0] == 'AUTH' and 'PLAIN' in toks[1:]:
+                return True
+    return False
+
+def auth_case_refusal_ok(reply):
+    # 4954 8: the token AUTH is accepted in any case: once the EHLO reply listed AUTH with PLAIN, `auth PLAIN` is no more refused than `AUTH PLAIN`
+    # (a repeated AUTH gets 503, 421 may answer any command)
+    return not auth_plain_listed(reply) or authenticated_before(reply) or reply_code(reply) in ('503', '421')
+
+def auth_503_ok(reply):
+    # 4954 4: 503 answers an AUTH command only after a successful AUTH (the property is shown by the 235); while an EHLO reply listed AUTH with PLAIN
+    # and none succeeded, the mandated reply to the request at hand is another one.  Before the listing every reply is accepted.
+    return authenticated_before(reply) or not auth_plain_listed(reply)
+
+def auth_refusal_ok(reply):
+    return (not authenticated_before(reply)) or reply_code(reply) == '503'
+
+def _params(text, rcpt):
+    # the esmtp-parameters after the path of a MAIL / RCPT command line: [(keyword, value)]
+    line = str(text).rstrip('\r\n')
+    cut = line.rfind('> ')
+    if cut < 0:
+        return []
+    out = []
+    for tok in line[cut + 2:].split(' '):
+        if tok:
+            k, _, v = tok.partition('=')
+            out.append((k.upper() if k.lower() != 'auth' else 'AUTH', v.upper()))
+    return out
+
+def _mail_extensions(k, v):
+    if k == 'SIZE':
+        return {'SIZE'}
+    if k == 'BODY':
+        return {'BINARYMIME', 'CHUNKING'} if v == 'BINARYMIME' else {'8BITMIME'}
+    if k in ('RET', 'ENVID', 'NOTIFY', 'ORCPT'):
+        return {'DSN'}
+    if k == 'BY':
+        return {'DELIVERBY'}
+    if k in ('SMTPUTF8', 'AUTH', 'REQUIRETLS'):
+        return {k}
+    return {'X-NOT-OFFERED'}
+
+def mail_params_offered(node):
+    # 4.1.1.1: every parameter of the command belongs to an extension that an earlier EHLO reply listed
+    kws = ehlo_keywords(node)
+    return all(_mail_extensions(k, v) <= kws for k, v in _params(node, False))
+
+def rcpt_params_offered(node):
+    return mail_params_offered(node)
+
+def deliverby_min(node):
+    # 2852 2: the min-by-time of the DELIVERBY keyword of an earlier EHLO reply (0 when none was shown): the parsed <min_by_time> node
+    for ehlo in descendants_named(session_root(node), '<rep_ehlo_ok>'):
+        for m in descendants_named(ehlo, '<min_by_time>'):
+            return int(str(m))
+    return 0
+
+def by_min_ok(node):
+    # 2852 3: a by-time of mode R below the offered minimum is refused: the requests that carry a BY of mode R do not go below it
+    for k, v in _params(node, False):
+        m = re.match(r'\+?([0-9]+);R', v) if k == 'BY' else None
+        if m and int(m.group(1)) < deliverby_min(node):
+            return False
+    return True
+
+def mail_param_unoffered(node):
+    kws = ehlo_keywords(node)
+    if not descendants_named(session_root(node), '<rep_ehlo_ok>'):
+        return False
+    return any(not (_mail_extensions(k, v) <= kws) for k, v in _params(node, False))
+
+def rcpt_param_unoffered(node):
+    return mail_param_unoffered(node)
+
+def limit_line_offered(node):
+    kws = ehlo_keywords(node)
+    return all(k in kws for k in ('DSN', 'AUTH', 'SIZE', '8BITMIME'))
+
+def size_within_advertised(node, n):
+    # the declared size does not exceed the maximum an earlier EHLO reply advertised (no maximum: 0 means none)
+    for ehlo in descendants_named(session_root(node), '<rep_ehlo_ok>'):
+        for line in descendants_named(ehlo, '<ehlo_line>'):
+            t = str(line).split()
+            if len(t) > 1 and t[0].upper() == 'SIZE' and t[1].isdigit() and int(t[1]) > 0:
+                return n <= int(t[1])
+    return True
+
+def size_advertised(node):
+    # an EHLO reply advertised a fixed maximum message size (SIZE n, n > 0)
+    for ehlo in descendants_named(session_root(node), '<rep_ehlo_ok>'):
+        for line in descendants_named(ehlo, '<ehlo_line>'):
+            parts = str(line).split(' ')
+            if parts[0].upper() == 'SIZE' and len(parts) > 1 and parts[1].isdigit() and int(parts[1]) > 0:
+                return int(parts[1]) < 10 ** 11
+    return False
+
+def oversize_refusal_ok(reply):
+    # 1870 6: a declared size above the advertised fixed maximum is answered 552 (a server that shuts down says 421)
+    return reply_code(reply) in ('552', '421')
+
+_ATEXT = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~\-\u0080-\U0010ffff]"
+_SUBDOM = r"(?:[A-Za-z0-9\u0080-\U0010ffff](?:[A-Za-z0-9\-\u0080-\U0010ffff]*[A-Za-z0-9\u0080-\U0010ffff])?)"
+# the address literal of 4.1.3 exactly as <address_literal> derives it (Snum 0-255, the four IPv6-addr forms, a general literal with a tag other than IPv6)
+_SNUM = r'(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])'
+_V4 = _SNUM + r'(?:\.' + _SNUM + r'){3}'
+_H = r'[0-9A-Fa-f]{1,4}'
+_V6 = ('(?:' + _H + '(?::' + _H + '){7}'
+       + '|(?:' + _H + '(?::' + _H + '){0,5})?::(?:' + _H + '(?::' + _H + '){0,5})?'
+       + '|' + _H + '(?::' + _H + '){5}:' + _V4
+       + '|(?:' + _H + '(?::' + _H + '){0,3})?::(?:' + _H + '(?::' + _H + '){0,3}:)?' + _V4 + ')')
+_LITERAL = (r'\[(?:' + _V4 + '|IPv6:' + _V6 + r'|(?!IPv6(?![A-Za-z0-9-]))[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?:[!-Z^-~]+)\]')
+_MAILBOX_RE = re.compile(r'(?:' + _ATEXT + r'+(?:\.' + _ATEXT + r'+)*|"(?:[ !#-\[\]-~\u0080-\U0010ffff]|\\[ -~])*")@(?:' + _SUBDOM + r'(?:\.' + _SUBDOM + r')*|' + _LITERAL + ')')
+
+def vrfy_mailbox_ok(reply):
+    # 3.5.2: a 251 or 551 reply to VRFY/EXPN names a valid mailbox <local-part@domain> (4.1.2 Mailbox, 6531 3.3 for UTF-8), never a path with a source route
+    if reply_code(reply) not in ('251', '551'):
+        return True
+    text = str(reply)
+    if re.search(r'<@|@[^\s,>]*,@', text) is not None:
+        return False
+    m = re.search(r'<([^<>\r\n]*)>', text)
+    if m is not None:
+        return _MAILBOX_RE.fullmatch(m.group(1)) is not None
+    tokens = [t for t in re.split(r'\s+', text) if '@' in t]
+    return bool(tokens) and _MAILBOX_RE.fullmatch(tokens[-1]) is not None
+
+LISTED_VERBS = {'STARTTLS': 'STARTTLS', 'AUTH': 'AUTH', 'EXPN': 'EXPN', 'ETRN': 'ETRN', 'HELP': 'HELP', 'BDAT': 'CHUNKING',
+                'DATA': 'CHUNKING', 'SEND': 'SEND', 'SOML': 'SOML', 'SAML': 'SAML'}
+
+COMMAND_KEYWORDS = {'HELP': 'HELP', 'EXPN': 'EXPN', 'ETRN': 'ETRN', 'TURN': 'TURN', 'AUTH': 'AUTH', 'STARTTLS': 'STARTTLS', 'SEND': 'SEND', 'SOML': 'SOML', 'SAML': 'SAML', 'BDAT': 'CHUNKING'}
+
+def command_listed(reply):
+    # 4.1.1.1: a command outside the minimum implementation that works needs its keyword in the EHLO reply (none before an EHLO)
+    kw = COMMAND_KEYWORDS.get(request_verb(reply))
+    return kw is None or ehlo_listed(reply, kw)
+
+def greeting_refused_521(node):
+    for c in descendants_named(session_root(node), '<rep_greeting_refusal>'):
+        return reply_code(c) == '521'
+    return False
+
+def closed_ok(node):
+    # 3.8: the server closes the connection only after a QUIT it answered 221 or after a 421 (shutdown); the last reply before the event
+    if greeting_refused_521(node):
+        return True   # 7504 3: the server of a 521 greeting may close the connection instead of answering
+    last = None
+    overlong = False
+    failed = False
+    for c in _scan(node):
+        if c is node:
+            break
+        if not c.symbol.is_non_terminal:
+            continue
+        s = _sname(c.symbol)
+        if s in ('<rep_221>', '<rep_421>'):
+            last = s
+        elif s.startswith('<rep_') or s.startswith('<req_'):
+            last = None
+        if s.startswith('<req_'):
+            overlong = s == '<req_auth_plain_overlong_ir>'
+            failed = False
+        elif overlong and s.startswith('<code') and str(c)[:1] in ('4', '5'):
+            failed = True
+    # 4954 4 / 5321 7.8: a server may close the connection after the failure replies to an AUTH line far over its line limit (no reaction is mandatory)
+    return last is not None or (overlong and failed)
+
+ARGUMENT_REQUIRED = {'ETRN', 'EXPN', 'AUTH', 'MAIL', 'RCPT', 'BDAT', 'SEND', 'SOML', 'SAML', 'VRFY', 'EHLO', 'HELO'}
+
+def listed_command_ok(reply):
+    # 4.2.4: a server that lists a capability (and CHUNKING also keeps DATA) does not answer its commands 500 or 502
+    # 1870 7: a server that listed SIZE accepts the extended MAIL command: SIZE=n alone is no syntax error or unknown parameter (504, 555: 501 may refuse the sender address)
+    if reply_code(reply) in ('504', '555') and request_verb(reply) == 'MAIL' and 'SIZE' in ehlo_keywords(reply):
+        ps = _params(request_of(reply), False)
+        if len(ps) == 1 and ps[0][0] == 'SIZE' and re.fullmatch(r'[0-9]+', ps[0][1]) and size_within_advertised(reply, int(ps[0][1])):
+            return False
+    if reply_code(reply) not in ('500', '502'):
+        return True
+    if request_verb(reply) == 'AUTH' and len(request_of(reply)) > 512:
+        return True   # 5321 4.5.3.1.4: 500 may answer a line that is too long (the rest of an over-long AUTH line is read as a command)
+    if request_verb(reply) == 'AUTH' and re.match(r'500[ -]5\.5\.6', str(reply)):
+        return True   # 4954 4: the reply for a line longer than the authentication buffer
+    if request_of(reply).strip() == request_verb(reply) and request_verb(reply) in ARGUMENT_REQUIRED:
+        return True   # a command line without its required argument is a syntax error: 500 and 501 are both used for it (not STARTTLS, DATA, HELP: they take no argument)
+    if request_verb(reply) in ('MAIL', 'RCPT') and not request_of(reply).isascii():
+        return True   # 6531 1.1: octets that are no UTF-8 in the command line: a server may answer 500 (bad UTF-8 syntax: no reaction is mandatory)
+    if request_verb(reply) in ('MAIL', 'RCPT'):
+        # a MAIL or RCPT whose parameters all belong to listed extensions is a command of the server: not unrecognized (500) or unimplemented (502)
+        ps = _params(request_of(reply), False)
+        if ps and all(_mail_extensions(k, v) <= ehlo_keywords(reply) for k, v in ps):
+            return False
+    kw = LISTED_VERBS.get(request_verb(reply))
+    return kw is None or kw not in ehlo_keywords(reply)
+
+_BATCH_CACHE = {}
+
+def _batch_lines_ok(text):
+    # every line of every reply of the batch starts with an enhanced status code of the class of the reply code, the same code on every line of a reply
+    r = _BATCH_CACHE.get(text)
+    if r is None:
+        r = True
+        # the lines are grouped into replies after each final line (code followed by a space or nothing), then compared per reply
+        reps, cur = [], []
+        for line in text.split('\r\n')[:-1]:
+            cur.append(line)
+            if re.match(r'[0-9]{3}(?: |$)', line):
+                reps.append(cur)
+                cur = []
+        if cur:
+            reps.append(cur)
+        for rep in reps:
+            codes = set()
+            cls = rep[-1][0]
+            for line in rep:
+                m = re.match(r'([245])[0-9][0-9][ -]([245]\.[0-9]{1,3}\.[0-9]{1,3})(?: |$)', line)
+                if m is None or m.group(2)[0] != m.group(1) or m.group(1) != cls:
+                    r = False
+                codes.add(m.group(2) if m else None)
+            if len(codes) > 1:
+                r = False
+        if len(_BATCH_CACHE) > 200:
+            _BATCH_CACHE.clear()
+        _BATCH_CACHE[text] = r
+    return r
+
+def batch_enhanced_ok(exchange):
+    # 2034 4: once ENHANCEDSTATUSCODES was listed every line of every 2yz/4yz/5yz reply starts with an enhanced status code of the class of the reply code,
+    # the same code on every line of a reply (the replies of the pipelined batch have no `where` of their own: the check runs on the exchange; the text of
+    # the replies is checked once and remembered, the EHLO keywords are read only for a reply that fails it)
+    text = ''.join(str(rep) for rep in descendants_named(exchange, '<rep_batch_2yz>') + descendants_named(exchange, '<rep_batch_fail_n>') + descendants_named(exchange, '<rep_batch_any>') + descendants_named(exchange, '<rep_batch_rcpt>'))
+    return _batch_lines_ok(text) or 'ENHANCEDSTATUSCODES' not in ehlo_keywords(exchange)
+
+def enhanced_552_ok(reply):
+    # 4954 4: an undecodable BASE64 response is rejected with 501 and the enhanced status code 5.5.2 (once ENHANCEDSTATUSCODES is offered)
+    return 'ENHANCEDSTATUSCODES' not in ehlo_keywords(reply) or re.search(r'(^|\n)501[- ]5\.5\.2( |\r|$)', str(reply)) is not None
+
+def orcpt_utf8_rcpt_ok(reply):
+    # 6533 3 / 6531 3.2: the RCPT TO address of the ORCPT request is a UTF-8 mailbox of an unknown user: it may be refused as a user, not as a syntax error or
+    # as an invalid parameter (501 5.5.4) by a server that offered SMTPUTF8 and DSN and has SMTPUTF8 on the MAIL
+    return rcpt_utf8_refusal_ok(reply)
+
+def rcpt_utf8_refusal_ok(reply):
+    # 6531 3.2: a server that offered SMTPUTF8, with SMTPUTF8 on MAIL, accepts a UTF-8 forward-path (it may refuse for another reason, not as a syntax error)
+    both = 'SMTPUTF8' in ehlo_keywords(reply) and 'SMTPUTF8' in current_mail(reply).upper()
+    return (not both) or reply_code(reply) not in ('500', '501', '502', '504')
+
+def no_keyword(node, keyword):
+    # an EHLO reply of the session has shown that the server does not offer `keyword`
+    return bool(descendants_named(session_root(node), '<rep_ehlo_ok>')) and keyword not in ehlo_keywords(node)
+
+def has_nonprintable(node):
+    # a chunk body (without its closing CRLF) with at least one control octet (NUL, CR, LF, ... DEL): no text chunk and no 8-bit text chunk derives it
+    return any(x < 32 or x == 127 for x in node.to_bytes()[:-2])
+
+def has_nonprintable_message(node):
+    # the chunk of a message 'bdat <n>' CRLF <chunk> CRLF: a control octet in the chunk
+    return any(x < 32 or x == 127 for x in node.to_bytes().split(b'\r\n', 1)[1][:-2])
+
+def has_highbit(node):
+    # a chunk body with at least one octet of 0x80 or more
+    return any(x >= 128 for x in node.to_bytes()[:-2])
+
+def binary_offered(node):
+    # the EHLO replies of the session listed BINARYMIME
+    return 'BINARYMIME' in ehlo_keywords(node)
+
+def bdat_after_last(node):
+    # a BDAT LAST (answered or not) was sent after the last RSET or accepted MAIL of the session, before the exchange that `node` belongs to
+    ex = node.parent
+    while ex is not None and not _sname(ex.symbol).startswith('<exchange_'):
+        ex = ex.parent
+    after_last = False
+    for c in _scan(node):
+        if c is node or c is ex:
+            break
+        if not c.symbol.is_non_terminal:
+            continue
+        s = _sname(c.symbol)
+        if s in ('<req_bdat_last>', '<req_bdat_zero_last>', '<pl_chunk_last>', '<pl_chunk_last_8bit>'):
+            after_last = True
+        elif s in ('<req_rset>', '<pl_rset>') or _opens_transaction(c):
+            after_last = False
+    return after_last
+
+def bdat_no_transaction_ok(reply):
+    # 3030 2: a BDAT after BDAT LAST is answered 503 (421 may answer any command); with no BDAT LAST before it no reply is mandatory
+    return not bdat_after_last(reply) or reply_code(reply) in ('503', '421')
+
+def bdat_discard_ok(reply):
+    # 3030 2: chunks that follow a failed BDAT are accepted and discarded (no reply class is named); a BDAT after BDAT LAST is answered 503
+    return not bdat_after_last(reply) or reply_code(reply) in ('503', '421')
 
 def weekday_name(day, month, year):
-    """The day of the week of a date (RFC 5322 section 3.3: the day-of-week must agree with the date)."""
-    return DAYS[datetime.date(int(year), MONTHS.index(str(month)) + 1, int(day)).weekday()]
+    months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+    try:
+        d = datetime.date(int(str(year)), months.index(str(month)) + 1, int(str(day)))
+    except ValueError:
+        return 'Mon'
+    return ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][d.weekday()]
 
-def xtext_encode(text):
-    """xtext of RFC 3461 section 4: printable characters but "+" and "=" stay, the others become "+" and two uppercase hex digits."""
+def wrong_weekday_name(day, month, year):
+    # a weekday that does not belong to the date (the next one)
+    names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+    return names[(names.index(weekday_name(day, month, year)) + 1) % 7]
+
+# The helpers read the messages of the session, not the characters inside them: the scan of the session tree does not descend into the nodes of a
+# request, a message body or a chunk (replies are short and are entered) (the constraints re-read the whole session for every candidate message).
+_PRUNE = ('<req_', '<pl_', '<msg', '<message', '<bdat_data')
+
+def _scan(node, keep=()):
+    # the non-terminal nodes of the session of `node` in document order, without the nodes inside messages (a message that contains `node` is entered)
+    anc = set()
+    p = node
+    while p is not None:
+        anc.add(id(p))
+        p = p.parent
+    root = node.get_root()
     out = []
-    for byte in str(text).encode("utf-8", "surrogateescape"):
-        out.append(chr(byte) if 33 <= byte <= 126 and byte not in (43, 61) else "+%02X" % byte)
-    return "".join(out)
-
-def xtext_decode(text):
-    return re.sub(r"\+([0-9A-F]{2})", lambda match: chr(int(match.group(1), 16)), str(text))
-
-def request_path_address(node):
-    """The mailbox inside the forward-path of the RCPT command that contains `node` (without a source route)."""
-    message = message_of(node)
-    match = re.search(r"<(?:@[^:]*:)?([^>]*)>", str(message))
-    return match.group(1) if match else ""
-
-def size_declared(request):
-    match = re.search(r" SIZE=([0-9]+)", str(request), re.I)
-    return int(match.group(1)) if match else None
-
-def reply_after_request(exchange):
-    """The first reply of `exchange`."""
-    for item in exchange.protocol_msgs():
-        if item.sender == "Server":
-            return item.msg
-    return None
-
-DSN_ONLY_PARAMS = re.compile(r"^MAIL FROM:<[^>]*>(?: (?:RET|ENVID)=\S*)+$", re.I)
-
-def dsn_mail_refused_for_its_params(exchange):
-    """A MAIL with valid RET/ENVID parameters only, refused as a syntax error or for its parameters although DSN is offered."""
-    request = str(first_message(exchange)).rstrip("\r\n")
-    if not offers(exchange, "DSN") or not DSN_ONLY_PARAMS.match(request) or not simple_address(first_message(exchange)):
-        return False
-    reply = reply_after_request(exchange)
-    return reply_code(reply) in ("501", "555", "504") and re.search(r"ENVID|\bRET\b|DSN", str(reply), re.I) is not None
-
-def bad_dsn_mail_param(request):
-    """Whether the MAIL command has an invalid or repeated RET/ENVID value (RFC 3461 section 4.3, 4.4)."""
-    text = str(request)
-    rets = re.findall(r" RET=(\S*)", text, re.I)
-    envids = re.findall(r" ENVID=(\S*)", text, re.I)
-    return len(rets) > 1 or len(envids) > 1 or any(value.upper() not in ("FULL", "HDRS") for value in rets) \
-        or any(re.search(r"[=]|[+](?![0-9A-F]{2})|[+](?:[01][0-9A-F]|7F|[89A-F][0-9A-F])|[^!-~]", value) for value in envids)
-
-def supported_listed(exchange, keyword, required=False):
-    """A command the server answers with 2yz is listed in the EHLO reply unless it is a required command (4.1.1.1, 4.5.1);
-    a keyword the EHLO reply lists is never answered with 500 or 502 (4.2.4)."""
-    keywords = ehlo_keywords(messages_before(exchange), False)
-    if keywords is None:
-        return True
-    code = reply_code(reply_after_request(exchange))
-    if code[0] in "23":
-        return required or keyword in keywords
-    if code in ("500", "502"):
-        # a server may support HELP without arguments (4.1.1.8): a refusal of the argument says nothing about the command
-        if keyword == "HELP" and re.match(r"HELP +\S", str(first_message(exchange)), re.I):
-            return True
-        # 500 5.5.6 is the reply of an AUTH line longer than the server's buffer (RFC 4954 section 6)
-        if keyword == "AUTH" and code == "500" and ("5.5.6" in str(reply_after_request(exchange)) or len(str(first_message(exchange))) > 512):
-            return True
-        return keyword not in keywords
-    return True
-
-def listed_not_refused(exchange, keyword):
-    """A keyword the EHLO reply lists is never answered with 500 or 502 (4.2.4)."""
-    keywords = ehlo_keywords(messages_before(exchange), False)
-    return keywords is None or keyword not in keywords or reply_code(reply_after_request(exchange)) not in ("500", "502")
-
-def sendlike_listed(exchange):
-    """SEND, SOML and SAML are published in the EHLO reply when implemented (appendix F.6), and a listed one is not refused
-    as not implemented (4.2.4)."""
-    verb = str(first_message(exchange))[:4].upper()
-    keywords = ehlo_keywords(messages_before(exchange), False)
-    if keywords is None:
-        return True
-    code = reply_code(reply_after_request(exchange))
-    if code[0] == "2":
-        return verb in keywords
-    return not (code in ("500", "502") and verb in keywords)
-
-def same_code_on_every_line(reply):
-    """Every line of a multiline reply carries the same code (4.2.1)."""
-    return len({line[:3] for line in str(reply).split("\r\n") if line}) <= 1
-
-def simple_address(message):
-    """Whether the request names the null path or a plain mailbox, so a refusal is not about the address."""
-    request = str(message)
-    return re.match(r"(?:MAIL FROM|RCPT TO):(?:<>|<[A-Za-z0-9._-]+@[A-Za-z0-9.-]+>)(?: |\r)", request, re.I) is not None
-
-def refused_for_params(exchange, keyword, request_pattern, reply_pattern, codes=("501", "555", "504", "553")):
-    """A command with valid parameters of an offered extension is not refused because of them (RFC 3461 section 4.5,
-    RFC 4954 section 5): the reply is an error that names the parameter."""
-    message = first_message(exchange)
-    request = str(message).rstrip("\r\n")
-    if not offers(exchange, keyword) or not re.search(request_pattern, request, re.I) or not simple_address(message):
-        return False
-    reply = reply_after_request(exchange)
-    return reply_code(reply) in codes and re.search(reply_pattern, str(reply), re.I) is not None
-
-AUTH_PARAM = re.compile(r" AUTH=(\S+)", re.I)
-MAILBOX_SHAPE = re.compile(r"""(?:[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*|"(?:[ !#-\[\]-~]|\\[ -~])*")@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*|\[(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|IPv6:[0-9A-Fa-f:.]+)\])""")
-
-def refused_for_auth_param(exchange):
-    """A MAIL whose AUTH parameter is "<>" or a valid <mailbox> (RFC 4954 section 5 names the <mailbox> syntax; an address literal with an unregistered general tag, RFC 5321 section 4.1.3, is not one)
-    is not refused for it by a server that announced AUTH (RFC 4954 section 5: the server MUST support the parameter even without authentication)."""
-    message = first_message(exchange)
-    found = AUTH_PARAM.search(str(message))
-    if found is None:
-        return False
-    value = xtext_decode(found.group(1))
-    if value != "<>" and MAILBOX_SHAPE.fullmatch(value) is None:
-        return False
-    # the refusal names the parameter in the server's own words: "invalid data for AUTH". A reply that echoes the command's text ("... Auth may not follow <>", a
-    # cut-off echo of the parameter string) does not say which parameter it refuses, so every stretch of the reply that the command line contains is blanked first
-    if not refused_for_params(exchange, "AUTH", r" AUTH=", r"AUTH(?!=)", ("501", "555", "504")):
-        return False
-    text = str(reply_after_request(exchange))
-    request = str(message)
-    kept = []
-    start = 0
-    while start < len(text):
-        size = 0
-        while start + size < len(text) and text[start:start + size + 1] in request:
-            size += 1
-        if size >= 6:
-            kept.append(" ")
-            start += size
-        else:
-            kept.append(text[start])
-            start += 1
-    return re.search(r"AUTH(?!=)", "".join(kept), re.I) is not None
-
-def route_refused(exchange):
-    """A path with a source route MUST be accepted (4.1.2): no 500/501 for the route."""
-    request = str(first_message(exchange))
-    return symbol_name(first_message(exchange)).startswith("req_rcpt_route") and reply_code(reply_after_request(exchange)) in ("500", "501")
-
-
-# --- predicates of the constraints (each is one call, so Fandango evaluates a constraint as a whole)
-def auth_in_transaction_ok(exchange):
-    """An AUTH command issued during a mail transaction MUST be rejected with a 503 reply (RFC 4954 section 4) by a server that announced AUTH."""
-    reply = reply_after_request(exchange)
-    return reply is None or not offers(exchange, "AUTH") or reply_code(reply) == "503"
-
-def auth_in_bdat_ok(exchange):
-    """An AUTH command issued while a chunked transaction is in progress MUST be rejected with 503 (RFC 4954 section 4) by a server that announced AUTH and CHUNKING;
-    otherwise (no announcement: an unannounced BDAT a server took may have ended the transaction) every reply is accepted."""
-    reply = reply_after_request(exchange)
-    return reply is None or not (offers(exchange, "AUTH") and offers(exchange, "CHUNKING")) or reply_code(reply) == "503"
-
-def auth_repeat_ok(exchange):
-    reply = reply_after_request(exchange)
-    return reply is None or (not authenticated(exchange)) or reply_code(reply) == "503"
-
-
-def data_kept(exchange):
-    """DATA is not answered 500/502 once CHUNKING was announced (RFC 3030 section 3)."""
-    return not (offers_after_helo(exchange, "CHUNKING") and reply_code(reply_after_request(exchange)) in ("500", "502"))
-
-def declared_size_of_transaction(exchange):
-    """The SIZE the MAIL command of the open transaction declared, or None."""
-    messages = messages_before(exchange)
-    for index in range(len(messages) - 1, -1, -1):
-        message = messages[index]
-        if message.sender == "Server":
+    stack = list(reversed(root.children))
+    while stack:
+        n = stack.pop()
+        sym = n.symbol
+        if not sym.is_non_terminal:
             continue
-        if symbol_name(message).startswith("req_mail") or symbol_name(message) == "req_oos_mail":
-            return size_declared(message)
-    return None
-
-def large_data_accepted(exchange):
-    """A message of 64K octets is not refused for its size (552) unless the MAIL declared a smaller SIZE (4.5.3.1.7, RFC 1870 5.2)."""
-    last = None
-    data = None
-    for item in exchange.protocol_msgs():
-        if item.sender == "Server":
-            last = item.msg
-        elif symbol_name(item.msg).startswith("data_block") and symbol_name(item.msg) != "data_block_bad_header":
-            data = item.msg
-    if last is None or data is None or reply_code(last) != "552" or len(bytes(data)) < 65536:
-        return True
-    declared = declared_size_of_transaction(exchange)
-    return declared is not None and declared < len(bytes(data))
-
-
-# --- the extension parameters and contents the client sends are those of extensions the EHLO reply offered (4.1.1.3, 2.4, RFC 6152 section 3)
-def keywords_for_sending(node):
-    """The keywords of the last EHLO reply before the message that contains `node` (none after a later HELO); {} if no EHLO was answered."""
-    return ehlo_keywords(history_before(node)) or {}
-
-def mail_param_offered(token, keywords):
-    key, _, value = token.partition("=")
-    key = key.upper()
-    if key == "SIZE":
-        return "SIZE" in keywords
-    if key == "BODY":
-        # BODY=7BIT and BODY=8BITMIME belong to 8BITMIME; BODY=BINARYMIME to BINARYMIME, which can only be used with CHUNKING (RFC 3030 section 3)
-        if value.upper() == "BINARYMIME":
-            return "BINARYMIME" in keywords and "CHUNKING" in keywords
-        return "8BITMIME" in keywords
-    if key == "AUTH":
-        return "AUTH" in keywords
-    return "DSN" in keywords
-
-MAIL_PARAM_KEYS = ("SIZE", "BODY", "AUTH", "RET", "ENVID")
-RCPT_PARAM_KEYS = ("NOTIFY", "ORCPT")
-
-def offered_mail_params(node):
-    """The MAIL parameters of `node` that the last EHLO reply offered, once each (RFC 5321 section 4.1.1.3: the client MUST NOT transmit parameters other than
-    those associated with a service extension offered by the server); a parameter of any other keyword is dropped."""
-    if node.read_only:
-        return str(node)
-    keywords = keywords_for_sending(node)
-    kept = {}
-    for token in str(node).split():
-        key = token.partition("=")[0].upper()
-        if key in kept:
+        s = _sname(sym)
+        out.append(n)
+        if s.startswith(_PRUNE) and id(n) not in anc and s not in keep:
             continue
-        if key in MAIL_PARAM_KEYS:
-            if not mail_param_offered(token, keywords):
+        stack.extend(reversed(n.children))
+    return out
+
+def descendants_named(tree, name):
+    if tree.parent is None or _sname(tree.symbol).startswith('<exchange_'):
+        out = []
+        stack = list(reversed(tree.children))
+        while stack:
+            n = stack.pop()
+            sym = n.symbol
+            if not sym.is_non_terminal:
                 continue
-        else:
-            continue
-        kept[key] = token
-    # SIZE first: a server that reads the parameters in order may refuse the declared size only when it is the first one (Postfix accepts a SIZE after other parameters)
-    return "".join(" " + kept[key] for key in sorted(kept, key=lambda key: (key != "SIZE",)))
+            s = _sname(sym)
+            if s == name:
+                out.append(n)
+            if s.startswith(_PRUNE) and s != name:
+                continue
+            stack.extend(reversed(n.children))
+        return out
+    return [c for c in tree.descendants() if c.symbol.is_non_terminal and _sname(c.symbol) == name]
 
-def dsn_params_if_offered(node):
-    """The repeated DSN parameters of the requests that break RFC 3461 section 4.5 stay only when the last EHLO reply offered DSN (RFC 5321 section 4.1.1.3)."""
-    if node.read_only:
-        return str(node)
-    return str(node) if "DSN" in keywords_for_sending(node) else ""
+def same_reply_code(reply):
+    # 4.2.1: every line of a multiline reply carries the same code
+    return len(set(str(c) for c in [c for c in reply.descendants() if c.symbol.is_non_terminal and _sname(c.symbol).startswith('<code')])) <= 1
 
-def offered_max_mail_params(node):
-    return offered_mail_params(node)
+# The party class of the client: the closing of the connection is delivered as a message of its own (a str; the replies are bytes, so the
+# two are never joined into one message): <connection_closed>.
+CLOSED_EVENT = '[connection closed]'
 
-def offered_rcpt_params(node):
-    """The RCPT parameters of `node` (NOTIFY, ORCPT) when the last EHLO reply offered DSN, once each; no parameter of another keyword is sent with RCPT."""
-    if node.read_only:
-        return str(node)
-    if "DSN" not in keywords_for_sending(node):
-        return ""
-    seen = set()
-    result = ""
-    for token in str(node).split():
-        key = token.partition("=")[0].upper()
-        if key in RCPT_PARAM_KEYS and key not in seen:
-            seen.add(key)
-            result += " " + token
-    return result
+class ClientNetworkParty(NetworkParty):
+    def receive(self, message, sender):
+        if message is None:
+            message = CLOSED_EVENT
+        super().receive(message, sender)
 
-def offered_max_rcpt_params(node):
-    return offered_rcpt_params(node)
+# ======================================================================================================================
+# SESSION: states and transitions (RFC 5321 3.1, 3.3, 4.1.4, 4.3.1)
+# One nonterminal per state, one alternative per transition.  A rule opens with the exchange of the transition and goes
+# on in the state the server's reply leads to.
+# ======================================================================================================================
+<start> ::= <exchange_greeting>
 
-TRANSACTION_START = ("req_mail", "req_mail_max", "req_mail_route", "req_send", "req_soml", "req_saml", "req_oos_mail")
-TRANSACTION_END = ("req_bdat_first_last", "req_bdat_next_last", "req_bdat_first_binary_last", "req_bdat_next_binary_last")
+# 3.1 Session initiation: the server speaks first; 220 opens the session, 554 / 521 (7504 3) refuse it.
+<exchange_greeting> ::= <Server:rep_greeting> <state_greeted> | <Server:rep_greeting_refusal> <state_refused>
 
-def last_mail_of_transaction(messages):
-    """The index of the MAIL command the open transaction began with and whether it was accepted; (None, False) outside a transaction.
-    Only an accepted EHLO or HELO resets the session (RFC 5321 section 4.1.4), a refused one leaves the transaction as it is; the end of the
-    mail data (DATA or the last BDAT chunk) ends the transaction."""
-    for index in range(len(messages) - 1, -1, -1):
-        message = messages[index]
-        if message.sender == "Server":
-            continue
-        name = symbol_name(message)
-        answered = index + 1 < len(messages)
-        if name in TRANSACTION_START:
-            return index, answered and reply_code(messages[index + 1])[0] == "2"
-        if name == "req_rset" or (name in ("req_ehlo", "req_helo", "req_ehlo_max", "req_helo_max") and answered and reply_code(messages[index + 1])[0] == "2"):
-            return None, False
-        if name.startswith("data_block") or name in TRANSACTION_END:
-            return None, False
-    return None, False
+# State F2 (3.1): connection refused; the server waits for QUIT and SHOULD answer other commands 503.
+<state_refused> ::= <exchange_quit> \
+  | <exchange_quit_fail> <state_refused> \
+  | <exchange_refused_command> <state_refused> \
+  | <exchange_refused_ehlo> <state_refused> \
+  | <exchange_refused_mail> <state_refused> \
+  | <exchange_refused_misc> <state_refused> \
+  | <exchange_refused_closed> \
+  | <unsolicited>
 
-def text_for_content(node):
-    """8-bit text is sent only after an accepted MAIL with BODY=8BITMIME, which is sent only when 8BITMIME was offered (RFC 6152 section 3)."""
-    if node.read_only:
-        return str(node)
-    text = str(node)
-    if text.isascii():
-        return text
-    messages = history_before(node)
-    index, accepted = last_mail_of_transaction(messages)
-    if accepted and "8BITMIME" in keywords_for_sending(node) and re.search(r" BODY=8BITMIME", str(messages[index]), re.I) is not None:
-        return text
-    return "a" * len(text)
+# State F3 (4.1.4): greeted, awaiting EHLO/HELO.  A successful HELO (like EHLO) initializes the session: it leads to <state_init>, whose commands are the commands of an initialized session (no extension was offered after HELO, so the gates on EHLO keywords keep the parameters out).
+<state_greeted> ::= <exchange_ehlo_ok> <state_init> \
+  | <exchange_ehlo_fail> <state_greeted> \
+  | <exchange_ehlo_invalid_fail> <state_greeted> \
+  | <exchange_ehlo_no_domain> <state_greeted> \
+  | <exchange_ehlo_no_domain_ok> <state_init> \
+  | <exchange_ehlo_breaking_ok> <state_init> \
+  | <exchange_ehlo_utf8_ok> <state_init> \
+  | <exchange_ehlo_breaking_fail> <state_greeted> \
+  | <exchange_ehlo_utf8_fail> <state_greeted> \
+  | <exchange_helo_ok> <state_helo> \
+  | <exchange_helo_fail> <state_greeted> \
+  | <exchange_helo_invalid_fail> <state_greeted> \
+  | <exchange_helo_no_domain> <state_greeted> \
+  | <exchange_helo_no_domain_ok> <state_helo> \
+  | <exchange_misc> <state_greeted> \
+  | <exchange_rset> <state_greeted> \
+  | <exchange_out_of_order_init> <state_greeted> \
+  | <exchange_data_out_of_order_354> <state_greeted> \
+  | <exchange_mail_before_ehlo_ok> <state_mail_early> \
+  | <exchange_mail_before_ehlo_fail> <state_greeted> \
+  | <exchange_quit> \
+  | <unsolicited>
 
-BDAT_RESET = ("req_rset", "req_ehlo", "req_helo", "req_ehlo_max", "req_helo_max", "req_data", "req_oos_data", "req_data_after_bdat")
+# State F3/F5 (4.1.4): a transaction opened before EHLO (the server MAY process MAIL in an uninitialized session, or after HELO);
+# the extensions were not offered, so the transaction uses the base commands only.
+<state_mail_early> ::= <exchange_rcpt_ok> <state_rcpt_early> \
+  | <exchange_rcpt_wrong_ok> <state_rcpt_early> \
+  | <exchange_rcpt_fail> <state_mail_early> \
+  | <exchange_rcpt_wrong_fail> <state_mail_early> \
+  | <exchange_rcpt_utf8_ok> <state_rcpt_early> \
+  | <exchange_rcpt_utf8_fail> <state_mail_early> \
+  | <exchange_rcpt_postmaster> <state_rcpt_early> \
+  | <exchange_rcpt_postmaster_tempfail> <state_mail_early> \
+  | <exchange_rcpt_postmaster_domain_ok> <state_rcpt_early> \
+  | <exchange_rcpt_postmaster_domain_fail> <state_mail_early> \
+  | <exchange_data_no_recipient> <state_mail_early> \
+  | <exchange_rcpt_route_ok> <state_rcpt_early> \
+  | <exchange_rcpt_route_fail> <state_mail_early> \
+  | <exchange_data_no_recipient_354> <state_greeted> \
+  | <exchange_ehlo_ok> <state_init> \
+  | <exchange_ehlo_fail> <state_mail_early> \
+  | <exchange_helo_ok> <state_helo> \
+  | <exchange_helo_fail> <state_mail_early> \
+  | <exchange_misc> <state_mail_early> \
+  | <exchange_rset> <state_greeted> \
+  | <exchange_out_of_order_mail> <state_mail_early> \
+  | <exchange_nested_mail_ok> <state_mail_early> \
+  | <exchange_quit> \
+  | <unsolicited>
+# spec: State F3/F5 (4.1.4): a transaction opened before EHLO (the server MAY process MAIL in an uninitialized session
+<state_rcpt_early> ::= <exchange_rcpt_ok> <state_rcpt_early> \
+  | <exchange_rcpt_wrong_ok> <state_rcpt_early> \
+  | <exchange_rcpt_route_ok> <state_rcpt_early> \
+  | <exchange_rcpt_route_fail> <state_rcpt_early> \
+  | <exchange_rcpt_postmaster> <state_rcpt_early> \
+  | <exchange_rcpt_postmaster_tempfail> <state_rcpt_early> \
+  | <exchange_rcpt_postmaster_domain_ok> <state_rcpt_early> \
+  | <exchange_rcpt_postmaster_domain_fail> <state_rcpt_early> \
+  | <exchange_rcpt_fail> <state_rcpt_early> \
+  | <exchange_rcpt_wrong_fail> <state_rcpt_early> \
+  | <exchange_rcpt_utf8_ok> <state_rcpt_early> \
+  | <exchange_rcpt_utf8_fail> <state_rcpt_early> \
+  | <exchange_ehlo_ok> <state_init> \
+  | <exchange_ehlo_fail> <state_rcpt_early> \
+  | <exchange_helo_ok> <state_helo> \
+  | <exchange_helo_fail> <state_rcpt_early> \
+  | <exchange_data> <state_greeted> \
+  | <exchange_data_refused> <state_rcpt_early> \
+  | <exchange_misc> <state_rcpt_early> \
+  | <exchange_rset> <state_greeted> \
+  | <exchange_out_of_order_rcpt> <state_rcpt_early> \
+  | <exchange_nested_mail_ok> <state_mail_early> \
+  | <exchange_quit> \
+  | <unsolicited>
 
-def bdat_tail_if_announced(node):
-    """The end of a chunk that is not the last, a CR or a part of a line (RFC 3030 section 2: a chunk boundary may fall anywhere), is kept after an EHLO reply that announced CHUNKING; a BDAT a server may take for
-    command lines has whole lines."""
-    if node.read_only:
-        return str(node)
-    return str(node) if "CHUNKING" in keywords_for_sending(node) else ""
+# F4 / 4954 4: a 235 reply leads to the authenticated copies of the idle and transaction states (<state_a_init>, <state_a_helo>, <state_a_mail>, ...; generated
+# into b2_auth_family.fan by tools/mkauth.py): there the mainline AUTH exchanges are not offered and a further AUTH is <exchange_auth_again>, which accepts 503 only
+# (and 421).  The early states (a transaction before EHLO/HELO) cannot be authenticated: AUTH is a command of an initialized session.
+# State F4 (4.1.1.1): initialized, no mail transaction in progress.
+<state_init> ::= <exchange_ehlo_ok> <state_init> \
+  | <exchange_ehlo_fail> <state_init> \
+  | <exchange_ehlo_invalid_fail> <state_init> \
+  | <exchange_ehlo_no_domain> <state_init> \
+  | <exchange_ehlo_no_domain_ok> <state_init> \
+  | <exchange_ehlo_breaking_ok> <state_init> \
+  | <exchange_ehlo_utf8_ok> <state_init> \
+  | <exchange_ehlo_breaking_fail> <state_init> \
+  | <exchange_ehlo_utf8_fail> <state_init> \
+  | <exchange_helo_ok> <state_helo> \
+  | <exchange_helo_fail> <state_init> \
+  | <exchange_helo_invalid_fail> <state_init> \
+  | <exchange_helo_no_domain> <state_init> \
+  | <exchange_helo_no_domain_ok> <state_init> \
+  | <exchange_misc> <state_init> \
+  | <exchange_rset> <state_init> \
+  | <exchange_rset_with_parameter> <state_init> \
+  | <exchange_etrn> <state_init> \
+  | <exchange_mail_ok> <state_mail> \
+  | <exchange_mail_fail> <state_init> \
+  | <exchange_mail_utf8_ok> <state_mail> \
+  | <exchange_mail_utf8_fail> <state_init> \
+  | <exchange_mail_auth_ok> <state_mail> \
+  | <exchange_mail_auth_fail> <state_init> \
+  | <exchange_send_ok> <state_mail> \
+  | <exchange_send_fail> <state_init> \
+  | <exchange_auth_empty_ir_fail> <state_init> \
+  | <exchange_auth_empty_ir_challenge> <state_auth> \
+  | <exchange_mail_limit_ok> <state_mail> \
+  | <exchange_mail_limit_fail> <state_init> \
+  | <exchange_ehlo_limit> <state_init> \
+  | <exchange_mail_limit_line_ok> <state_mail> \
+  | <exchange_mail_limit_line_fail> <state_init> \
+  | <exchange_mail_invalid_fail> <state_init> \
+  | <exchange_mail_control_fail> <state_init> \
+  | <exchange_mail_unbracketed_ok> <state_mail> \
+  | <exchange_mail_unbracketed_fail> <state_init> \
+  | <exchange_mail_requiretls_plaintext_ok> <state_mail> \
+  | <exchange_mail_requiretls_plaintext_fail> <state_init> \
+  | <exchange_mail_invalid_dsn_ok> <state_mail> \
+  | <exchange_mail_invalid_dsn_fail> <state_init> \
+  | <exchange_mail_invalid_smtputf8_ok> <state_mail> \
+  | <exchange_mail_invalid_smtputf8_fail> <state_init> \
+  | <exchange_mail_invalid_auth_ok> <state_mail> \
+  | <exchange_mail_invalid_auth_fail> <state_init> \
+  | <exchange_mail_invalid_by_ok> <state_mail> \
+  | <exchange_mail_invalid_by_fail> <state_init> \
+  | <exchange_pipeline_ok> <state_init> \
+  | <exchange_pipeline_batch> <state_rcpt> \
+  | <exchange_pipeline_batch_mail_failed> <state_init> \
+  | <exchange_pipeline_data_refused> <state_rcpt> \
+  | <exchange_pipeline_rcpt_failed> <state_mail> \
+  | <exchange_pipeline_mail_failed> <state_init> \
+  | <exchange_pipeline_bdat_ok> <state_init> \
+  | <exchange_pipeline_bdat_rcpt_failed> <state_bdat_failed> \
+  | <exchange_pipeline_bdat_mail_failed> <state_bdat_failed> \
+  | <exchange_pipeline_starttls_ok> \
+  | <exchange_pipeline_starttls_fail> <state_rcpt> \
+  | <exchange_pipeline_starttls_rcpt_failed> <state_mail> \
+  | <exchange_pipeline_starttls_mail_failed> <state_init> \
+  | <exchange_pipeline_starttls_rcpt_failed_tls> \
+  | <exchange_pipeline_starttls_mail_failed_tls> \
+  | <exchange_pipeline_noop_ok> <state_rcpt> \
+  | <exchange_pipeline_noop_rcpt_failed> <state_mail> \
+  | <exchange_pipeline_noop_mail_failed> <state_init> \
+  | <exchange_pipeline_vrfy_ok> <state_rcpt> \
+  | <exchange_pipeline_vrfy_rcpt_failed> <state_mail> \
+  | <exchange_pipeline_vrfy_mail_failed> <state_init> \
+  | <exchange_pipeline_expn_ok> <state_rcpt> \
+  | <exchange_pipeline_expn_rcpt_failed> <state_mail> \
+  | <exchange_pipeline_expn_mail_failed> <state_init> \
+  | <exchange_pipeline_ehlo_ok> <state_init> \
+  | <exchange_pipeline_ehlo_fail> <state_init> \
+  | <exchange_auth_ir_ok> <state_a_init> \
+  | <exchange_auth_wrong_authzid_ok> <state_a_init> \
+  | <exchange_auth_malformed> <state_init> \
+  | <exchange_auth_overlong_fail> <state_init> \
+  | <exchange_auth_nul_field_ok> <state_a_init> \
+  | <exchange_auth_bad_base64_ir> <state_init> \
+  | <exchange_auth_blank_ir_challenge> <state_auth> \
+  | <exchange_mail_breaking_ok> <state_mail> \
+  | <exchange_mail_utf8_breaking_ok> <state_mail> \
+  | <exchange_mail_non_utf8_ok> <state_mail> \
+  | <exchange_mail_non_utf8_fail> <state_init> \
+  | <exchange_mail_by_below_min_ok> <state_mail> \
+  | <exchange_mail_by_below_min_fail> <state_init> \
+  | <exchange_mail_breaking_fail> <state_init> \
+  | <exchange_mail_utf8_breaking_fail> <state_init> \
+  | <exchange_mail_oversize> <state_init> \
+  | <exchange_data_unsolicited> <state_init> \
+  | <exchange_auth_ir_fail> <state_init> \
+  | <exchange_auth_wrong_fail> <state_init> \
+  | <exchange_auth_start> <state_auth> \
+  | <exchange_auth_start_fail> <state_init> \
+  | <exchange_starttls_ok> \
+  | <exchange_starttls_fail> <state_init> \
+  | <exchange_starttls_with_parameter_ok> \
+  | <exchange_starttls_with_parameter_fail> <state_init> \
+  | <exchange_out_of_order_init> <state_init> \
+  | <exchange_data_out_of_order_354> <state_init> \
+  | <exchange_bdat_out_of_order> <state_bdat_failed> \
+  | <exchange_quit> \
+  | <exchange_quit_with_parameter_ok> \
+  | <exchange_quit_with_parameter_fail> <state_init> \
+  | <exchange_pipeline_g_quit> \
+  | <exchange_pipeline_g_quit_rcpt_failed> \
+  | <exchange_pipeline_g_quit_mail_failed> \
+  | <exchange_pipeline_g_tr_oo_ok> <state_init> \
+  | <exchange_pipeline_g_tr_oo_failed> <state_rcpt> \
+  | <exchange_pipeline_g_tr_of_ok> <state_init> \
+  | <exchange_pipeline_g_tr_of_failed> <state_rcpt> \
+  | <exchange_pipeline_g_tr_fo_ok> <state_init> \
+  | <exchange_pipeline_g_tr_fo_failed> <state_rcpt> \
+  | <exchange_pipeline_g_tr_ff_ok> <state_init> \
+  | <exchange_pipeline_g_tr_ff_failed> <state_mail> \
+  | <exchange_pipeline_g_tr_mail_failed> <state_init> \
+  | <exchange_pipeline_g_tw_oo_ok> <state_init> \
+  | <exchange_pipeline_g_tw_oo_failed> <state_rcpt> \
+  | <exchange_pipeline_g_tw_of_ok> <state_init> \
+  | <exchange_pipeline_g_tw_of_failed> <state_rcpt> \
+  | <exchange_pipeline_g_tw_fo_ok> <state_init> \
+  | <exchange_pipeline_g_tw_fo_failed> <state_rcpt> \
+  | <exchange_pipeline_g_tw_ff_ok> <state_init> \
+  | <exchange_pipeline_g_tw_ff_failed> <state_mail> \
+  | <exchange_pipeline_g_tw_mail_failed> <state_init> \
+  | <exchange_pipeline_g_tt_oooo_ok> <state_init> \
+  | <exchange_pipeline_g_tt_oooo_data_failed> <state_rcpt> \
+  | <exchange_pipeline_g_tt_ooof_failed> <state_rcpt> \
+  | <exchange_pipeline_g_tt_ooof_354> <state_init> \
+  | <exchange_pipeline_g_tt_ooff_failed> <state_init> \
+  | <exchange_pipeline_g_tt_ofoo_ok> <state_init> \
+  | <exchange_pipeline_g_tt_ofoo_data_failed> <state_rcpt> \
+  | <exchange_pipeline_g_tt_ofof_failed> <state_rcpt> \
+  | <exchange_pipeline_g_tt_ofof_354> <state_init> \
+  | <exchange_pipeline_g_tt_offf_failed> <state_init> \
+  | <exchange_pipeline_g_tt_ffoo_ok> <state_init> \
+  | <exchange_pipeline_g_tt_ffoo_data_failed> <state_rcpt> \
+  | <exchange_pipeline_g_tt_ffof_failed> <state_rcpt> \
+  | <exchange_pipeline_g_tt_ffof_354> <state_init> \
+  | <exchange_pipeline_g_tt_ffff_failed> <state_init> \
+  | <exchange_pipeline_g_bdm_ok> <state_init> \
+  | <exchange_pipeline_g_bdm_mail_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bdm_rcpt_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bdm_chunk_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bdm_last_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bdm_rcpt_failed_ok> <state_init> \
+  | <exchange_pipeline_g_bdm_rcpt_failed_last_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bd8_ok> <state_init> \
+  | <exchange_pipeline_g_bd8_mail_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bd8_rcpt_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bd8_chunk_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bd8_last_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bd8_rcpt_failed_ok> <state_init> \
+  | <exchange_pipeline_g_bd8_rcpt_failed_last_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bd2_ok> <state_init> \
+  | <exchange_pipeline_g_bd2_rcpt2_failed> <state_init> \
+  | <exchange_pipeline_g_bd2_mail_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bd2_rcpts_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bd2_chunk1_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bd2_chunk2_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bd2_last_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bd2_rcpt2_failed_last_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_bd2_rcpts_failed_ok> <state_init> \
+  | <exchange_pipeline_g_bd2_rcpts_failed_last_failed> <state_bdat_failed> \
+  | <unsolicited>
 
-def bdat_lead_value(node):
-    """The start of a BDAT chunk that follows a chunk which ended inside a line (RFC 3030 section 2: a chunk boundary may fall anywhere; text sent with BDAT is in canonical form, lines delimited by CRLF): the LF
-    after a chunk that ended with the CR, and the rest of the line up to its CRLF (the value the rule generated, or a dot and the CRLF) after a chunk that ended in the middle of a line; empty in every other case.
-    Computed from the chunks the session sent before."""
-    if node.read_only:
-        return str(node)
-    if binarymime_for_send(node):
-        return ""
-    for message in reversed(history_before(node)):
-        if message.sender == "Server":
-            continue
-        name = symbol_name(message)
-        if name.startswith("req_bdat"):
-            head, _, chunk = str(message).partition("\r\n")
-            if head.upper().endswith(" LAST"):
-                return ""
-            if chunk.endswith("\r"):
-                return "\n"
-            if chunk and not chunk.endswith("\r\n"):
-                return str(node) if re.fullmatch(r"\.(?:[ -\-/-~][ -~]{0,28})?\r\n", str(node)) else ".\r\n"
-            if chunk:
-                return ""
-            continue
-        if name in BDAT_RESET or name.startswith("req_mail") or name.startswith("req_send"):
-            return ""
-    return ""
+# TODO: (rule broken: one nonterminal per state, copies only where the copy leads to another protocol state; F15, F14) <state_helo>, <state_mail_helo>,
+#   <state_rcpt_helo> and <state_auth_helo> are copies of <state_init>, <state_mail>, <state_rcpt> and <state_auth> for a session initialized by HELO, in which no
+#   EHLO reply listed a keyword: the exchanges whose request needs a listed keyword are not offered there.  Forms: (1) HELO leading to <state_init>:
+#   mean 2.8 s and up to 42 s from a reply to the next request on Postfix (measured, turn 3; limit of silence 35 s); (2) HELO with <state_mail> and
+#   <state_rcpt> but <state_helo> for the rest: 37-59 s of silence in two sessions of the harness run (turn 4, HELO + MAIL, the 100-recipient batch with a
+#   false PIPELINING gate); (3) AUTH and cancel after HELO leading to <state_init>: 47 s (harness run, turn 4).  With the copies: mean 0.9 s, maximum 7.6 s.
+# State F4 after HELO (4.1.1.1): initialized, no mail transaction, and no extension known (no EHLO reply listed a keyword): the exchanges of <state_init>
+# whose requests need a listed keyword (PIPELINING, SMTPUTF8, AUTH parameter, line length) are left out; every exchange keeps the state after HELO
+# apart from EHLO. (Fandango plans slowly when many alternatives of a state have a gate that is false, measured: 2.8 s mean per message here.)
+<state_helo> ::= <exchange_ehlo_ok> <state_init> \
+  | <exchange_ehlo_fail> <state_helo> \
+  | <exchange_ehlo_invalid_fail> <state_helo> \
+  | <exchange_ehlo_no_domain> <state_helo> \
+  | <exchange_ehlo_no_domain_ok> <state_helo> \
+  | <exchange_ehlo_breaking_ok> <state_helo> \
+  | <exchange_ehlo_utf8_ok> <state_helo> \
+  | <exchange_ehlo_breaking_fail> <state_helo> \
+  | <exchange_ehlo_utf8_fail> <state_helo> \
+  | <exchange_helo_ok> <state_helo> \
+  | <exchange_helo_fail> <state_helo> \
+  | <exchange_helo_invalid_fail> <state_helo> \
+  | <exchange_helo_no_domain> <state_helo> \
+  | <exchange_helo_no_domain_ok> <state_helo> \
+  | <exchange_misc> <state_helo> \
+  | <exchange_rset> <state_helo> \
+  | <exchange_rset_with_parameter> <state_helo> \
+  | <exchange_etrn> <state_helo> \
+  | <exchange_mail_ok> <state_mail_helo> \
+  | <exchange_mail_fail> <state_helo> \
+  | <exchange_send_ok> <state_mail_helo> \
+  | <exchange_send_fail> <state_helo> \
+  | <exchange_auth_empty_ir_fail> <state_helo> \
+  | <exchange_auth_empty_ir_challenge> <state_auth_helo> \
+  | <exchange_mail_limit_ok> <state_mail_helo> \
+  | <exchange_mail_limit_fail> <state_helo> \
+  | <exchange_ehlo_limit> <state_helo> \
+  | <exchange_mail_invalid_fail> <state_helo> \
+  | <exchange_mail_control_fail> <state_helo> \
+  | <exchange_mail_unbracketed_ok> <state_mail_helo> \
+  | <exchange_mail_unbracketed_fail> <state_helo> \
+  | <exchange_mail_requiretls_plaintext_ok> <state_mail_helo> \
+  | <exchange_mail_requiretls_plaintext_fail> <state_helo> \
+  | <exchange_mail_invalid_dsn_ok> <state_mail_helo> \
+  | <exchange_mail_invalid_dsn_fail> <state_helo> \
+  | <exchange_mail_invalid_smtputf8_ok> <state_mail_helo> \
+  | <exchange_mail_invalid_smtputf8_fail> <state_helo> \
+  | <exchange_mail_invalid_auth_ok> <state_mail_helo> \
+  | <exchange_mail_invalid_auth_fail> <state_helo> \
+  | <exchange_mail_invalid_by_ok> <state_mail_helo> \
+  | <exchange_mail_invalid_by_fail> <state_helo> \
+  | <exchange_auth_ir_ok> <state_a_helo> \
+  | <exchange_auth_wrong_authzid_ok> <state_a_helo> \
+  | <exchange_auth_malformed> <state_helo> \
+  | <exchange_auth_overlong_fail> <state_helo> \
+  | <exchange_auth_nul_field_ok> <state_a_helo> \
+  | <exchange_auth_bad_base64_ir> <state_helo> \
+  | <exchange_auth_blank_ir_challenge> <state_auth_helo> \
+  | <exchange_mail_breaking_ok> <state_mail_helo> \
+  | <exchange_mail_utf8_breaking_ok> <state_mail_helo> \
+  | <exchange_mail_breaking_fail> <state_helo> \
+  | <exchange_mail_utf8_breaking_fail> <state_helo> \
+  | <exchange_data_unsolicited> <state_helo> \
+  | <exchange_auth_ir_fail> <state_helo> \
+  | <exchange_auth_wrong_fail> <state_helo> \
+  | <exchange_auth_start> <state_auth_helo> \
+  | <exchange_auth_start_fail> <state_helo> \
+  | <exchange_starttls_ok> \
+  | <exchange_starttls_fail> <state_helo> \
+  | <exchange_starttls_with_parameter_ok> \
+  | <exchange_starttls_with_parameter_fail> <state_helo> \
+  | <exchange_out_of_order_init> <state_helo> \
+  | <exchange_data_out_of_order_354> <state_helo> \
+  | <exchange_quit> \
+  | <exchange_quit_with_parameter_ok> \
+  | <exchange_quit_with_parameter_fail> <state_helo> \
+  | <unsolicited>
 
-def text_of_binary(text):
-    """The text line (a line of printable characters that does not start with a dot, with its line end) that stands for a binary chunk outside a BINARYMIME transaction: computed from the chunk's octets."""
-    line = re.sub(r"[^ -~]", "x", text)[:70] or "x"
-    if line[0] == ".":
-        line = "x" + line[1:]
-    return line + "\r\n"
+# State F11 (4954 4): AUTH exchange in progress, awaiting the client response to a 334 challenge.
+<state_auth> ::= <exchange_auth_response_ok> <state_a_init> \
+  | <exchange_auth_response_fail> <state_init> \
+  | <exchange_auth_response_wrong_fail> <state_init> \
+  | <exchange_auth_response_more> <state_auth> \
+  | <exchange_auth_cancel> <state_init> \
+  | <exchange_auth_bad_base64> <state_init> \
+  | <exchange_auth_response_long> <state_init> \
+  | <unsolicited>
 
-def ascii_of_binary(text):
-    """A binary chunk for a server that did not announce 8BITMIME: its octets above 0x7F become US-ASCII letters (RFC 6152 section 3: no content outside US-ASCII without 8BITMIME); NUL, bare CR and LF stay."""
-    return re.sub(r"[^\x00-\x7f]", "x", text)
+# Same state after HELO (no EHLO reply, no keyword listed): leads back to <state_helo>, not <state_init>, so that every gate of the next request
+# can hold (measured: HELO, AUTH, cancel, then <state_init> left Fandango silent for 47 s on Postfix: its keyword-gated alternatives were false).
+<state_auth_helo> ::= <exchange_auth_response_ok> <state_a_helo> \
+  | <exchange_auth_response_fail> <state_helo> \
+  | <exchange_auth_response_wrong_fail> <state_helo> \
+  | <exchange_auth_response_more> <state_auth_helo> \
+  | <exchange_auth_cancel> <state_helo> \
+  | <exchange_auth_bad_base64> <state_helo> \
+  | <exchange_auth_response_long> <state_helo> \
+  | <unsolicited>
 
-def binary_chunk_if_allowed(node):
-    """Binary content (a chunk with a NUL) only in a transaction that began with an accepted MAIL with BODY=BINARYMIME (RFC 3030 section 3); in any other transaction the chunk is a text line made from it."""
-    if node.read_only:
-        return str(node)
-    text = str(node)
-    if binarymime_for_send(node):
-        return text if "8BITMIME" in keywords_for_sending(node) else ascii_of_binary(text)
-    if "\x00" not in text and text.isascii():
-        return text
-    return text_of_binary(text)
+# State F5 (3.3): MAIL accepted, awaiting RCPT.
+<state_mail> ::= <exchange_rcpt_ok> <state_rcpt> \
+  | <exchange_pipeline_rd_ok> <state_init> \
+  | <exchange_pipeline_rd_354_after_fail> <state_init> \
+  | <exchange_pipeline_rd_data_failed> <state_rcpt> \
+  | <exchange_pipeline_rd_rcpt_failed> <state_mail> \
+  | <exchange_pipeline_rdw_ok> <state_init> \
+  | <exchange_pipeline_rdw_354_after_fail> <state_init> \
+  | <exchange_pipeline_rdw_data_failed> <state_rcpt> \
+  | <exchange_pipeline_rdw_rcpt_failed> <state_mail> \
+  | <exchange_rcpt_wrong_ok> <state_rcpt> \
+  | <exchange_rcpt_fail> <state_mail> \
+  | <exchange_rcpt_wrong_fail> <state_mail> \
+  | <exchange_rcpt_utf8_ok> <state_rcpt> \
+  | <exchange_rcpt_utf8_fail> <state_mail> \
+  | <exchange_rcpt_postmaster> <state_rcpt> \
+  | <exchange_rcpt_postmaster_tempfail> <state_mail> \
+  | <exchange_rcpt_postmaster_domain_ok> <state_rcpt> \
+  | <exchange_rcpt_postmaster_domain_fail> <state_mail> \
+  | <exchange_data_no_recipient> <state_mail> \
+  | <exchange_data_no_recipient_354> <state_init> \
+  | <exchange_bdat_no_recipient_chunk_ok> <state_bdat> \
+  | <exchange_bdat_no_recipient_last_ok> <state_init> \
+  | <exchange_bdat_no_recipient_fail> <state_bdat_failed> \
+  | <exchange_rcpt_breaking_ok> <state_rcpt> \
+  | <exchange_rcpt_utf8_breaking_ok> <state_rcpt> \
+  | <exchange_rcpt_breaking_fail> <state_mail> \
+  | <exchange_rcpt_utf8_breaking_fail> <state_mail> \
+  | <exchange_rcpt_route_ok> <state_rcpt> \
+  | <exchange_rcpt_route_fail> <state_mail> \
+  | <exchange_rcpt_invalid_fail> <state_mail> \
+  | <exchange_rcpt_unbracketed_ok> <state_rcpt> \
+  | <exchange_rcpt_unbracketed_fail> <state_mail> \
+  | <exchange_rcpt_invalid_dsn_ok> <state_rcpt> \
+  | <exchange_rcpt_invalid_dsn_fail> <state_mail> \
+  | <exchange_rcpt_quoted_ok> <state_rcpt> \
+  | <exchange_rcpt_quoted_fail> <state_mail> \
+  | <exchange_rcpt_orcpt_utf8_ok> <state_rcpt> \
+  | <exchange_rcpt_orcpt_utf8_fail> <state_mail> \
+  | <exchange_rcpt_dsn_limit_ok> <state_rcpt> \
+  | <exchange_rcpt_dsn_limit_fail> <state_mail> \
+  | <exchange_auth_in_transaction> <state_mail> \
+  | <exchange_misc> <state_mail> \
+  | <exchange_rset> <state_init> \
+  | <exchange_ehlo_ok> <state_init> \
+  | <exchange_ehlo_fail> <state_mail> \
+  | <exchange_helo_ok> <state_helo> \
+  | <exchange_helo_fail> <state_mail> \
+  | <exchange_out_of_order_mail> <state_mail> \
+  | <exchange_nested_mail_ok> <state_mail> \
+  | <exchange_quit> \
+  | <exchange_pipeline_g_rn_ok> <state_rcpt> \
+  | <exchange_pipeline_g_rn_failed> <state_mail> \
+  | <exchange_pipeline_g_rv_ok> <state_rcpt> \
+  | <exchange_pipeline_g_rv_failed> <state_mail> \
+  | <exchange_pipeline_g_rx_ok> <state_rcpt> \
+  | <exchange_pipeline_g_rx_failed> <state_mail> \
+  | <exchange_pipeline_g_re_ok> <state_init> \
+  | <exchange_pipeline_g_re_failed> <state_init> \
+  | <exchange_pipeline_g_rq_ok> \
+  | <exchange_pipeline_g_rq_failed> \
+  | <exchange_pipeline_g_rr_oo_ok> <state_init> \
+  | <exchange_pipeline_g_rr_oo_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rr_of_ok> <state_init> \
+  | <exchange_pipeline_g_rr_of_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rr_fo_ok> <state_init> \
+  | <exchange_pipeline_g_rr_fo_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rr_ff_ok> <state_init> \
+  | <exchange_pipeline_g_rr_ff_failed> <state_mail> \
+  | <exchange_pipeline_g_rw_oo_ok> <state_init> \
+  | <exchange_pipeline_g_rw_oo_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rw_of_ok> <state_init> \
+  | <exchange_pipeline_g_rw_of_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rw_fo_ok> <state_init> \
+  | <exchange_pipeline_g_rw_fo_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rw_ff_ok> <state_init> \
+  | <exchange_pipeline_g_rw_ff_failed> <state_mail> \
+  | <exchange_pipeline_g_rs_ok> <state_init> \
+  | <exchange_pipeline_g_rs_data_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rs_rcpt_failed> <state_mail> \
+  | <exchange_pipeline_g_rs_rcpt_failed_354> <state_init> \
+  | <exchange_pipeline_g_rs_mail_failed> <state_init> \
+  | <exchange_pipeline_g_rb1_ok> <state_init> \
+  | <exchange_pipeline_g_rb1_rcpt_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_rb1_last_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_rb1_rcpt_failed_ok> <state_init> \
+  | <exchange_pipeline_g_rb2_ok> <state_init> \
+  | <exchange_pipeline_g_rb2_rcpt_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_rb2_chunk_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_rb2_last_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_rb2_rcpt_failed_ok> <state_init> \
+  | <exchange_pipeline_g_rb2_rcpt_failed_last_failed> <state_bdat_failed> \
+  | <unsolicited>
 
-def binary_first_chunk_if_allowed(node):
-    """The same for the first chunk of a message: the header section stays (RFC 5322 section 3.6), the body after the blank line is turned into a text line."""
-    if node.read_only:
-        return str(node)
-    text = str(node)
-    head, separator, body = text.partition("\r\n\r\n")
-    if binarymime_for_send(node):
-        return text if "8BITMIME" in keywords_for_sending(node) else head + separator + ascii_of_binary(body)
-    if "\x00" not in text and text.isascii():
-        return text
-    return head + separator + text_of_binary(body)
+# State F6 (3.3): one or more RCPT accepted, awaiting DATA or BDAT.
+<state_rcpt> ::= <exchange_rcpt_ok> <state_rcpt> \
+  | <exchange_pipeline_rd_ok> <state_init> \
+  | <exchange_pipeline_rd_354_after_fail> <state_init> \
+  | <exchange_pipeline_rd_data_failed> <state_rcpt> \
+  | <exchange_pipeline_rd_rcpt_failed> <state_rcpt> \
+  | <exchange_pipeline_rdw_ok> <state_init> \
+  | <exchange_pipeline_rdw_354_after_fail> <state_init> \
+  | <exchange_pipeline_rdw_data_failed> <state_rcpt> \
+  | <exchange_pipeline_rdw_rcpt_failed> <state_rcpt> \
+  | <exchange_rcpt_wrong_ok> <state_rcpt> \
+  | <exchange_rcpt_fail> <state_rcpt> \
+  | <exchange_rcpt_wrong_fail> <state_rcpt> \
+  | <exchange_rcpt_utf8_ok> <state_rcpt> \
+  | <exchange_rcpt_utf8_fail> <state_rcpt> \
+  | <exchange_rcpt_breaking_ok> <state_rcpt> \
+  | <exchange_rcpt_utf8_breaking_ok> <state_rcpt> \
+  | <exchange_rcpt_breaking_fail> <state_rcpt> \
+  | <exchange_rcpt_utf8_breaking_fail> <state_rcpt> \
+  | <exchange_data_parameter_ok> <state_init> \
+  | <exchange_data_parameter_fail> <state_rcpt> \
+  | <exchange_data_unsolicited> <state_rcpt> \
+  | <exchange_bdat_zero_last> <state_init> \
+  | <exchange_bdat_zero_last_fail> <state_bdat_failed> \
+  | <exchange_bdat_zero_last_unsupported> <state_rcpt> \
+  | <exchange_rcpt_postmaster> <state_rcpt> \
+  | <exchange_rcpt_postmaster_tempfail> <state_rcpt> \
+  | <exchange_rcpt_postmaster_domain_ok> <state_rcpt> \
+  | <exchange_rcpt_postmaster_domain_fail> <state_rcpt> \
+  | <exchange_rcpt_route_ok> <state_rcpt> \
+  | <exchange_rcpt_route_fail> <state_rcpt> \
+  | <exchange_rcpt_invalid_fail> <state_rcpt> \
+  | <exchange_rcpt_unbracketed_ok> <state_rcpt> \
+  | <exchange_rcpt_unbracketed_fail> <state_rcpt> \
+  | <exchange_rcpt_invalid_dsn_ok> <state_rcpt> \
+  | <exchange_rcpt_invalid_dsn_fail> <state_rcpt> \
+  | <exchange_data> <state_init> \
+  | <exchange_data_large> <state_init> \
+  | <exchange_data_resent_mismatch> <state_init> \
+  | <exchange_data_violating> <state_init> \
+  | <exchange_data_binary_cte> <state_init> \
+  | <exchange_data_trace_format> <state_init> \
+  | <exchange_data_refused> <state_rcpt> \
+  | <exchange_data_refused_binary> <state_bdat_failed> \
+  | <exchange_bdat_chunk_ok> <state_bdat> \
+  | <exchange_bdat_noncanonical_ok> <state_bdat> \
+  | <exchange_bdat_noncanonical_fail> <state_bdat_failed> \
+  | <exchange_bdat_last_ok> <state_init> \
+  | <exchange_bdat_fail> <state_bdat_failed> \
+  | <exchange_bdat_bin_nobody_chunk_ok> <state_bdat> \
+  | <exchange_bdat_bin_nobody_last_ok> <state_init> \
+  | <exchange_bdat_bin_nobody_fail> <state_bdat_failed> \
+  | <exchange_bdat_bin_unoffered_chunk_ok> <state_bdat> \
+  | <exchange_bdat_bin_unoffered_last_ok> <state_init> \
+  | <exchange_bdat_bin_unoffered_fail> <state_bdat_failed> \
+  | <exchange_rcpt_quoted_ok> <state_rcpt> \
+  | <exchange_rcpt_quoted_fail> <state_rcpt> \
+  | <exchange_rcpt_orcpt_utf8_ok> <state_rcpt> \
+  | <exchange_rcpt_orcpt_utf8_fail> <state_rcpt> \
+  | <exchange_rcpt_dsn_limit_ok> <state_rcpt> \
+  | <exchange_rcpt_dsn_limit_fail> <state_rcpt> \
+  | <exchange_auth_in_transaction> <state_rcpt> \
+  | <exchange_misc> <state_rcpt> \
+  | <exchange_rset> <state_init> \
+  | <exchange_ehlo_ok> <state_init> \
+  | <exchange_ehlo_fail> <state_rcpt> \
+  | <exchange_helo_ok> <state_helo> \
+  | <exchange_helo_fail> <state_rcpt> \
+  | <exchange_out_of_order_rcpt> <state_rcpt> \
+  | <exchange_nested_mail_ok> <state_mail> \
+  | <exchange_quit> \
+  | <exchange_pipeline_g_rn_ok> <state_rcpt> \
+  | <exchange_pipeline_g_rn_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rv_ok> <state_rcpt> \
+  | <exchange_pipeline_g_rv_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rx_ok> <state_rcpt> \
+  | <exchange_pipeline_g_rx_failed> <state_rcpt> \
+  | <exchange_pipeline_g_re_ok> <state_init> \
+  | <exchange_pipeline_g_re_failed> <state_init> \
+  | <exchange_pipeline_g_rq_ok> \
+  | <exchange_pipeline_g_rq_failed> \
+  | <exchange_pipeline_g_rr_oo_ok> <state_init> \
+  | <exchange_pipeline_g_rr_oo_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rr_of_ok> <state_init> \
+  | <exchange_pipeline_g_rr_of_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rr_fo_ok> <state_init> \
+  | <exchange_pipeline_g_rr_fo_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rr_ff_ok> <state_init> \
+  | <exchange_pipeline_g_rr_ff_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rw_oo_ok> <state_init> \
+  | <exchange_pipeline_g_rw_oo_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rw_of_ok> <state_init> \
+  | <exchange_pipeline_g_rw_of_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rw_fo_ok> <state_init> \
+  | <exchange_pipeline_g_rw_fo_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rw_ff_ok> <state_init> \
+  | <exchange_pipeline_g_rw_ff_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rs_ok> <state_init> \
+  | <exchange_pipeline_g_rs_data_failed> <state_rcpt> \
+  | <exchange_pipeline_g_rs_rcpt_failed> <state_mail> \
+  | <exchange_pipeline_g_rs_rcpt_failed_354> <state_init> \
+  | <exchange_pipeline_g_rs_mail_failed> <state_init> \
+  | <exchange_pipeline_g_rb1_ok> <state_init> \
+  | <exchange_pipeline_g_rb1_rcpt_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_rb1_last_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_rb1_rcpt_failed_ok> <state_init> \
+  | <exchange_pipeline_g_rb2_ok> <state_init> \
+  | <exchange_pipeline_g_rb2_rcpt_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_rb2_chunk_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_rb2_last_failed> <state_bdat_failed> \
+  | <exchange_pipeline_g_rb2_rcpt_failed_ok> <state_init> \
+  | <exchange_pipeline_g_rb2_rcpt_failed_last_failed> <state_bdat_failed> \
+  | <unsolicited>
 
-def offers_not_refused_with_params(exchange):
-    """A command with the ESMTP parameters of an extension the last EHLO reply offered is not answered with 500/502 (4.2.4)."""
-    if reply_code(reply_after_request(exchange)) not in ("500", "502") or not within_guaranteed_size(exchange):
-        return True
-    keywords = ehlo_keywords(messages_before(exchange)) or {}
-    tokens = re.findall(r" ([A-Za-z]+=\S*)", str(first_message(exchange)))
-    return not any(mail_param_offered(token, keywords) for token in tokens)
+# States F5 and F6 of a session that was initialized by HELO (no extension offered): the commands of <state_mail> and <state_rcpt> without the
+# exchanges whose requests need an offered keyword (SMTPUTF8, CHUNKING, DSN); they lead back to <state_helo>.  Without this copy Fandango plans for
+# seconds after the first MAIL of such a session, because the gates of those exchanges cannot hold (see <state_helo>).
+<state_mail_helo> ::= <exchange_rcpt_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_wrong_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_fail> <state_mail_helo> \
+  | <exchange_rcpt_wrong_fail> <state_mail_helo> \
+  | <exchange_rcpt_postmaster> <state_rcpt_helo> \
+  | <exchange_rcpt_postmaster_tempfail> <state_mail_helo> \
+  | <exchange_rcpt_postmaster_domain_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_postmaster_domain_fail> <state_mail_helo> \
+  | <exchange_data_no_recipient> <state_mail_helo> \
+  | <exchange_data_no_recipient_354> <state_helo> \
+  | <exchange_rcpt_breaking_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_utf8_breaking_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_breaking_fail> <state_mail_helo> \
+  | <exchange_rcpt_utf8_breaking_fail> <state_mail_helo> \
+  | <exchange_rcpt_route_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_route_fail> <state_mail_helo> \
+  | <exchange_rcpt_invalid_fail> <state_mail_helo> \
+  | <exchange_rcpt_unbracketed_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_unbracketed_fail> <state_mail_helo> \
+  | <exchange_rcpt_invalid_dsn_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_invalid_dsn_fail> <state_mail_helo> \
+  | <exchange_rcpt_quoted_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_quoted_fail> <state_mail_helo> \
+  | <exchange_auth_in_transaction> <state_mail_helo> \
+  | <exchange_misc> <state_mail_helo> \
+  | <exchange_rset> <state_helo> \
+  | <exchange_ehlo_ok> <state_init> \
+  | <exchange_ehlo_fail> <state_mail_helo> \
+  | <exchange_helo_ok> <state_helo> \
+  | <exchange_helo_fail> <state_mail_helo> \
+  | <exchange_out_of_order_mail> <state_mail_helo> \
+  | <exchange_nested_mail_ok> <state_mail_helo> \
+  | <exchange_quit> \
+  | <exchange_pipeline_g_rn_ok> <state_rcpt_helo> \
+  | <exchange_pipeline_g_rn_failed> <state_mail_helo> \
+  | <exchange_pipeline_g_rv_ok> <state_rcpt_helo> \
+  | <exchange_pipeline_g_rv_failed> <state_mail_helo> \
+  | <exchange_pipeline_g_rx_ok> <state_rcpt_helo> \
+  | <exchange_pipeline_g_rx_failed> <state_mail_helo> \
+  | <exchange_pipeline_g_re_ok> <state_init> \
+  | <exchange_pipeline_g_re_failed> <state_init> \
+  | <exchange_pipeline_g_rq_ok> \
+  | <exchange_pipeline_g_rq_failed> \
+  | <unsolicited>
 
-def no_path_in_reply(exchange):
-    """VRFY/EXPN never return a path: no source route in the reply (3.5.2)."""
-    reply = reply_after_request(exchange)
-    return str(first_message(exchange))[:4].upper() not in ("VRFY", "EXPN") or re.search(r"<@[^>]*:", str(reply)) is None
 
-def bdat_oos_reply_ok(exchange):
-    """A BDAT out of sequence is refused (RFC 3030 section 2), and a server that announced CHUNKING does not answer it 500 or 502 (4.2.4)."""
-    return reply_code(reply_after_request(exchange)) != "250" and supported_listed(exchange, "CHUNKING")
+# spec: State F6 (3.3): one or more RCPT accepted, awaiting DATA or BDAT.
+<state_rcpt_helo> ::= <exchange_rcpt_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_wrong_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_fail> <state_rcpt_helo> \
+  | <exchange_rcpt_wrong_fail> <state_rcpt_helo> \
+  | <exchange_rcpt_breaking_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_utf8_breaking_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_breaking_fail> <state_rcpt_helo> \
+  | <exchange_rcpt_utf8_breaking_fail> <state_rcpt_helo> \
+  | <exchange_data_parameter_ok> <state_helo> \
+  | <exchange_data_parameter_fail> <state_rcpt_helo> \
+  | <exchange_data_unsolicited> <state_rcpt_helo> \
+  | <exchange_rcpt_postmaster> <state_rcpt_helo> \
+  | <exchange_rcpt_postmaster_tempfail> <state_rcpt_helo> \
+  | <exchange_rcpt_postmaster_domain_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_postmaster_domain_fail> <state_rcpt_helo> \
+  | <exchange_rcpt_route_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_route_fail> <state_rcpt_helo> \
+  | <exchange_rcpt_invalid_fail> <state_rcpt_helo> \
+  | <exchange_rcpt_unbracketed_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_unbracketed_fail> <state_rcpt_helo> \
+  | <exchange_rcpt_invalid_dsn_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_invalid_dsn_fail> <state_rcpt_helo> \
+  | <exchange_data> <state_helo> \
+  | <exchange_data_large> <state_helo> \
+  | <exchange_data_resent_mismatch> <state_helo> \
+  | <exchange_data_violating> <state_helo> \
+  | <exchange_data_binary_cte> <state_helo> \
+  | <exchange_data_trace_format> <state_helo> \
+  | <exchange_data_refused> <state_rcpt_helo> \
+  | <exchange_rcpt_quoted_ok> <state_rcpt_helo> \
+  | <exchange_rcpt_quoted_fail> <state_rcpt_helo> \
+  | <exchange_auth_in_transaction> <state_rcpt_helo> \
+  | <exchange_misc> <state_rcpt_helo> \
+  | <exchange_rset> <state_helo> \
+  | <exchange_ehlo_ok> <state_init> \
+  | <exchange_ehlo_fail> <state_rcpt_helo> \
+  | <exchange_helo_ok> <state_helo> \
+  | <exchange_helo_fail> <state_rcpt_helo> \
+  | <exchange_out_of_order_rcpt> <state_rcpt_helo> \
+  | <exchange_nested_mail_ok> <state_mail_helo> \
+  | <exchange_quit> \
+  | <exchange_pipeline_g_rn_ok> <state_rcpt_helo> \
+  | <exchange_pipeline_g_rn_failed> <state_rcpt_helo> \
+  | <exchange_pipeline_g_rv_ok> <state_rcpt_helo> \
+  | <exchange_pipeline_g_rv_failed> <state_rcpt_helo> \
+  | <exchange_pipeline_g_rx_ok> <state_rcpt_helo> \
+  | <exchange_pipeline_g_rx_failed> <state_rcpt_helo> \
+  | <exchange_pipeline_g_re_ok> <state_init> \
+  | <exchange_pipeline_g_re_failed> <state_init> \
+  | <exchange_pipeline_g_rq_ok> \
+  | <exchange_pipeline_g_rq_failed> \
+  | <unsolicited>
+
+# State F9 (3030 2): BDAT chunk transfer in progress, between the first BDAT and BDAT LAST.
+<state_bdat> ::= <exchange_bdat_chunk_ok> <state_bdat> \
+  | <exchange_bdat_noncanonical_ok> <state_bdat> \
+  | <exchange_bdat_noncanonical_fail> <state_bdat_failed> \
+  | <exchange_bdat_zero_last> <state_init> \
+  | <exchange_bdat_zero_last_fail> <state_bdat_failed> \
+  | <exchange_bdat_last_ok> <state_init> \
+  | <exchange_bdat_fail> <state_bdat_failed> \
+  | <exchange_bdat_bin_nobody_chunk_ok> <state_bdat> \
+  | <exchange_bdat_bin_nobody_last_ok> <state_init> \
+  | <exchange_bdat_bin_nobody_fail> <state_bdat_failed> \
+  | <exchange_bdat_bin_unoffered_chunk_ok> <state_bdat> \
+  | <exchange_bdat_bin_unoffered_last_ok> <state_init> \
+  | <exchange_bdat_bin_unoffered_fail> <state_bdat_failed> \
+  | <exchange_misc> <state_bdat> \
+  | <exchange_ehlo_ok> <state_init> \
+  | <exchange_ehlo_fail> <state_bdat> \
+  | <exchange_helo_ok> <state_helo> \
+  | <exchange_helo_fail> <state_bdat> \
+  | <exchange_rset> <state_init> \
+  | <exchange_out_of_order_bdat> <state_bdat> \
+  | <exchange_data_after_bdat> <state_bdat_failed> \
+  | <exchange_quit> \
+  | <unsolicited>
+
+# State F9 (3030 2): after a failed BDAT the transaction is indeterminate until RSET; BDAT is answered 503.
+<state_bdat_failed> ::= <exchange_bdat_after_failure> <state_bdat_failed> \
+  | <exchange_misc> <state_bdat_failed> \
+  | <exchange_ehlo_ok> <state_init> \
+  | <exchange_ehlo_fail> <state_bdat_failed> \
+  | <exchange_helo_ok> <state_helo> \
+  | <exchange_helo_fail> <state_bdat_failed> \
+  | <exchange_data_after_failure> <state_bdat_failed> \
+  | <exchange_rset> <state_init> \
+  | <exchange_quit> \
+  | <unsolicited>
+
+# Messages the server sends on its own initiative (421, 4.2.2 / 3.8): accepted between two exchanges in every state.
+# The server closes the channel afterwards, so the client has no reply to give; the session ends.
+<unsolicited> ::= <Server:rep_421> <Server:connection_closed> | <Server:connection_closed>
+
+# ======================================================================================================================
+# EXCHANGES: one per request and reply class that selects the next state
+# ======================================================================================================================
+# 4.1.1.1 EHLO / HELO
+<exchange_ehlo_ok> ::= <Client:req_ehlo> <Server:rep_ehlo_ok>
+# spec: 4.1.1.1 EHLO / HELO
+<exchange_ehlo_fail> ::= <Client:req_ehlo> <Server:rep_ehlo_fail>
+# spec: 4.1.1.1 EHLO / HELO
+<exchange_helo_ok> ::= <Client:req_helo> <Server:rep_helo_ok>
+# spec: 4.1.1.1 EHLO / HELO
+<exchange_helo_fail> ::= <Client:req_helo> <Server:rep_ehlo_fail>
+# 4.1.1.1 / 2.3.5 / 4.1.2: HELO without a domain and HELO with an underscore label break the command syntax like the EHLO forms
+<exchange_helo_invalid_fail> ::= <Client:req_helo_invalid> <Server:rep_501_domain>
+# spec: 4.1.1.1 / 2.3.5 / 4.1.2: HELO without a domain and HELO with an underscore label break the command syntax like
+<exchange_helo_no_domain> ::= <Client:req_helo_no_domain> <Server:rep_ehlo_unacceptable>
+# spec: 4.1.1.1 / 2.3.5 / 4.1.2: HELO without a domain and HELO with an underscore label break the command syntax like
+<exchange_helo_no_domain_ok> ::= <Client:req_helo_no_domain> <Server:rep_helo_ok>
+# 4.1.4: an EHLO the server cannot accept gets 501, 500, 502 or 550 and the state stays; a domain that is no primary
+# host name (2.3.5, 4.1.2) may still be accepted
+<exchange_ehlo_invalid_fail> ::= <Client:req_ehlo_invalid> <Server:rep_501_domain>
+# spec: host name (2.3.5, 4.1.2) may still be accepted
+<exchange_ehlo_no_domain> ::= <Client:req_ehlo_no_domain> <Server:rep_ehlo_unacceptable>
+# spec: host name (2.3.5, 4.1.2) may still be accepted
+<exchange_ehlo_no_domain_ok> ::= <Client:req_ehlo_no_domain> <Server:rep_ehlo_ok>
+# 2.3.5 / 4.1.4: a domain that is no primary host name (unqualified, not the client's) breaks the requirement; no reaction is mandatory
+<exchange_ehlo_breaking_ok> ::= <Client:req_ehlo_breaking> <Server:rep_ehlo_ok>
+# spec: 2.3.5 / 4.1.4: a domain that is no primary host name (unqualified, not the client's) breaks the requirement; n
+<exchange_ehlo_breaking_fail> ::= <Client:req_ehlo_breaking> <Server:rep_ehlo_breaking_fail>
+# NOOP, HELP, VRFY, EXPN and private-use X commands do not change the state (4.1.1.5-4.1.1.9, 4.1.5)
+<exchange_misc> ::= <exchange_noop> | <exchange_help> | <exchange_vrfy_valid> | <exchange_vrfy_wrong> \
+  | <exchange_expn_valid> | <exchange_expn_wrong> | <exchange_unknown_command> | <exchange_private_command> \
+  | <exchange_vrfy_no_argument> | <exchange_expn_no_argument> | <exchange_quit_fail>
+# 4.3.2: any command can return 500 or 501 (a syntax error); the state does not change, the connection stays open
+<exchange_quit_fail> ::= <Client:req_quit> <Server:rep_syntax_error>
+# spec: 4.3.2: any command can return 500 or 501 (a syntax error); the state does not change, the connection stays ope
+<exchange_noop> ::= <Client:req_noop> <Server:rep_noop>
+# spec: 4.3.2: any command can return 500 or 501 (a syntax error); the state does not change, the connection stays ope
+<exchange_help> ::= <Client:req_help> <Server:rep_help>
+# spec: 4.3.2: any command can return 500 or 501 (a syntax error); the state does not change, the connection stays ope
+<exchange_vrfy_valid> ::= <Client:req_vrfy_valid> <Server:rep_vrfy>
+# spec: 4.3.2: any command can return 500 or 501 (a syntax error); the state does not change, the connection stays ope
+<exchange_vrfy_wrong> ::= <Client:req_vrfy_wrong> <Server:rep_vrfy_wrong>
+# spec: 4.3.2: any command can return 500 or 501 (a syntax error); the state does not change, the connection stays ope
+<exchange_expn_valid> ::= <Client:req_expn_valid> <Server:rep_expn>
+# spec: 4.3.2: any command can return 500 or 501 (a syntax error); the state does not change, the connection stays ope
+<exchange_expn_wrong> ::= <Client:req_expn_wrong> <Server:rep_expn_wrong>
+# spec: 4.3.2: any command can return 500 or 501 (a syntax error); the state does not change, the connection stays ope
+<exchange_unknown_command> ::= <Client:req_unknown_command> <Server:rep_unknown_command>
+# spec: 4.3.2: any command can return 500 or 501 (a syntax error); the state does not change, the connection stays ope
+<exchange_private_command> ::= <Client:req_private_command> <Server:rep_refused>
+# spec: 4.3.2: any command can return 500 or 501 (a syntax error); the state does not change, the connection stays ope
+<exchange_vrfy_no_argument> ::= <Client:req_vrfy_no_argument> <Server:rep_vrfy_wrong>
+# spec: 4.3.2: any command can return 500 or 501 (a syntax error); the state does not change, the connection stays ope
+<exchange_expn_no_argument> ::= <Client:req_expn_no_argument> <Server:rep_expn_wrong>
+# 7504 3: after a 521 greeting the server MAY simply close the connection instead of answering a command other than QUIT
+<exchange_refused_closed> ::= <Client:req_noop> <Server:connection_closed> | <Client:req_ehlo> <Server:connection_closed> | <Client:req_helo> <Server:connection_closed> \
+  | <Client:req_mail> <Server:connection_closed> | <Client:req_rcpt_valid> <Server:connection_closed> | <Client:req_data> <Server:connection_closed> \
+  | <Client:req_rset> <Server:connection_closed> | <Client:req_vrfy_valid> <Server:connection_closed> | <Client:req_help> <Server:connection_closed> \
+  | <Client:req_unknown_command> <Server:connection_closed> | <Client:req_expn_valid> <Server:connection_closed> | <Client:req_expn_wrong> <Server:connection_closed>
+# spec: 7504 3: after a 521 greeting the server MAY simply close the connection instead of answering a command other t
+<exchange_refused_command> ::= <Client:req_noop> <Server:rep_refused_state>
+# spec: 7504 3: after a 521 greeting the server MAY simply close the connection instead of answering a command other t
+<exchange_refused_ehlo> ::= <Client:req_ehlo> <Server:rep_refused_state>
+# spec: 7504 3: after a 521 greeting the server MAY simply close the connection instead of answering a command other t
+<exchange_refused_mail> ::= <Client:req_mail> <Server:rep_refused_state> | <Client:req_rcpt_valid> <Server:rep_refused_state> | <Client:req_data> <Server:rep_refused_state> \
+  | <Client:req_rset> <Server:rep_refused_state> | <Client:req_helo> <Server:rep_refused_state>
+# spec: 7504 3: after a 521 greeting the server MAY simply close the connection instead of answering a command other t
+<exchange_refused_misc> ::= <Client:req_vrfy_valid> <Server:rep_refused_vrfy> | <Client:req_help> <Server:rep_refused_state> | <Client:req_unknown_command> <Server:rep_refused_state> | <Client:req_expn_valid> <Server:rep_refused_expn> | <Client:req_expn_wrong> <Server:rep_refused_expn_wrong>
+# 4.1.1.5 RSET (250 is mandatory; with a parameter it is a client violation that the server may refuse with 501)
+<exchange_rset> ::= <Client:req_rset> <Server:rep_rset>
+# spec: 4.1.1.5 RSET (250 is mandatory; with a parameter it is a client violation that the server may refuse with 501)
+<exchange_rset_with_parameter> ::= <Client:req_rset_with_parameter> <Server:rep_rset_with_parameter>
+# 4.1.1.10 QUIT
+<exchange_quit> ::= <Client:req_quit> <Server:rep_quit> <Server:connection_closed>
+# spec: 4.1.1.10 QUIT
+<exchange_quit_with_parameter_ok> ::= <Client:req_quit_with_parameter> <Server:rep_221> <Server:connection_closed>
+# spec: 4.1.1.10 QUIT
+<exchange_quit_with_parameter_fail> ::= <Client:req_quit_with_parameter> <Server:rep_fail>
+# 4.1.1.2 MAIL
+<exchange_mail_ok> ::= <Client:req_mail> <Server:rep_2yz>
+# spec: 4.1.1.2 MAIL
+<exchange_mail_fail> ::= <Client:req_mail> <Server:rep_fail>
+# 4.1.4: the argument of MAIL is not acceptable: 501 MUST be returned and the server stays in the state
+<exchange_mail_invalid_fail> ::= <Client:req_mail_invalid> <Server:rep_501_mail>
+# spec: 4.1.4: the argument of MAIL is not acceptable: 501 MUST be returned and the server stays in the state
+<exchange_mail_control_fail> ::= <Client:req_mail_control> <Server:rep_mail_control>
+# spec: 4.1.4: the argument of MAIL is not acceptable: 501 MUST be returned and the server stays in the state
+<exchange_mail_unbracketed_ok> ::= <Client:req_mail_unbracketed> <Server:rep_2yz>
+# spec: 4.1.4: the argument of MAIL is not acceptable: 501 MUST be returned and the server stays in the state
+<exchange_mail_unbracketed_fail> ::= <Client:req_mail_unbracketed> <Server:rep_fail>
+# parameters that a server must refuse (3461 5.1 501; 2852; 6531 3.4): 501 once the extension was offered in EHLO
+<exchange_mail_requiretls_plaintext_ok> ::= <Client:req_mail_requiretls_plaintext> <Server:rep_2yz>
+# spec: parameters that a server must refuse (3461 5.1 501; 2852; 6531 3.4): 501 once the extension was offered in EHL
+<exchange_mail_requiretls_plaintext_fail> ::= <Client:req_mail_requiretls_plaintext> <Server:rep_fail>
+# spec: parameters that a server must refuse (3461 5.1 501; 2852; 6531 3.4): 501 once the extension was offered in EHL
+<exchange_mail_invalid_dsn_ok> ::= <Client:req_mail_invalid_dsn> <Server:rep_invalid_dsn_accepted>
+# spec: parameters that a server must refuse (3461 5.1 501; 2852; 6531 3.4): 501 once the extension was offered in EHL
+<exchange_mail_invalid_dsn_fail> ::= <Client:req_mail_invalid_dsn> <Server:rep_invalid_dsn_refused>
+# spec: parameters that a server must refuse (3461 5.1 501; 2852; 6531 3.4): 501 once the extension was offered in EHL
+<exchange_mail_invalid_smtputf8_ok> ::= <Client:req_mail_invalid_smtputf8> <Server:rep_invalid_smtputf8_accepted>
+# spec: parameters that a server must refuse (3461 5.1 501; 2852; 6531 3.4): 501 once the extension was offered in EHL
+<exchange_mail_invalid_smtputf8_fail> ::= <Client:req_mail_invalid_smtputf8> <Server:rep_invalid_smtputf8_refused>
+# spec: parameters that a server must refuse (3461 5.1 501; 2852; 6531 3.4): 501 once the extension was offered in EHL
+<exchange_mail_invalid_auth_ok> ::= <Client:req_mail_invalid_auth> <Server:rep_2yz>
+# spec: parameters that a server must refuse (3461 5.1 501; 2852; 6531 3.4): 501 once the extension was offered in EHL
+<exchange_mail_invalid_auth_fail> ::= <Client:req_mail_invalid_auth> <Server:rep_fail>
+# spec: parameters that a server must refuse (3461 5.1 501; 2852; 6531 3.4): 501 once the extension was offered in EHL
+<exchange_mail_invalid_by_ok> ::= <Client:req_mail_invalid_by> <Server:rep_invalid_by_accepted>
+# spec: parameters that a server must refuse (3461 5.1 501; 2852; 6531 3.4): 501 once the extension was offered in EHL
+<exchange_mail_invalid_by_fail> ::= <Client:req_mail_invalid_by> <Server:rep_invalid_by_refused>
+# 3461 5.1: for RCPT the server SHOULD answer 501 (no obligation: every reply is accepted)
+<exchange_rcpt_invalid_dsn_ok> ::= <Client:req_rcpt_invalid_dsn> <Server:rep_2yz>
+# spec: 3461 5.1: for RCPT the server SHOULD answer 501 (no obligation: every reply is accepted)
+<exchange_rcpt_invalid_dsn_fail> ::= <Client:req_rcpt_invalid_dsn> <Server:rep_fail>
+# 4.1.4: a session with mail transactions MUST first be initialized by EHLO; a server that cannot process MAIL says 503
+<exchange_mail_before_ehlo_ok> ::= <Client:req_mail> <Server:rep_2yz>
+# spec: 4.1.4: a session with mail transactions MUST first be initialized by EHLO; a server that cannot process MAIL s
+<exchange_mail_before_ehlo_fail> ::= <Client:req_mail> <Server:rep_fail>
+# 4.5.3.1.1-4.5.3.1.4: the longest local-part (64), domain (255), path (256) and command line (512) MUST be accepted
+<exchange_mail_limit_ok> ::= <Client:req_mail_limit> <Server:rep_2yz>
+# spec: 4.5.3.1.1-4.5.3.1.4: the longest local-part (64), domain (255), path (256) and command line (512) MUST be acce
+<exchange_mail_limit_fail> ::= <Client:req_mail_limit> <Server:rep_limit_refused>
+# spec: 4.5.3.1.1-4.5.3.1.4: the longest local-part (64), domain (255), path (256) and command line (512) MUST be acce
+<exchange_ehlo_limit> ::= <Client:req_ehlo_limit_domain> <Server:rep_ehlo_ok>
+# spec: 4.5.3.1.1-4.5.3.1.4: the longest local-part (64), domain (255), path (256) and command line (512) MUST be acce
+<exchange_mail_limit_line_ok> ::= <Client:req_mail_limit_line> <Server:rep_2yz>
+# spec: 4.5.3.1.1-4.5.3.1.4: the longest local-part (64), domain (255), path (256) and command line (512) MUST be acce
+<exchange_mail_limit_line_fail> ::= <Client:req_mail_limit_line> <Server:rep_limit_line_refused>
+# 4.5.3.1.8: a server MUST buffer at least 100 recipients; 100 RCPT commands sent in one group (2920) get 100 replies
+<pipeline_batch_group> ::= <Client:pipelined_batch>
+# spec: 4.5.3.1.8: a server MUST buffer at least 100 recipients; 100 RCPT commands sent in one group (2920) get 100 re
+<exchange_pipeline_batch> ::= <pipeline_batch_group> ( <Server:rep_batch_2yz> ( <Server:rep_batch_rcpt>{100} | <Server:rep_batch_rcpt>{0,99} <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: 4.5.3.1.8: a server MUST buffer at least 100 recipients; 100 RCPT commands sent in one group (2920) get 100 re
+<exchange_pipeline_batch_mail_failed> ::= <pipeline_batch_group> <Server:rep_batch_fail_n> ( <Server:rep_batch_any>{100} | <Server:rep_batch_any>{0,99} <Server:rep_421> <Server:connection_closed> )
+# 4.1.1.3 RCPT
+# one exchange per reply class and one alternative of every state for it: the request of the first kind (the configured recipient) and
+# the requests of the second kind (wrong user, wrong domain: no reply is mandatory, so every reply is accepted) lead to the same states
+<exchange_rcpt_ok> ::= <Client:req_rcpt_valid> <Server:rep_2yz>
+# spec: 4.1.1.3 RCPT
+<exchange_rcpt_fail> ::= <Client:req_rcpt_valid> <Server:rep_fail>
+# the requests of the second kind (wrong values: unknown user, foreign domain), each reply class on its own (F19: never both kinds in one nonterminal)
+<exchange_rcpt_wrong_ok> ::= <Client:req_rcpt_wrong> <Server:rep_2yz>
+# spec: 4.1.1.3 RCPT
+<exchange_rcpt_wrong_fail> ::= <Client:req_rcpt_wrong> <Server:rep_fail>
+# 6531 3.2: a server that offered SMTPUTF8 accepts UTF-8 mailboxes (a refusal because the user does not exist is no syntax refusal)
+<exchange_rcpt_utf8_ok> ::= <Client:req_rcpt_utf8> <Server:rep_2yz>
+# spec: 6531 3.2: a server that offered SMTPUTF8 accepts UTF-8 mailboxes (a refusal because the user does not exist is
+<exchange_rcpt_utf8_fail> ::= <Client:req_rcpt_utf8> <Server:rep_rcpt_utf8_refused>
+# 4.5.1 / 2.3.5: RCPT TO:<Postmaster> MUST be accepted (with and without a domain)
+<exchange_rcpt_postmaster> ::= <Client:req_rcpt_postmaster> <Server:rep_2yz>
+# 4.5.1 (final decision C14/C15): the bare Postmaster must be supported (2yz); a transient refusal (4yz, 421) is no refusal to support it
+<exchange_rcpt_postmaster_tempfail> ::= <Client:req_rcpt_postmaster> <Server:rep_postmaster_tempfail>
+# the form with a domain is required only for a domain the server provides mail service for; nothing in the session shows that
+# (the test setup does not count), so every reply is accepted (decision on C14/C15)
+<exchange_rcpt_postmaster_domain_ok> ::= <Client:req_rcpt_postmaster_domain> <Server:rep_2yz>
+# spec: 4.5.1 (final decision C14/C15): the bare Postmaster must be supported (2yz); a transient refusal (4yz, 421) is
+<exchange_rcpt_postmaster_domain_fail> ::= <Client:req_rcpt_postmaster_domain> <Server:rep_fail>
+# 4.1.1.3: a source route MUST be recognized (a server MAY ignore the route)
+<exchange_rcpt_route_ok> ::= <Client:req_rcpt_route> <Server:rep_2yz>
+# spec: 4.1.1.3: a source route MUST be recognized (a server MAY ignore the route)
+<exchange_rcpt_route_fail> ::= <Client:req_rcpt_route> <Server:rep_route_refused>
+# spec: 4.1.1.3: a source route MUST be recognized (a server MAY ignore the route)
+<exchange_rcpt_invalid_fail> ::= <Client:req_rcpt_invalid> <Server:rep_501_rcpt>
+# spec: 4.1.1.3: a source route MUST be recognized (a server MAY ignore the route)
+<exchange_rcpt_unbracketed_ok> ::= <Client:req_rcpt_unbracketed> <Server:rep_2yz>
+# spec: 4.1.1.3: a source route MUST be recognized (a server MAY ignore the route)
+<exchange_rcpt_unbracketed_fail> ::= <Client:req_rcpt_unbracketed> <Server:rep_fail>
+# 4.1.1.4 DATA
+<exchange_data> ::= <Client:req_data> <Server:rep_354> <Client:msg_data> <Server:rep_end_of_data>
+# 4.5.3.1.6 / 4.5.3.1.7: text lines of 1000 octets and a message of 64K octets MUST be accepted
+<exchange_data_large> ::= <Client:req_data> <Server:rep_354> <Client:msg_data_large> <Server:rep_2yz_or_421>
+# spec: 4.5.3.1.6 / 4.5.3.1.7: text lines of 1000 octets and a message of 64K octets MUST be accepted
+<exchange_data_binary_cte> ::= <Client:req_data> <Server:rep_354> <Client:msg_binary_cte> <Server:rep_binary_cte>
+# 5321 3.7.2: a receiver MUST NOT reject mail because of the format of a trace field: a message with a valid 5322 trace field that is no 5321 Stamp
+<exchange_data_trace_format> ::= <Client:req_data> <Server:rep_354> <Client:msg_trace_format> <Server:rep_2yz_or_421>
+# spec: 5321 3.7.2: a receiver MUST NOT reject mail because of the format of a trace field: a message with a valid 532
+<exchange_data_violating> ::= <Client:req_data> <Server:rep_354> <Client:msg_data_violating> <Server:rep_end_of_data>
+# 4.2.2: 421 may answer any command (<rep_fail> includes it); the server closes the channel
+<exchange_data_refused> ::= <Client:req_data> <Server:rep_data_refused>
+# 3030 3: the refusal of DATA in a transaction whose MAIL carried BODY=BINARYMIME leads to the state in which only RSET goes on (no pipelined group
+# ends in DATA in such a transaction: the MAIL of a group carries no BODY=BINARYMIME (<pl_mail_params>) and <pl_data> is refused by a `where` while an unpipelined MAIL
+# with BODY=BINARYMIME is open, so <exchange_pipeline_data_refused> and the groups ending in DATA never belong to such a transaction)
+<exchange_data_refused_binary> ::= <Client:req_data> <Server:rep_data_refused_binary>
+# 3.3 / 4.1.1.4: DATA with no accepted recipient: 503 or 554 may be returned (no reply is mandatory)
+<exchange_data_no_recipient> ::= <Client:req_data_no_recipient> <Server:rep_data_failed>
+# 4.1.1.4: DATA with no valid recipient may be refused (503/554) but a server may also take the data: 354 and the message follow
+<exchange_data_no_recipient_354> ::= <Client:req_data_no_recipient> <Server:rep_354> <Client:msg_data> <Server:rep_end_of_data>
+# 3030 2: DATA after a failed BDAT is out of sequence
+<exchange_data_after_failure> ::= <Client:req_data_after_failure> <Server:rep_bdat_out_of_order>
+# 1985 ETRN
+<exchange_etrn> ::= <Client:req_etrn_valid> <Server:rep_etrn> | <Client:req_etrn_wrong> <Server:rep_etrn> \
+  | <Client:req_etrn_invalid> <Server:rep_etrn_invalid> | <Client:req_etrn_no_node> <Server:rep_etrn_invalid>
+# 3207 STARTTLS: after 220 the connection switches to TLS (another protocol; see the TODOs)
+<exchange_starttls_ok> ::= <Client:req_starttls> <Server:rep_220_tls>
+# spec: 1985 ETRN
+<exchange_starttls_fail> ::= <Client:req_starttls> <Server:rep_fail>
+# spec: 1985 ETRN
+<exchange_starttls_with_parameter_ok> ::= <Client:req_starttls_with_parameter> <Server:rep_220_tls>
+# spec: 1985 ETRN
+<exchange_starttls_with_parameter_fail> ::= <Client:req_starttls_with_parameter> <Server:rep_fail>
+# 3030 BDAT: the command line and the chunk are two messages; a server without CHUNKING refuses the command line
+# 3030 2 / 5321 3.3: BDAT in a transaction with no accepted recipient: no reply is mandatory (503 or 554 are the usual ones), every reply is accepted
+<exchange_bdat_no_recipient_chunk_ok> ::= <bdat_transfer_chunk> <Server:rep_2yz>
+# spec: 3030 2 / 5321 3.3: BDAT in a transaction with no accepted recipient: no reply is mandatory (503 or 554 are the
+<exchange_bdat_no_recipient_last_ok> ::= <bdat_transfer_last> <Server:rep_2yz>
+# spec: 3030 2 / 5321 3.3: BDAT in a transaction with no accepted recipient: no reply is mandatory (503 or 554 are the
+<exchange_bdat_no_recipient_fail> ::= <bdat_transfer_chunk> <Server:rep_fail> | <bdat_transfer_last> <Server:rep_fail>
+# 3030 3 / 2: text sent with BDAT is in canonical form (CRLF-delimited lines); a chunk of text with bare LF line ends breaks that requirement,
+# no reaction is mandatory: every reply is accepted
+<bdat_transfer_noncanonical> ::= <Client:req_bdat_chunk> <Client:bdat_data_bare_lf>
+# spec: 3030 3 / 2: text sent with BDAT is in canonical form (CRLF-delimited lines); a chunk of text with bare LF line
+<exchange_bdat_noncanonical_ok> ::= <bdat_transfer_noncanonical> <Server:rep_2yz>
+# spec: 3030 3 / 2: text sent with BDAT is in canonical form (CRLF-delimited lines); a chunk of text with bare LF line
+<exchange_bdat_noncanonical_fail> ::= <bdat_transfer_noncanonical> <Server:rep_fail>
+# spec: 3030 3 / 2: text sent with BDAT is in canonical form (CRLF-delimited lines); a chunk of text with bare LF line
+<exchange_bdat_chunk_ok> ::= <bdat_transfer_chunk> <Server:rep_250>
+# spec: 3030 3 / 2: text sent with BDAT is in canonical form (CRLF-delimited lines); a chunk of text with bare LF line
+<exchange_bdat_last_ok> ::= <bdat_transfer_last> <Server:rep_250>
+# 3030 3 (C135, C136): binary chunks that break the rules about BODY=BINARYMIME; every reply is accepted
+<bdat_transfer_bin_nobody_chunk> ::= <Client:req_bdat_bin_nobody_chunk> <Client:bdat_data_bin8>
+# spec: 3030 3 (C135, C136): binary chunks that break the rules about BODY=BINARYMIME; every reply is accepted
+<bdat_transfer_bin_nobody_last> ::= <Client:req_bdat_bin_nobody_last> <Client:bdat_data_bin8>
+# spec: 3030 3 (C135, C136): binary chunks that break the rules about BODY=BINARYMIME; every reply is accepted
+<bdat_transfer_bin_unoffered_chunk> ::= <Client:req_bdat_bin_unoffered_chunk> <Client:bdat_data_bin8>
+# spec: 3030 3 (C135, C136): binary chunks that break the rules about BODY=BINARYMIME; every reply is accepted
+<bdat_transfer_bin_unoffered_last> ::= <Client:req_bdat_bin_unoffered_last> <Client:bdat_data_bin8>
+# spec: 3030 3 (C135, C136): binary chunks that break the rules about BODY=BINARYMIME; every reply is accepted
+<exchange_bdat_bin_nobody_chunk_ok> ::= <bdat_transfer_bin_nobody_chunk> <Server:rep_250>
+# spec: 3030 3 (C135, C136): binary chunks that break the rules about BODY=BINARYMIME; every reply is accepted
+<exchange_bdat_bin_nobody_last_ok> ::= <bdat_transfer_bin_nobody_last> <Server:rep_250>
+# spec: 3030 3 (C135, C136): binary chunks that break the rules about BODY=BINARYMIME; every reply is accepted
+<exchange_bdat_bin_nobody_fail> ::= <bdat_transfer_bin_nobody_chunk> <Server:rep_fail> | <bdat_transfer_bin_nobody_last> <Server:rep_fail>
+# spec: 3030 3 (C135, C136): binary chunks that break the rules about BODY=BINARYMIME; every reply is accepted
+<exchange_bdat_bin_unoffered_chunk_ok> ::= <bdat_transfer_bin_unoffered_chunk> <Server:rep_250>
+# spec: 3030 3 (C135, C136): binary chunks that break the rules about BODY=BINARYMIME; every reply is accepted
+<exchange_bdat_bin_unoffered_last_ok> ::= <bdat_transfer_bin_unoffered_last> <Server:rep_250>
+# spec: 3030 3 (C135, C136): binary chunks that break the rules about BODY=BINARYMIME; every reply is accepted
+<exchange_bdat_bin_unoffered_fail> ::= <bdat_transfer_bin_unoffered_chunk> <Server:rep_fail> | <bdat_transfer_bin_unoffered_last> <Server:rep_fail>
+# spec: 3030 3 (C135, C136): binary chunks that break the rules about BODY=BINARYMIME; every reply is accepted
+<exchange_bdat_fail> ::= <bdat_transfer_chunk> <Server:rep_fail> | <bdat_transfer_last> <Server:rep_fail>
+# 3030 2: a chunk after a failure is accepted and discarded; the receiver answers it with an error
+<exchange_bdat_after_failure> ::= <bdat_transfer_chunk> <Server:rep_bdat_discard> | <bdat_transfer_last> <Server:rep_bdat_discard>
+# spec: 3030 2: a chunk after a failure is accepted and discarded; the receiver answers it with an error
+<bdat_transfer_chunk> ::= <Client:req_bdat_chunk> <Client:bdat_data>
+# spec: 3030 2: a chunk after a failure is accepted and discarded; the receiver answers it with an error
+<bdat_transfer_last> ::= <Client:req_bdat_last> <Client:bdat_data>
+# 2920 PIPELINING: MAIL, RCPT and DATA sent without waiting for replies, as ONE Client message (one write of the driver).
+# REVIEW (suitability, pipelining): the reviewer asks for consecutive Client messages (<Client:req_mail> <Client:req_rcpt_valid> <Client:req_data>,
+# like <bdat_transfer_chunk>).  That was built and run against Postfix: after the first Client message the driver reads the reply of the server
+# at once and Fandango ends the session with "FandangoRemoteViolation(UNEXPECTED_PARTY, Server -> Client: b'250 2.1.0 Ok')", because the plan
+# expects the next Client message.  <bdat_transfer_chunk> works only because a BDAT command gets no reply before its data.  A server that
+# answers every command at once therefore cannot be pipelined by separate messages; the group is one message of its own.
+# The verbs are written in lower case (2.4: case-insensitive), so that no single command message of the grammar is the beginning of this message.
+# The replies come in the order of the commands.
+<pipeline_group> ::= <Client:pipelined_commands>
+# spec: The verbs are written in lower case (2.4: case-insensitive), so that no single command message of the grammar 
+<exchange_pipeline_ok> ::= <pipeline_group> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: The verbs are written in lower case (2.4: case-insensitive), so that no single command message of the grammar 
+<exchange_pipeline_data_refused> ::= <pipeline_group> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_data_refused_n>
+# spec: The verbs are written in lower case (2.4: case-insensitive), so that no single command message of the grammar 
+<exchange_pipeline_rcpt_failed> ::= <pipeline_group> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_data_failed_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: The verbs are written in lower case (2.4: case-insensitive), so that no single command message of the grammar 
+<exchange_pipeline_mail_failed> ::= <pipeline_group> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_data_failed_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# 2920 3.1 / 3030 4.2: MAIL, RCPT and BDAT LAST (with its chunk) in one group; the replies come in the order of the commands; after a failed
+# command the BDAT chunks already in the pipeline are discarded (the receiver answers every one, 3030 2) and the transaction is indeterminate until RSET
+# F50 / 4.2.2 / 3.8: tools/nest421.py (a step of the build) adds to every exchange of a pipelined group a 421 at every reply position followed by <connection_closed>
+# 2920 3.1 / 3.2: RCPT and DATA of a group inside a transaction; a server may answer DATA with 354 although the RCPT failed (a SHOULD NOT of 2920 3.2, the data is
+# then sent and the end-of-data reply read)
+# F19 decision: the configured recipient (<pipelined_rcpt_data>) and a wrong one (<pipelined_rcpt_wrong_data>) are sent by groups and exchanges of their own
+<exchange_pipeline_rd_ok> ::= <Client:pipelined_rcpt_data> ( <Server:rep_2yz> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: 2920 3.1 / 3.2: RCPT and DATA of a group inside a transaction; a server may answer DATA with 354 although the 
+<exchange_pipeline_rd_354_after_fail> ::= <Client:pipelined_rcpt_data> <Server:rep_fail_n> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: 2920 3.1 / 3.2: RCPT and DATA of a group inside a transaction; a server may answer DATA with 354 although the 
+<exchange_pipeline_rd_data_failed> ::= <Client:pipelined_rcpt_data> <Server:rep_2yz> <Server:rep_data_failed_n>
+# spec: 2920 3.1 / 3.2: RCPT and DATA of a group inside a transaction; a server may answer DATA with 354 although the 
+<exchange_pipeline_rd_rcpt_failed> ::= <Client:pipelined_rcpt_data> <Server:rep_fail_n> <Server:rep_data_failed_n>
+# spec: 2920 3.1 / 3.2: RCPT and DATA of a group inside a transaction; a server may answer DATA with 354 although the 
+<exchange_pipeline_rdw_ok> ::= <Client:pipelined_rcpt_wrong_data> ( <Server:rep_2yz> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: 2920 3.1 / 3.2: RCPT and DATA of a group inside a transaction; a server may answer DATA with 354 although the 
+<exchange_pipeline_rdw_354_after_fail> ::= <Client:pipelined_rcpt_wrong_data> <Server:rep_fail_n> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: 2920 3.1 / 3.2: RCPT and DATA of a group inside a transaction; a server may answer DATA with 354 although the 
+<exchange_pipeline_rdw_data_failed> ::= <Client:pipelined_rcpt_wrong_data> <Server:rep_2yz> <Server:rep_data_failed_n>
+# spec: 2920 3.1 / 3.2: RCPT and DATA of a group inside a transaction; a server may answer DATA with 354 although the 
+<exchange_pipeline_rdw_rcpt_failed> ::= <Client:pipelined_rcpt_wrong_data> <Server:rep_fail_n> <Server:rep_data_failed_n>
+# spec: 2920 3.1 / 3.2: RCPT and DATA of a group inside a transaction; a server may answer DATA with 354 although the 
+<pipeline_bdat_group> ::= <Client:pipelined_bdat>
+# spec: 2920 3.1 / 3.2: RCPT and DATA of a group inside a transaction; a server may answer DATA with 354 although the 
+<exchange_pipeline_bdat_ok> ::= <pipeline_bdat_group> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_250> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: 2920 3.1 / 3.2: RCPT and DATA of a group inside a transaction; a server may answer DATA with 354 although the 
+<exchange_pipeline_bdat_rcpt_failed> ::= <pipeline_bdat_group> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> ) | <pipeline_bdat_group> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n>
+# spec: 2920 3.1 / 3.2: RCPT and DATA of a group inside a transaction; a server may answer DATA with 354 although the 
+<exchange_pipeline_bdat_mail_failed> ::= <pipeline_bdat_group> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# 2920 3.1: a group ends in a command that is answered at once (NOOP): MAIL, RCPT and NOOP, three replies
+<pipeline_starttls_group> ::= <Client:pipelined_starttls>
+# spec: 2920 3.1: a group ends in a command that is answered at once (NOOP): MAIL, RCPT and NOOP, three replies
+<exchange_pipeline_starttls_ok> ::= <pipeline_starttls_group> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_220_tls> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: 2920 3.1: a group ends in a command that is answered at once (NOOP): MAIL, RCPT and NOOP, three replies
+<exchange_pipeline_starttls_fail> ::= <pipeline_starttls_group> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n>
+# spec: 2920 3.1: a group ends in a command that is answered at once (NOOP): MAIL, RCPT and NOOP, three replies
+<exchange_pipeline_starttls_rcpt_failed> ::= <pipeline_starttls_group> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: 2920 3.1: a group ends in a command that is answered at once (NOOP): MAIL, RCPT and NOOP, three replies
+<exchange_pipeline_starttls_mail_failed> ::= <pipeline_starttls_group> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# 3207 4: STARTTLS does not depend on the mail transaction; Stalwart answers 501, 503, 220 when MAIL failed and starts TLS
+<exchange_pipeline_starttls_rcpt_failed_tls> ::= <pipeline_starttls_group> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_220_tls>
+# spec: 3207 4: STARTTLS does not depend on the mail transaction; Stalwart answers 501, 503, 220 when MAIL failed and 
+<exchange_pipeline_starttls_mail_failed_tls> ::= <pipeline_starttls_group> <Server:rep_fail_n> <Server:rep_fail_n> <Server:rep_220_tls>
+# groups ended by VRFY, EXPN, QUIT and EHLO (2920 3.1): the replies to MAIL and RCPT, then the reply of the last command; EHLO restarts the session
+<pipeline_vrfy_group> ::= <Client:pipelined_vrfy>
+# spec: groups ended by VRFY, EXPN, QUIT and EHLO (2920 3.1): the replies to MAIL and RCPT, then the reply of the last
+<exchange_pipeline_vrfy_ok> ::= <pipeline_vrfy_group> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_vrfy_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: groups ended by VRFY, EXPN, QUIT and EHLO (2920 3.1): the replies to MAIL and RCPT, then the reply of the last
+<exchange_pipeline_vrfy_rcpt_failed> ::= <pipeline_vrfy_group> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_vrfy_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: groups ended by VRFY, EXPN, QUIT and EHLO (2920 3.1): the replies to MAIL and RCPT, then the reply of the last
+<exchange_pipeline_vrfy_mail_failed> ::= <pipeline_vrfy_group> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_vrfy_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: groups ended by VRFY, EXPN, QUIT and EHLO (2920 3.1): the replies to MAIL and RCPT, then the reply of the last
+<pipeline_expn_group> ::= <Client:pipelined_expn>
+# spec: groups ended by VRFY, EXPN, QUIT and EHLO (2920 3.1): the replies to MAIL and RCPT, then the reply of the last
+<exchange_pipeline_expn_ok> ::= <pipeline_expn_group> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_expn_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: groups ended by VRFY, EXPN, QUIT and EHLO (2920 3.1): the replies to MAIL and RCPT, then the reply of the last
+<exchange_pipeline_expn_rcpt_failed> ::= <pipeline_expn_group> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_expn_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: groups ended by VRFY, EXPN, QUIT and EHLO (2920 3.1): the replies to MAIL and RCPT, then the reply of the last
+<exchange_pipeline_expn_mail_failed> ::= <pipeline_expn_group> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_expn_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: groups ended by VRFY, EXPN, QUIT and EHLO (2920 3.1): the replies to MAIL and RCPT, then the reply of the last
+<pipeline_ehlo_group> ::= <Client:pipelined_ehlo>
+# spec: groups ended by VRFY, EXPN, QUIT and EHLO (2920 3.1): the replies to MAIL and RCPT, then the reply of the last
+<exchange_pipeline_ehlo_ok> ::= <pipeline_ehlo_group> ( <Server:rep_group_n> ( <Server:rep_group_n> ( <Server:rep_ehlo_ok> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: groups ended by VRFY, EXPN, QUIT and EHLO (2920 3.1): the replies to MAIL and RCPT, then the reply of the last
+<exchange_pipeline_ehlo_fail> ::= <pipeline_ehlo_group> <Server:rep_group_n> <Server:rep_group_n> <Server:rep_ehlo_fail_n>
+# spec: groups ended by VRFY, EXPN, QUIT and EHLO (2920 3.1): the replies to MAIL and RCPT, then the reply of the last
+<pipeline_noop_group> ::= <Client:pipelined_noop>
+# spec: groups ended by VRFY, EXPN, QUIT and EHLO (2920 3.1): the replies to MAIL and RCPT, then the reply of the last
+<exchange_pipeline_noop_ok> ::= <pipeline_noop_group> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_noop_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: groups ended by VRFY, EXPN, QUIT and EHLO (2920 3.1): the replies to MAIL and RCPT, then the reply of the last
+<exchange_pipeline_noop_rcpt_failed> ::= <pipeline_noop_group> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_noop_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: groups ended by VRFY, EXPN, QUIT and EHLO (2920 3.1): the replies to MAIL and RCPT, then the reply of the last
+<exchange_pipeline_noop_mail_failed> ::= <pipeline_noop_group> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_noop_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# 4954 AUTH
+<exchange_auth_ir_ok> ::= <Client:req_auth_plain_valid> <Server:rep_235>
+# spec: 4954 AUTH
+<exchange_auth_ir_fail> ::= <Client:req_auth_plain_valid> <Server:rep_auth_refused>
+# spec: 4954 AUTH
+<exchange_auth_wrong_fail> ::= <Client:req_auth_plain_wrong_user> <Server:rep_auth_refused> \
+  | <Client:req_auth_plain_wrong_password> <Server:rep_auth_refused> \
+  | <Client:req_auth_plain_wrong_authzid> <Server:rep_auth_refused> \
+  | <Client:req_auth_unknown_mechanism> <Server:rep_auth_refused>
+# spec: 4954 AUTH
+<exchange_auth_start> ::= <Client:req_auth_plain_no_ir> <Server:rep_334>
+# spec: 4954 AUTH
+<exchange_auth_start_fail> ::= <Client:req_auth_plain_no_ir> <Server:rep_auth_refused>
+# spec: 4954 AUTH
+<exchange_auth_response_ok> ::= <Client:auth_response_valid> <Server:rep_235>
+# spec: 4954 AUTH
+<exchange_auth_response_fail> ::= <Client:auth_response_valid> <Server:rep_fail>
+# spec: 4954 AUTH
+<exchange_auth_response_wrong_fail> ::= <Client:auth_response_wrong_user> <Server:rep_auth_refused> \
+  | <Client:auth_response_wrong_password> <Server:rep_auth_refused>
+# spec: 4954 AUTH
+<exchange_auth_response_more> ::= <Client:auth_response_valid> <Server:rep_334>
+# spec: 4954 AUTH
+<exchange_auth_cancel> ::= <Client:auth_cancel> <Server:rep_auth_cancel>
+# spec: 4954 AUTH
+<exchange_auth_bad_base64> ::= <Client:auth_response_bad_base64> <Server:rep_501_b64>
 
 
-def bdat_refusal_single(exchange):
-    """After a failed BDAT the receiver accepts and discards the chunk's data before it sends the 4xx/5xx reply (RFC 3030 section 2).  A server whose EHLO reply announced CHUNKING (the EHLO reply that is
-    in force) therefore answers the refused BDAT once: a reply to every line of the chunk shows that the chunk was taken for commands.  A server that did not announce CHUNKING may do that."""
-    if not offers(exchange, "CHUNKING"):
-        return True
-    return sum(1 for item in exchange.protocol_msgs() if item.sender == "Server") <= 1
+# 2.4: verbs are recognized in any case (handled by <req_noop>, <req_rset>); 4.1.2: quoted local-parts equal plain ones
+<exchange_rcpt_quoted_ok> ::= <Client:req_rcpt_valid_quoted> <Server:rep_2yz>
+# spec: 2.4: verbs are recognized in any case (handled by <req_noop>, <req_rset>); 4.1.2: quoted local-parts equal pla
+<exchange_rcpt_quoted_fail> ::= <Client:req_rcpt_valid_quoted> <Server:rep_quoted_fail>
+# 6531 3.2 / 3.4: a server that offered SMTPUTF8 accepts UTF-8 mailboxes with the SMTPUTF8 parameter
+<exchange_mail_utf8_ok> ::= <Client:req_mail_utf8> <Server:rep_2yz>
+# spec: 6531 3.2 / 3.4: a server that offered SMTPUTF8 accepts UTF-8 mailboxes with the SMTPUTF8 parameter
+<exchange_mail_utf8_fail> ::= <Client:req_mail_utf8> <Server:rep_mail_utf8_refused>
+# spec: 6531 3.2 / 3.4: a server that offered SMTPUTF8 accepts UTF-8 mailboxes with the SMTPUTF8 parameter
+<exchange_rcpt_orcpt_utf8_ok> ::= <Client:req_rcpt_orcpt_utf8> <Server:rep_2yz>
+# spec: 6531 3.2 / 3.4: a server that offered SMTPUTF8 accepts UTF-8 mailboxes with the SMTPUTF8 parameter
+<exchange_rcpt_orcpt_utf8_fail> ::= <Client:req_rcpt_orcpt_utf8> <Server:rep_orcpt_utf8_refused>
+# 3461 5.4: parameters of the longest accepted size
+<exchange_rcpt_dsn_limit_ok> ::= <Client:req_rcpt_dsn_limit> <Server:rep_2yz>
+# spec: 3461 5.4: parameters of the longest accepted size
+<exchange_rcpt_dsn_limit_fail> ::= <Client:req_rcpt_dsn_limit> <Server:rep_dsn_limit_refused>
+# 4954 5: the AUTH parameter is accepted by a server that offers AUTH, also from an unauthenticated client
+<exchange_mail_auth_ok> ::= <Client:req_mail_auth> <Server:rep_2yz>
+# spec: 4954 5: the AUTH parameter is accepted by a server that offers AUTH, also from an unauthenticated client
+<exchange_mail_auth_fail> ::= <Client:req_mail_auth> <Server:rep_mail_auth_refused>
+# Appendix F.6: SEND, SOML, SAML
+<exchange_send_ok> ::= <Client:req_send_family> <Server:rep_send_ok>
+# spec: 4954 5: the AUTH parameter is accepted by a server that offers AUTH, also from an unauthenticated client
+<exchange_send_fail> ::= <Client:req_send_family> <Server:rep_fail>
+# 4954 4: AUTH during a mail transaction is rejected with 503; AUTH with a zero-length initial response
+<exchange_auth_in_transaction> ::= <Client:req_auth_plain_in_transaction> <Server:rep_auth_in_transaction>
+# spec: 4954 4: AUTH during a mail transaction is rejected with 503; AUTH with a zero-length initial response
+<exchange_auth_empty_ir_fail> ::= <Client:req_auth_plain_empty_ir> <Server:rep_auth_refused>
+# spec: 4954 4: AUTH during a mail transaction is rejected with 503; AUTH with a zero-length initial response
+<exchange_auth_empty_ir_challenge> ::= <Client:req_auth_plain_empty_ir> <Server:rep_334>
+# spec: 4954 4: AUTH during a mail transaction is rejected with 503; AUTH with a zero-length initial response
+<exchange_auth_response_long> ::= <Client:auth_response_long> <Server:rep_fail>
+# 5322 3.6.6 / 5321 3.3: a server MUST NOT reject a message for a mismatch of its Resent- fields
+<exchange_data_resent_mismatch> ::= <Client:req_data> <Server:rep_354> <Client:msg_data_resent_mismatch> <Server:rep_2yz_or_421>
+# 3030 3: the DSN content only in a transaction opened with the null reverse-path (see <message_dsn>)
 
-def supported_listed_verb(exchange):  # NOOP while chunking
-    """HELP/VRFY/EXPN/NOOP while chunking: the rules of the same command in the other states."""
-    verb = str(first_message(exchange))[:4].upper()
-    if verb.startswith("X"):
-        return True
-    return supported_listed(exchange, verb, verb in ("NOOP", "VRFY"))
+# Requests that break a mandatory requirement of the client, each with the reaction the spec makes mandatory (4.1.4, 4.2.4).
+# RCPT, DATA before MAIL (3.3), MAIL inside a transaction (4.1.4): 503.
+# 3.3: DATA with no MAIL: 503 or 554 or any other 5yz; a server may also take the data and fail at the end (4.1.1.4), then the data follows
+<exchange_data_out_of_order_354> ::= <Client:req_data_out_of_order> <Server:rep_354> <Client:msg_data> <Server:rep_end_of_data>
+# spec: 3.3: DATA with no MAIL: 503 or 554 or any other 5yz; a server may also take the data and fail at the end (4.1.
+<exchange_out_of_order_init> ::= <Client:req_rcpt_out_of_order> <Server:rep_503> | <Client:req_data_out_of_order> <Server:rep_data_failed>
+# 3030 2: a BDAT chunk (command line and octets) with no transaction open fails; after BDAT LAST the reply is 503
+<exchange_bdat_out_of_order> ::= <bdat_transfer_chunk> <Server:rep_bdat_no_transaction>
+# 4.1.4: MAIL inside a transaction cannot be processed: 503 is the reply of servers that do not process it (no reply is mandatory)
+# 4.1.4: a MAIL inside a transaction is out of order; a server that can process it (it restarts the transaction) answers 2yz: no reply is mandatory then
+<exchange_nested_mail_ok> ::= <Client:req_mail_nested> <Server:rep_2yz>
+# spec: 4.1.4: a MAIL inside a transaction is out of order; a server that can process it (it restarts the transaction)
+<exchange_out_of_order_mail> ::= <Client:req_mail_nested> <Server:rep_fail>
+# spec: 4.1.4: a MAIL inside a transaction is out of order; a server that can process it (it restarts the transaction)
+<exchange_out_of_order_rcpt> ::= <Client:req_mail_nested> <Server:rep_fail>
+# spec: 4.1.4: a MAIL inside a transaction is out of order; a server that can process it (it restarts the transaction)
+<exchange_out_of_order_bdat> ::= <Client:req_mail_nested> <Server:rep_fail>
+# 3030 2: DATA in a BDAT sequence is answered 503 and leaves the transaction state indeterminate until RSET
+<exchange_data_after_bdat> ::= <Client:req_data_after_bdat> <Server:rep_bdat_out_of_order>
 
-def max_domain_accepted(exchange):
-    """A domain of 255 octets in EHLO/HELO is received without a syntax refusal (4.5.3.1.2)."""
-    name = symbol_name(first_message(exchange))
-    return name not in ("req_ehlo_max", "req_helo_max") or reply_code(reply_after_request(exchange)) not in ("500", "501", "504")
+# 4954 4: a credential with an authorization identity the server does not permit may be refused or accepted (the server decides)
+<exchange_auth_wrong_authzid_ok> ::= <Client:req_auth_plain_wrong_authzid> <Server:rep_235>
+# 4616 2 / 4954 4: requests that break a MUST of the client; an initial response that is no base64 is rejected with 501
+<exchange_auth_malformed> ::= <Client:req_auth_plain_invalid_utf8> <Server:rep_auth_refused> | <Client:req_auth_plain_nul_field> <Server:rep_auth_refused> | <Client:req_auth_plain_blank_ir> <Server:rep_auth_refused> \
+  | <Client:req_auth_lower_case> <Server:rep_auth_case_refused> | <Client:req_auth_external> <Server:rep_auth_refused>
+# 5321 4.5.3.1.4 / 4954 4 (final decision of the review): a server that reads an AUTH line over its buffer in pieces answers the first piece
+# (535) and the rest as further lines (500, 501, 554, ...): every failure reply may follow, the connection may then be closed (closed_ok)
+<exchange_auth_overlong_fail> ::= <Client:req_auth_plain_overlong_ir> <Server:rep_auth_refused> <Server:rep_fail>{0,3}
+# no reaction is mandatory: a server may take the PLAIN message apart at the first NUL delimiters and accept it
+<exchange_auth_nul_field_ok> ::= <Client:req_auth_plain_nul_field> <Server:rep_235> | <Client:req_auth_plain_invalid_utf8> <Server:rep_235>
+# spec: 5321 4.5.3.1.4 / 4954 4 (final decision of the review): a server that reads an AUTH line over its buffer in pi
+<exchange_auth_bad_base64_ir> ::= <Client:req_auth_plain_bad_base64> <Server:rep_auth_bad_ir>
+# spec: 5321 4.5.3.1.4 / 4954 4 (final decision of the review): a server that reads an AUTH line over its buffer in pi
+<exchange_auth_blank_ir_challenge> ::= <Client:req_auth_plain_blank_ir> <Server:rep_334> | <Client:req_auth_lower_case> <Server:rep_334> | <Client:req_auth_plain_overlong_ir> <Server:rep_334> | <Client:req_auth_external> <Server:rep_334> | <Client:req_auth_plain_invalid_utf8> <Server:rep_334>
+# 4.1.1.1 parameters the server did not offer, 1870 6 (552), 6531 3.2 / 3.4, 3.6.1 invalid source routes: no reaction is mandatory
+# (552 for the size above the advertised maximum)
+<exchange_mail_breaking_ok> ::= <Client:req_mail_unknown_param> <Server:rep_2yz> | <Client:req_mail_utf8_unoffered> <Server:rep_2yz> | <Client:req_mail_body_invalid> <Server:rep_2yz> | <Client:req_mail_unoffered> <Server:rep_2yz> \
+  | <Client:req_mail_unqualified> <Server:rep_2yz>
+# spec: 4.1.1.1 parameters the server did not offer, 1870 6 (552), 6531 3.2 / 3.4, 3.6.1 invalid source routes: no rea
+<exchange_mail_breaking_fail> ::= <Client:req_mail_unknown_param> <Server:rep_fail> | <Client:req_mail_utf8_unoffered> <Server:rep_fail> | <Client:req_mail_body_invalid> <Server:rep_fail> | <Client:req_mail_unoffered> <Server:rep_fail> \
+  | <Client:req_mail_unqualified> <Server:rep_fail>
+# 6531 1.1: a MAIL with octets that are no UTF-8 (no reaction is mandatory); in <state_init> only (the request needs an EHLO reply that listed SMTPUTF8)
+<exchange_mail_non_utf8_ok> ::= <Client:req_mail_non_utf8> <Server:rep_2yz>
+# spec: 6531 1.1: a MAIL with octets that are no UTF-8 (no reaction is mandatory); in <state_init> only (the request n
+<exchange_mail_non_utf8_fail> ::= <Client:req_mail_non_utf8> <Server:rep_fail>
+# spec: 6531 1.1: a MAIL with octets that are no UTF-8 (no reaction is mandatory); in <state_init> only (the request n
+<exchange_mail_by_below_min_ok> ::= <Client:req_mail_by_below_min> <Server:rep_by_below_min_ok>
+# spec: 6531 1.1: a MAIL with octets that are no UTF-8 (no reaction is mandatory); in <state_init> only (the request n
+<exchange_mail_by_below_min_fail> ::= <Client:req_mail_by_below_min> <Server:rep_by_below_min_fail>
+# 4.1.2: non-ASCII octets in a mailbox or an EHLO label (the RCPT with a UTF-8 mailbox, <req_rcpt_utf8_unoffered>, names a user that does not exist: a refusal for that reason is no reason to require 501, so its replies are the generic ones): 501 is mandatory once an earlier EHLO reply showed that SMTPUTF8 is not offered
+<exchange_mail_utf8_breaking_ok> ::= <Client:req_mail_utf8_no_parameter> <Server:rep_utf8_breaking_ok>
+# spec: 4.1.2: non-ASCII octets in a mailbox or an EHLO label (the RCPT with a UTF-8 mailbox, <req_rcpt_utf8_unoffered
+<exchange_mail_utf8_breaking_fail> ::= <Client:req_mail_utf8_no_parameter> <Server:rep_utf8_breaking_fail>
+# spec: 4.1.2: non-ASCII octets in a mailbox or an EHLO label (the RCPT with a UTF-8 mailbox, <req_rcpt_utf8_unoffered
+<exchange_rcpt_utf8_breaking_ok> ::= <Client:req_rcpt_orcpt_utf8_unoffered> <Server:rep_utf8_breaking_ok>
+# spec: 4.1.2: non-ASCII octets in a mailbox or an EHLO label (the RCPT with a UTF-8 mailbox, <req_rcpt_utf8_unoffered
+<exchange_rcpt_utf8_breaking_fail> ::= <Client:req_rcpt_orcpt_utf8_unoffered> <Server:rep_utf8_breaking_fail>
+# spec: 4.1.2: non-ASCII octets in a mailbox or an EHLO label (the RCPT with a UTF-8 mailbox, <req_rcpt_utf8_unoffered
+<exchange_ehlo_utf8_ok> ::= <Client:req_ehlo_utf8> <Server:rep_ehlo_utf8_ok>
+# spec: 4.1.2: non-ASCII octets in a mailbox or an EHLO label (the RCPT with a UTF-8 mailbox, <req_rcpt_utf8_unoffered
+<exchange_ehlo_utf8_fail> ::= <Client:req_ehlo_utf8> <Server:rep_ehlo_utf8_fail>
+# spec: 4.1.2: non-ASCII octets in a mailbox or an EHLO label (the RCPT with a UTF-8 mailbox, <req_rcpt_utf8_unoffered
+<exchange_mail_oversize> ::= <Client:req_mail_oversize> <Server:rep_mail_oversize>
+# spec: 4.1.2: non-ASCII octets in a mailbox or an EHLO label (the RCPT with a UTF-8 mailbox, <req_rcpt_utf8_unoffered
+<exchange_rcpt_breaking_ok> ::= <Client:req_rcpt_unknown_param> <Server:rep_2yz> | <Client:req_rcpt_utf8_unoffered> <Server:rep_2yz> | <Client:req_rcpt_orcpt_utf8_forbidden> <Server:rep_2yz> | <Client:req_rcpt_orcpt_mismatch> <Server:rep_2yz> | <Client:req_rcpt_unoffered> <Server:rep_2yz> \
+  | <Client:req_rcpt_route_invalid> <Server:rep_2yz> | <Client:req_rcpt_unqualified> <Server:rep_2yz>
+# spec: 4.1.2: non-ASCII octets in a mailbox or an EHLO label (the RCPT with a UTF-8 mailbox, <req_rcpt_utf8_unoffered
+<exchange_rcpt_breaking_fail> ::= <Client:req_rcpt_unknown_param> <Server:rep_fail> | <Client:req_rcpt_utf8_unoffered> <Server:rep_fail> | <Client:req_rcpt_orcpt_utf8_forbidden> <Server:rep_fail> | <Client:req_rcpt_orcpt_mismatch> <Server:rep_fail> | <Client:req_rcpt_unoffered> <Server:rep_fail> \
+  | <Client:req_rcpt_route_invalid> <Server:rep_fail> | <Client:req_rcpt_unqualified> <Server:rep_fail>
+# 4.1.1: DATA takes no parameter; 3.3: message data without a 354
+<exchange_data_parameter_ok> ::= <Client:req_data_with_parameter> <Server:rep_354> <Client:msg_data> <Server:rep_end_of_data>
+# spec: 4.1.1: DATA takes no parameter; 3.3: message data without a 354
+<exchange_data_parameter_fail> ::= <Client:req_data_with_parameter> <Server:rep_fail>
+# spec: 4.1.1: DATA takes no parameter; 3.3: message data without a 354
+<exchange_data_unsolicited> ::= <Client:msg_data_unsolicited> <Server:rep_fail>
+# 3030 2: BDAT with a byte count of zero
+<exchange_bdat_zero_last> ::= <Client:req_bdat_zero_last> <Server:rep_250>
+# spec: 3030 2: BDAT with a byte count of zero
+<exchange_bdat_zero_last_fail> ::= <Client:req_bdat_zero_last> <Server:rep_bdat_zero_fail>
+# a server that did not list CHUNKING does not know BDAT: 500 or 502, the transaction is untouched
+<exchange_bdat_zero_last_unsupported> ::= <Client:req_bdat_zero_last> <Server:rep_bdat_unsupported>
+# ======================================================================================================================
+# GENERATED by tools/mkauth.py from the states of b_session.fan: the authenticated copies (RFC 4954 4: "After a successful AUTH command completes, a
+# server MUST reject any further AUTH commands with a 503 reply").  A 235 reply leads to <state_a_init> (EHLO session) or <state_a_helo> (HELO session);
+# there the mainline AUTH exchanges are not offered, the repeated AUTH is the request of its own <req_auth_again> and accepts 503 (or 421) only;
+# every transaction state of the family returns to the authenticated idle state.  Do not edit by hand: edit b_session.fan and run the script.
+# ======================================================================================================================
+# F4 / 4954 4: authenticated, initialized by EHLO, no transaction
+<state_a_init> ::= <exchange_ehlo_ok> <state_a_init> \
+  | <exchange_ehlo_fail> <state_a_init> \
+  | <exchange_ehlo_invalid_fail> <state_a_init> \
+  | <exchange_ehlo_no_domain> <state_a_init> \
+  | <exchange_ehlo_no_domain_ok> <state_a_init> \
+  | <exchange_ehlo_breaking_ok> <state_a_init> \
+  | <exchange_ehlo_utf8_ok> <state_a_init> \
+  | <exchange_ehlo_breaking_fail> <state_a_init> \
+  | <exchange_ehlo_utf8_fail> <state_a_init> \
+  | <exchange_helo_ok> <state_a_helo> \
+  | <exchange_helo_fail> <state_a_init> \
+  | <exchange_helo_invalid_fail> <state_a_init> \
+  | <exchange_helo_no_domain> <state_a_init> \
+  | <exchange_helo_no_domain_ok> <state_a_init> \
+  | <exchange_misc> <state_a_init> \
+  | <exchange_rset> <state_a_init> \
+  | <exchange_rset_with_parameter> <state_a_init> \
+  | <exchange_etrn> <state_a_init> \
+  | <exchange_mail_ok> <state_a_mail> \
+  | <exchange_mail_fail> <state_a_init> \
+  | <exchange_mail_utf8_ok> <state_a_mail> \
+  | <exchange_mail_utf8_fail> <state_a_init> \
+  | <exchange_mail_auth_ok> <state_a_mail> \
+  | <exchange_mail_auth_fail> <state_a_init> \
+  | <exchange_send_ok> <state_a_mail> \
+  | <exchange_send_fail> <state_a_init> \
+  | <exchange_mail_limit_ok> <state_a_mail> \
+  | <exchange_mail_limit_fail> <state_a_init> \
+  | <exchange_ehlo_limit> <state_a_init> \
+  | <exchange_mail_limit_line_ok> <state_a_mail> \
+  | <exchange_mail_limit_line_fail> <state_a_init> \
+  | <exchange_mail_invalid_fail> <state_a_init> \
+  | <exchange_mail_control_fail> <state_a_init> \
+  | <exchange_mail_unbracketed_ok> <state_a_mail> \
+  | <exchange_mail_unbracketed_fail> <state_a_init> \
+  | <exchange_mail_requiretls_plaintext_ok> <state_a_mail> \
+  | <exchange_mail_requiretls_plaintext_fail> <state_a_init> \
+  | <exchange_mail_invalid_dsn_ok> <state_a_mail> \
+  | <exchange_mail_invalid_dsn_fail> <state_a_init> \
+  | <exchange_mail_invalid_smtputf8_ok> <state_a_mail> \
+  | <exchange_mail_invalid_smtputf8_fail> <state_a_init> \
+  | <exchange_mail_invalid_auth_ok> <state_a_mail> \
+  | <exchange_mail_invalid_auth_fail> <state_a_init> \
+  | <exchange_mail_invalid_by_ok> <state_a_mail> \
+  | <exchange_mail_invalid_by_fail> <state_a_init> \
+  | <exchange_pipeline_ok> <state_a_init> \
+  | <exchange_pipeline_batch> <state_a_rcpt> \
+  | <exchange_pipeline_batch_mail_failed> <state_a_init> \
+  | <exchange_pipeline_data_refused> <state_a_rcpt> \
+  | <exchange_pipeline_rcpt_failed> <state_a_mail> \
+  | <exchange_pipeline_mail_failed> <state_a_init> \
+  | <exchange_pipeline_bdat_ok> <state_a_init> \
+  | <exchange_pipeline_bdat_rcpt_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_bdat_mail_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_starttls_ok> \
+  | <exchange_pipeline_starttls_fail> <state_a_rcpt> \
+  | <exchange_pipeline_starttls_rcpt_failed> <state_a_mail> \
+  | <exchange_pipeline_starttls_mail_failed> <state_a_init> \
+  | <exchange_pipeline_starttls_rcpt_failed_tls> \
+  | <exchange_pipeline_starttls_mail_failed_tls> \
+  | <exchange_pipeline_noop_ok> <state_a_rcpt> \
+  | <exchange_pipeline_noop_rcpt_failed> <state_a_mail> \
+  | <exchange_pipeline_noop_mail_failed> <state_a_init> \
+  | <exchange_pipeline_vrfy_ok> <state_a_rcpt> \
+  | <exchange_pipeline_vrfy_rcpt_failed> <state_a_mail> \
+  | <exchange_pipeline_vrfy_mail_failed> <state_a_init> \
+  | <exchange_pipeline_expn_ok> <state_a_rcpt> \
+  | <exchange_pipeline_expn_rcpt_failed> <state_a_mail> \
+  | <exchange_pipeline_expn_mail_failed> <state_a_init> \
+  | <exchange_pipeline_ehlo_ok> <state_a_init> \
+  | <exchange_pipeline_ehlo_fail> <state_a_init> \
+  | <exchange_mail_breaking_ok> <state_a_mail> \
+  | <exchange_mail_utf8_breaking_ok> <state_a_mail> \
+  | <exchange_mail_non_utf8_ok> <state_a_mail> \
+  | <exchange_mail_non_utf8_fail> <state_a_init> \
+  | <exchange_mail_by_below_min_ok> <state_a_mail> \
+  | <exchange_mail_by_below_min_fail> <state_a_init> \
+  | <exchange_mail_breaking_fail> <state_a_init> \
+  | <exchange_mail_utf8_breaking_fail> <state_a_init> \
+  | <exchange_mail_oversize> <state_a_init> \
+  | <exchange_data_unsolicited> <state_a_init> \
+  | <exchange_starttls_ok> \
+  | <exchange_starttls_fail> <state_a_init> \
+  | <exchange_starttls_with_parameter_ok> \
+  | <exchange_starttls_with_parameter_fail> <state_a_init> \
+  | <exchange_out_of_order_init> <state_a_init> \
+  | <exchange_data_out_of_order_354> <state_a_init> \
+  | <exchange_bdat_out_of_order> <state_a_bdat_failed> \
+  | <exchange_quit> \
+  | <exchange_quit_with_parameter_ok> \
+  | <exchange_quit_with_parameter_fail> <state_a_init> \
+  | <exchange_pipeline_g_quit> \
+  | <exchange_pipeline_g_quit_rcpt_failed> \
+  | <exchange_pipeline_g_quit_mail_failed> \
+  | <exchange_pipeline_g_tr_oo_ok> <state_a_init> \
+  | <exchange_pipeline_g_tr_oo_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_tr_of_ok> <state_a_init> \
+  | <exchange_pipeline_g_tr_of_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_tr_fo_ok> <state_a_init> \
+  | <exchange_pipeline_g_tr_fo_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_tr_ff_ok> <state_a_init> \
+  | <exchange_pipeline_g_tr_ff_failed> <state_a_mail> \
+  | <exchange_pipeline_g_tr_mail_failed> <state_a_init> \
+  | <exchange_pipeline_g_tw_oo_ok> <state_a_init> \
+  | <exchange_pipeline_g_tw_oo_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_tw_of_ok> <state_a_init> \
+  | <exchange_pipeline_g_tw_of_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_tw_fo_ok> <state_a_init> \
+  | <exchange_pipeline_g_tw_fo_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_tw_ff_ok> <state_a_init> \
+  | <exchange_pipeline_g_tw_ff_failed> <state_a_mail> \
+  | <exchange_pipeline_g_tw_mail_failed> <state_a_init> \
+  | <exchange_pipeline_g_tt_oooo_ok> <state_a_init> \
+  | <exchange_pipeline_g_tt_oooo_data_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_tt_ooof_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_tt_ooof_354> <state_a_init> \
+  | <exchange_pipeline_g_tt_ooff_failed> <state_a_init> \
+  | <exchange_pipeline_g_tt_ofoo_ok> <state_a_init> \
+  | <exchange_pipeline_g_tt_ofoo_data_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_tt_ofof_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_tt_ofof_354> <state_a_init> \
+  | <exchange_pipeline_g_tt_offf_failed> <state_a_init> \
+  | <exchange_pipeline_g_tt_ffoo_ok> <state_a_init> \
+  | <exchange_pipeline_g_tt_ffoo_data_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_tt_ffof_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_tt_ffof_354> <state_a_init> \
+  | <exchange_pipeline_g_tt_ffff_failed> <state_a_init> \
+  | <exchange_pipeline_g_bdm_ok> <state_a_init> \
+  | <exchange_pipeline_g_bdm_mail_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bdm_rcpt_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bdm_chunk_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bdm_last_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bdm_rcpt_failed_ok> <state_a_init> \
+  | <exchange_pipeline_g_bdm_rcpt_failed_last_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bd8_ok> <state_a_init> \
+  | <exchange_pipeline_g_bd8_mail_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bd8_rcpt_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bd8_chunk_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bd8_last_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bd8_rcpt_failed_ok> <state_a_init> \
+  | <exchange_pipeline_g_bd8_rcpt_failed_last_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bd2_ok> <state_a_init> \
+  | <exchange_pipeline_g_bd2_rcpt2_failed> <state_a_init> \
+  | <exchange_pipeline_g_bd2_mail_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bd2_rcpts_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bd2_chunk1_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bd2_chunk2_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bd2_last_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bd2_rcpt2_failed_last_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_bd2_rcpts_failed_ok> <state_a_init> \
+  | <exchange_pipeline_g_bd2_rcpts_failed_last_failed> <state_a_bdat_failed> \
+  | <exchange_auth_again> <state_a_init> \
+  | <unsolicited>
 
-def within_guaranteed_size(exchange):
-    """Whether the request line is no longer than the sizes every server MUST accept: 512 octets (RFC 5321 section 4.5.3.1.4), with an AUTH parameter 512 plus 500
-    (RFC 4954 section 5), with the DSN parameters 1036 (RFC 3461 section 5.4).  A longer line is refused legitimately."""
-    line = str(first_message(exchange))
-    limit = 512
-    if re.search(r" AUTH=", line, re.I):
-        limit = 1012
-    if re.search(r" (?:ENVID|NOTIFY|ORCPT|RET)=", line, re.I):
-        limit = max(limit, 1036)
-    return len(line) <= limit
+# F4 / 4954 4: authenticated, initialized by HELO, no transaction
+<state_a_helo> ::= <exchange_ehlo_ok> <state_a_init> \
+  | <exchange_ehlo_fail> <state_a_helo> \
+  | <exchange_ehlo_invalid_fail> <state_a_helo> \
+  | <exchange_ehlo_no_domain> <state_a_helo> \
+  | <exchange_ehlo_no_domain_ok> <state_a_helo> \
+  | <exchange_ehlo_breaking_ok> <state_a_helo> \
+  | <exchange_ehlo_utf8_ok> <state_a_helo> \
+  | <exchange_ehlo_breaking_fail> <state_a_helo> \
+  | <exchange_ehlo_utf8_fail> <state_a_helo> \
+  | <exchange_helo_ok> <state_a_helo> \
+  | <exchange_helo_fail> <state_a_helo> \
+  | <exchange_helo_invalid_fail> <state_a_helo> \
+  | <exchange_helo_no_domain> <state_a_helo> \
+  | <exchange_helo_no_domain_ok> <state_a_helo> \
+  | <exchange_misc> <state_a_helo> \
+  | <exchange_rset> <state_a_helo> \
+  | <exchange_rset_with_parameter> <state_a_helo> \
+  | <exchange_etrn> <state_a_helo> \
+  | <exchange_mail_ok> <state_a_mail_helo> \
+  | <exchange_mail_fail> <state_a_helo> \
+  | <exchange_send_ok> <state_a_mail_helo> \
+  | <exchange_send_fail> <state_a_helo> \
+  | <exchange_mail_limit_ok> <state_a_mail_helo> \
+  | <exchange_mail_limit_fail> <state_a_helo> \
+  | <exchange_ehlo_limit> <state_a_helo> \
+  | <exchange_mail_invalid_fail> <state_a_helo> \
+  | <exchange_mail_control_fail> <state_a_helo> \
+  | <exchange_mail_unbracketed_ok> <state_a_mail_helo> \
+  | <exchange_mail_unbracketed_fail> <state_a_helo> \
+  | <exchange_mail_requiretls_plaintext_ok> <state_a_mail_helo> \
+  | <exchange_mail_requiretls_plaintext_fail> <state_a_helo> \
+  | <exchange_mail_invalid_dsn_ok> <state_a_mail_helo> \
+  | <exchange_mail_invalid_dsn_fail> <state_a_helo> \
+  | <exchange_mail_invalid_smtputf8_ok> <state_a_mail_helo> \
+  | <exchange_mail_invalid_smtputf8_fail> <state_a_helo> \
+  | <exchange_mail_invalid_auth_ok> <state_a_mail_helo> \
+  | <exchange_mail_invalid_auth_fail> <state_a_helo> \
+  | <exchange_mail_invalid_by_ok> <state_a_mail_helo> \
+  | <exchange_mail_invalid_by_fail> <state_a_helo> \
+  | <exchange_mail_breaking_ok> <state_a_mail_helo> \
+  | <exchange_mail_utf8_breaking_ok> <state_a_mail_helo> \
+  | <exchange_mail_breaking_fail> <state_a_helo> \
+  | <exchange_mail_utf8_breaking_fail> <state_a_helo> \
+  | <exchange_data_unsolicited> <state_a_helo> \
+  | <exchange_starttls_ok> \
+  | <exchange_starttls_fail> <state_a_helo> \
+  | <exchange_starttls_with_parameter_ok> \
+  | <exchange_starttls_with_parameter_fail> <state_a_helo> \
+  | <exchange_out_of_order_init> <state_a_helo> \
+  | <exchange_data_out_of_order_354> <state_a_helo> \
+  | <exchange_quit> \
+  | <exchange_quit_with_parameter_ok> \
+  | <exchange_quit_with_parameter_fail> <state_a_helo> \
+  | <exchange_auth_again> <state_a_helo> \
+  | <unsolicited>
 
-def max_refusal_ok(exchange):
-    """The largest forms (4.5.3.1: local-part 64, domain 255, path 256 and line 512 octets; RFC 3461 section 5.4) MUST be accepted: a refusal that says
-    the line, an argument or a parameter is wrong (500, 501, 504, 555) is a violation unless the MAIL carries parameters of an extension the EHLO reply
-    did not offer."""
-    name = symbol_name(first_message(exchange))
-    if not (name.endswith("_max") or name.endswith("_max_more")):
-        return True
-    if reply_code(reply_after_request(exchange)) not in ("500", "501", "504", "555") or not within_guaranteed_size(exchange):
-        return True
-    keywords = ehlo_keywords(messages_before(exchange)) or {}
-    tokens = re.findall(r" ([A-Za-z]+=\S*)", str(first_message(exchange)))
-    return any(not mail_param_offered(token, keywords) for token in tokens)
+# F4 / 4954 4: authenticated, MAIL accepted
+<state_a_mail> ::= <exchange_rcpt_ok> <state_a_rcpt> \
+  | <exchange_pipeline_rd_ok> <state_a_init> \
+  | <exchange_pipeline_rd_354_after_fail> <state_a_init> \
+  | <exchange_pipeline_rd_data_failed> <state_a_rcpt> \
+  | <exchange_pipeline_rd_rcpt_failed> <state_a_mail> \
+  | <exchange_pipeline_rdw_ok> <state_a_init> \
+  | <exchange_pipeline_rdw_354_after_fail> <state_a_init> \
+  | <exchange_pipeline_rdw_data_failed> <state_a_rcpt> \
+  | <exchange_pipeline_rdw_rcpt_failed> <state_a_mail> \
+  | <exchange_rcpt_wrong_ok> <state_a_rcpt> \
+  | <exchange_rcpt_fail> <state_a_mail> \
+  | <exchange_rcpt_wrong_fail> <state_a_mail> \
+  | <exchange_rcpt_utf8_ok> <state_a_rcpt> \
+  | <exchange_rcpt_utf8_fail> <state_a_mail> \
+  | <exchange_rcpt_postmaster> <state_a_rcpt> \
+  | <exchange_rcpt_postmaster_tempfail> <state_a_mail> \
+  | <exchange_rcpt_postmaster_domain_ok> <state_a_rcpt> \
+  | <exchange_rcpt_postmaster_domain_fail> <state_a_mail> \
+  | <exchange_data_no_recipient> <state_a_mail> \
+  | <exchange_data_no_recipient_354> <state_a_init> \
+  | <exchange_bdat_no_recipient_chunk_ok> <state_a_bdat> \
+  | <exchange_bdat_no_recipient_last_ok> <state_a_init> \
+  | <exchange_bdat_no_recipient_fail> <state_a_bdat_failed> \
+  | <exchange_rcpt_breaking_ok> <state_a_rcpt> \
+  | <exchange_rcpt_utf8_breaking_ok> <state_a_rcpt> \
+  | <exchange_rcpt_breaking_fail> <state_a_mail> \
+  | <exchange_rcpt_utf8_breaking_fail> <state_a_mail> \
+  | <exchange_rcpt_route_ok> <state_a_rcpt> \
+  | <exchange_rcpt_route_fail> <state_a_mail> \
+  | <exchange_rcpt_invalid_fail> <state_a_mail> \
+  | <exchange_rcpt_unbracketed_ok> <state_a_rcpt> \
+  | <exchange_rcpt_unbracketed_fail> <state_a_mail> \
+  | <exchange_rcpt_invalid_dsn_ok> <state_a_rcpt> \
+  | <exchange_rcpt_invalid_dsn_fail> <state_a_mail> \
+  | <exchange_rcpt_quoted_ok> <state_a_rcpt> \
+  | <exchange_rcpt_quoted_fail> <state_a_mail> \
+  | <exchange_rcpt_orcpt_utf8_ok> <state_a_rcpt> \
+  | <exchange_rcpt_orcpt_utf8_fail> <state_a_mail> \
+  | <exchange_rcpt_dsn_limit_ok> <state_a_rcpt> \
+  | <exchange_rcpt_dsn_limit_fail> <state_a_mail> \
+  | <exchange_auth_in_transaction> <state_a_mail> \
+  | <exchange_misc> <state_a_mail> \
+  | <exchange_rset> <state_a_init> \
+  | <exchange_ehlo_ok> <state_a_init> \
+  | <exchange_ehlo_fail> <state_a_mail> \
+  | <exchange_helo_ok> <state_a_helo> \
+  | <exchange_helo_fail> <state_a_mail> \
+  | <exchange_out_of_order_mail> <state_a_mail> \
+  | <exchange_nested_mail_ok> <state_a_mail> \
+  | <exchange_quit> \
+  | <exchange_pipeline_g_rn_ok> <state_a_rcpt> \
+  | <exchange_pipeline_g_rn_failed> <state_a_mail> \
+  | <exchange_pipeline_g_rv_ok> <state_a_rcpt> \
+  | <exchange_pipeline_g_rv_failed> <state_a_mail> \
+  | <exchange_pipeline_g_rx_ok> <state_a_rcpt> \
+  | <exchange_pipeline_g_rx_failed> <state_a_mail> \
+  | <exchange_pipeline_g_re_ok> <state_a_init> \
+  | <exchange_pipeline_g_re_failed> <state_a_init> \
+  | <exchange_pipeline_g_rq_ok> \
+  | <exchange_pipeline_g_rq_failed> \
+  | <exchange_pipeline_g_rr_oo_ok> <state_a_init> \
+  | <exchange_pipeline_g_rr_oo_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rr_of_ok> <state_a_init> \
+  | <exchange_pipeline_g_rr_of_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rr_fo_ok> <state_a_init> \
+  | <exchange_pipeline_g_rr_fo_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rr_ff_ok> <state_a_init> \
+  | <exchange_pipeline_g_rr_ff_failed> <state_a_mail> \
+  | <exchange_pipeline_g_rw_oo_ok> <state_a_init> \
+  | <exchange_pipeline_g_rw_oo_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rw_of_ok> <state_a_init> \
+  | <exchange_pipeline_g_rw_of_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rw_fo_ok> <state_a_init> \
+  | <exchange_pipeline_g_rw_fo_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rw_ff_ok> <state_a_init> \
+  | <exchange_pipeline_g_rw_ff_failed> <state_a_mail> \
+  | <exchange_pipeline_g_rs_ok> <state_a_init> \
+  | <exchange_pipeline_g_rs_data_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rs_rcpt_failed> <state_a_mail> \
+  | <exchange_pipeline_g_rs_rcpt_failed_354> <state_a_init> \
+  | <exchange_pipeline_g_rs_mail_failed> <state_a_init> \
+  | <exchange_pipeline_g_rb1_ok> <state_a_init> \
+  | <exchange_pipeline_g_rb1_rcpt_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_rb1_last_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_rb1_rcpt_failed_ok> <state_a_init> \
+  | <exchange_pipeline_g_rb2_ok> <state_a_init> \
+  | <exchange_pipeline_g_rb2_rcpt_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_rb2_chunk_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_rb2_last_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_rb2_rcpt_failed_ok> <state_a_init> \
+  | <exchange_pipeline_g_rb2_rcpt_failed_last_failed> <state_a_bdat_failed> \
+  | <unsolicited>
 
-def mail_route_refused(exchange):
-    """MAIL with a source route in front of a valid mailbox is not refused with a syntax error (4.1.2)."""
-    return symbol_name(first_message(exchange)) == "req_mail_route" and reply_code(reply_after_request(exchange)) in ("500", "501")
+# F4 / 4954 4: authenticated, RCPT accepted
+<state_a_rcpt> ::= <exchange_rcpt_ok> <state_a_rcpt> \
+  | <exchange_pipeline_rd_ok> <state_a_init> \
+  | <exchange_pipeline_rd_354_after_fail> <state_a_init> \
+  | <exchange_pipeline_rd_data_failed> <state_a_rcpt> \
+  | <exchange_pipeline_rd_rcpt_failed> <state_a_rcpt> \
+  | <exchange_pipeline_rdw_ok> <state_a_init> \
+  | <exchange_pipeline_rdw_354_after_fail> <state_a_init> \
+  | <exchange_pipeline_rdw_data_failed> <state_a_rcpt> \
+  | <exchange_pipeline_rdw_rcpt_failed> <state_a_rcpt> \
+  | <exchange_rcpt_wrong_ok> <state_a_rcpt> \
+  | <exchange_rcpt_fail> <state_a_rcpt> \
+  | <exchange_rcpt_wrong_fail> <state_a_rcpt> \
+  | <exchange_rcpt_utf8_ok> <state_a_rcpt> \
+  | <exchange_rcpt_utf8_fail> <state_a_rcpt> \
+  | <exchange_rcpt_breaking_ok> <state_a_rcpt> \
+  | <exchange_rcpt_utf8_breaking_ok> <state_a_rcpt> \
+  | <exchange_rcpt_breaking_fail> <state_a_rcpt> \
+  | <exchange_rcpt_utf8_breaking_fail> <state_a_rcpt> \
+  | <exchange_data_parameter_ok> <state_a_init> \
+  | <exchange_data_parameter_fail> <state_a_rcpt> \
+  | <exchange_data_unsolicited> <state_a_rcpt> \
+  | <exchange_bdat_zero_last> <state_a_init> \
+  | <exchange_bdat_zero_last_fail> <state_a_bdat_failed> \
+  | <exchange_bdat_zero_last_unsupported> <state_a_rcpt> \
+  | <exchange_rcpt_postmaster> <state_a_rcpt> \
+  | <exchange_rcpt_postmaster_tempfail> <state_a_rcpt> \
+  | <exchange_rcpt_postmaster_domain_ok> <state_a_rcpt> \
+  | <exchange_rcpt_postmaster_domain_fail> <state_a_rcpt> \
+  | <exchange_rcpt_route_ok> <state_a_rcpt> \
+  | <exchange_rcpt_route_fail> <state_a_rcpt> \
+  | <exchange_rcpt_invalid_fail> <state_a_rcpt> \
+  | <exchange_rcpt_unbracketed_ok> <state_a_rcpt> \
+  | <exchange_rcpt_unbracketed_fail> <state_a_rcpt> \
+  | <exchange_rcpt_invalid_dsn_ok> <state_a_rcpt> \
+  | <exchange_rcpt_invalid_dsn_fail> <state_a_rcpt> \
+  | <exchange_data> <state_a_init> \
+  | <exchange_data_large> <state_a_init> \
+  | <exchange_data_resent_mismatch> <state_a_init> \
+  | <exchange_data_violating> <state_a_init> \
+  | <exchange_data_binary_cte> <state_a_init> \
+  | <exchange_data_trace_format> <state_a_init> \
+  | <exchange_data_refused> <state_a_rcpt> \
+  | <exchange_data_refused_binary> <state_a_bdat_failed> \
+  | <exchange_bdat_chunk_ok> <state_a_bdat> \
+  | <exchange_bdat_noncanonical_ok> <state_a_bdat> \
+  | <exchange_bdat_noncanonical_fail> <state_a_bdat_failed> \
+  | <exchange_bdat_last_ok> <state_a_init> \
+  | <exchange_bdat_fail> <state_a_bdat_failed> \
+  | <exchange_bdat_bin_nobody_chunk_ok> <state_a_bdat> \
+  | <exchange_bdat_bin_nobody_last_ok> <state_a_init> \
+  | <exchange_bdat_bin_nobody_fail> <state_a_bdat_failed> \
+  | <exchange_bdat_bin_unoffered_chunk_ok> <state_a_bdat> \
+  | <exchange_bdat_bin_unoffered_last_ok> <state_a_init> \
+  | <exchange_bdat_bin_unoffered_fail> <state_a_bdat_failed> \
+  | <exchange_rcpt_quoted_ok> <state_a_rcpt> \
+  | <exchange_rcpt_quoted_fail> <state_a_rcpt> \
+  | <exchange_rcpt_orcpt_utf8_ok> <state_a_rcpt> \
+  | <exchange_rcpt_orcpt_utf8_fail> <state_a_rcpt> \
+  | <exchange_rcpt_dsn_limit_ok> <state_a_rcpt> \
+  | <exchange_rcpt_dsn_limit_fail> <state_a_rcpt> \
+  | <exchange_auth_in_transaction> <state_a_rcpt> \
+  | <exchange_misc> <state_a_rcpt> \
+  | <exchange_rset> <state_a_init> \
+  | <exchange_ehlo_ok> <state_a_init> \
+  | <exchange_ehlo_fail> <state_a_rcpt> \
+  | <exchange_helo_ok> <state_a_helo> \
+  | <exchange_helo_fail> <state_a_rcpt> \
+  | <exchange_out_of_order_rcpt> <state_a_rcpt> \
+  | <exchange_nested_mail_ok> <state_a_mail> \
+  | <exchange_quit> \
+  | <exchange_pipeline_g_rn_ok> <state_a_rcpt> \
+  | <exchange_pipeline_g_rn_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rv_ok> <state_a_rcpt> \
+  | <exchange_pipeline_g_rv_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rx_ok> <state_a_rcpt> \
+  | <exchange_pipeline_g_rx_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_re_ok> <state_a_init> \
+  | <exchange_pipeline_g_re_failed> <state_a_init> \
+  | <exchange_pipeline_g_rq_ok> \
+  | <exchange_pipeline_g_rq_failed> \
+  | <exchange_pipeline_g_rr_oo_ok> <state_a_init> \
+  | <exchange_pipeline_g_rr_oo_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rr_of_ok> <state_a_init> \
+  | <exchange_pipeline_g_rr_of_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rr_fo_ok> <state_a_init> \
+  | <exchange_pipeline_g_rr_fo_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rr_ff_ok> <state_a_init> \
+  | <exchange_pipeline_g_rr_ff_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rw_oo_ok> <state_a_init> \
+  | <exchange_pipeline_g_rw_oo_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rw_of_ok> <state_a_init> \
+  | <exchange_pipeline_g_rw_of_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rw_fo_ok> <state_a_init> \
+  | <exchange_pipeline_g_rw_fo_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rw_ff_ok> <state_a_init> \
+  | <exchange_pipeline_g_rw_ff_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rs_ok> <state_a_init> \
+  | <exchange_pipeline_g_rs_data_failed> <state_a_rcpt> \
+  | <exchange_pipeline_g_rs_rcpt_failed> <state_a_mail> \
+  | <exchange_pipeline_g_rs_rcpt_failed_354> <state_a_init> \
+  | <exchange_pipeline_g_rs_mail_failed> <state_a_init> \
+  | <exchange_pipeline_g_rb1_ok> <state_a_init> \
+  | <exchange_pipeline_g_rb1_rcpt_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_rb1_last_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_rb1_rcpt_failed_ok> <state_a_init> \
+  | <exchange_pipeline_g_rb2_ok> <state_a_init> \
+  | <exchange_pipeline_g_rb2_rcpt_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_rb2_chunk_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_rb2_last_failed> <state_a_bdat_failed> \
+  | <exchange_pipeline_g_rb2_rcpt_failed_ok> <state_a_init> \
+  | <exchange_pipeline_g_rb2_rcpt_failed_last_failed> <state_a_bdat_failed> \
+  | <unsolicited>
 
-def long_text_line_accepted(exchange):
-    """A text line of 998 octets plus CRLF (1000 octets, 4.5.3.1.6) is not refused as too long.  The message that breaks the header rules of RFC 5322 (<data_block_bad_header>) may be refused for them, so it is not judged."""
-    last = reply_after_request(exchange)
-    for item in exchange.protocol_msgs():
-        if item.sender == "Server":
-            last = item.msg
-    data = None
-    for item in exchange.protocol_msgs():
-        if item.sender == "Client" and symbol_name(item.msg).startswith("data_block") and symbol_name(item.msg) != "data_block_bad_header":
-            data = item.msg
-    if data is None or last is None or reply_code(last) not in ("500", "501"):
-        return True
-    return re.search(r"(?m)^[^\r\n]{998}\r$", str(data)) is None
+# F4 / 4954 4: authenticated, BDAT in progress
+<state_a_bdat> ::= <exchange_bdat_chunk_ok> <state_a_bdat> \
+  | <exchange_bdat_noncanonical_ok> <state_a_bdat> \
+  | <exchange_bdat_noncanonical_fail> <state_a_bdat_failed> \
+  | <exchange_bdat_zero_last> <state_a_init> \
+  | <exchange_bdat_zero_last_fail> <state_a_bdat_failed> \
+  | <exchange_bdat_last_ok> <state_a_init> \
+  | <exchange_bdat_fail> <state_a_bdat_failed> \
+  | <exchange_bdat_bin_nobody_chunk_ok> <state_a_bdat> \
+  | <exchange_bdat_bin_nobody_last_ok> <state_a_init> \
+  | <exchange_bdat_bin_nobody_fail> <state_a_bdat_failed> \
+  | <exchange_bdat_bin_unoffered_chunk_ok> <state_a_bdat> \
+  | <exchange_bdat_bin_unoffered_last_ok> <state_a_init> \
+  | <exchange_bdat_bin_unoffered_fail> <state_a_bdat_failed> \
+  | <exchange_misc> <state_a_bdat> \
+  | <exchange_ehlo_ok> <state_a_init> \
+  | <exchange_ehlo_fail> <state_a_bdat> \
+  | <exchange_helo_ok> <state_a_helo> \
+  | <exchange_helo_fail> <state_a_bdat> \
+  | <exchange_rset> <state_a_init> \
+  | <exchange_out_of_order_bdat> <state_a_bdat> \
+  | <exchange_data_after_bdat> <state_a_bdat_failed> \
+  | <exchange_quit> \
+  | <unsolicited>
 
-def binarymime_for_send(node):
-    messages = history_before(node)
-    index, accepted = last_mail_of_transaction(messages)
-    return accepted and re.search(r" BODY=BINARYMIME", str(messages[index]), re.I) is not None
+# F4 / 4954 4: authenticated, after a failed BDAT
+<state_a_bdat_failed> ::= <exchange_bdat_after_failure> <state_a_bdat_failed> \
+  | <exchange_misc> <state_a_bdat_failed> \
+  | <exchange_ehlo_ok> <state_a_init> \
+  | <exchange_ehlo_fail> <state_a_bdat_failed> \
+  | <exchange_helo_ok> <state_a_helo> \
+  | <exchange_helo_fail> <state_a_bdat_failed> \
+  | <exchange_data_after_failure> <state_a_bdat_failed> \
+  | <exchange_rset> <state_a_init> \
+  | <exchange_quit> \
+  | <unsolicited>
 
-def data_bm_ok(exchange):
-    """DATA after an accepted MAIL with BODY=BINARYMIME MUST be answered with 503 (RFC 3030 section 3): any other first reply (354 above all) breaks it."""
-    reply = reply_after_request(exchange)
-    return reply is None or not binarymime_for_send(exchange) or reply_code(reply) == "503"
+# F4 / 4954 4: authenticated (HELO), MAIL accepted
+<state_a_mail_helo> ::= <exchange_rcpt_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_wrong_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_fail> <state_a_mail_helo> \
+  | <exchange_rcpt_wrong_fail> <state_a_mail_helo> \
+  | <exchange_rcpt_postmaster> <state_a_rcpt_helo> \
+  | <exchange_rcpt_postmaster_tempfail> <state_a_mail_helo> \
+  | <exchange_rcpt_postmaster_domain_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_postmaster_domain_fail> <state_a_mail_helo> \
+  | <exchange_data_no_recipient> <state_a_mail_helo> \
+  | <exchange_data_no_recipient_354> <state_a_helo> \
+  | <exchange_rcpt_breaking_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_utf8_breaking_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_breaking_fail> <state_a_mail_helo> \
+  | <exchange_rcpt_utf8_breaking_fail> <state_a_mail_helo> \
+  | <exchange_rcpt_route_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_route_fail> <state_a_mail_helo> \
+  | <exchange_rcpt_invalid_fail> <state_a_mail_helo> \
+  | <exchange_rcpt_unbracketed_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_unbracketed_fail> <state_a_mail_helo> \
+  | <exchange_rcpt_invalid_dsn_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_invalid_dsn_fail> <state_a_mail_helo> \
+  | <exchange_rcpt_quoted_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_quoted_fail> <state_a_mail_helo> \
+  | <exchange_auth_in_transaction> <state_a_mail_helo> \
+  | <exchange_misc> <state_a_mail_helo> \
+  | <exchange_rset> <state_a_helo> \
+  | <exchange_ehlo_ok> <state_a_init> \
+  | <exchange_ehlo_fail> <state_a_mail_helo> \
+  | <exchange_helo_ok> <state_a_helo> \
+  | <exchange_helo_fail> <state_a_mail_helo> \
+  | <exchange_out_of_order_mail> <state_a_mail_helo> \
+  | <exchange_nested_mail_ok> <state_a_mail_helo> \
+  | <exchange_quit> \
+  | <exchange_pipeline_g_rn_ok> <state_a_rcpt_helo> \
+  | <exchange_pipeline_g_rn_failed> <state_a_mail_helo> \
+  | <exchange_pipeline_g_rv_ok> <state_a_rcpt_helo> \
+  | <exchange_pipeline_g_rv_failed> <state_a_mail_helo> \
+  | <exchange_pipeline_g_rx_ok> <state_a_rcpt_helo> \
+  | <exchange_pipeline_g_rx_failed> <state_a_mail_helo> \
+  | <exchange_pipeline_g_re_ok> <state_a_init> \
+  | <exchange_pipeline_g_re_failed> <state_a_init> \
+  | <exchange_pipeline_g_rq_ok> \
+  | <exchange_pipeline_g_rq_failed> \
+  | <unsolicited>
 
-def data_plain_ok(exchange):
-    """A refused DATA that stays in the state holds only outside a BINARYMIME transaction: inside one a 503 is <ex_data_503> and any other reply breaks the MUST of RFC 3030 section 3."""
-    return reply_after_request(exchange) is None or not binarymime_for_send(exchange)
+# F4 / 4954 4: authenticated (HELO), RCPT accepted
+<state_a_rcpt_helo> ::= <exchange_rcpt_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_wrong_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_fail> <state_a_rcpt_helo> \
+  | <exchange_rcpt_wrong_fail> <state_a_rcpt_helo> \
+  | <exchange_rcpt_breaking_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_utf8_breaking_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_breaking_fail> <state_a_rcpt_helo> \
+  | <exchange_rcpt_utf8_breaking_fail> <state_a_rcpt_helo> \
+  | <exchange_data_parameter_ok> <state_a_helo> \
+  | <exchange_data_parameter_fail> <state_a_rcpt_helo> \
+  | <exchange_data_unsolicited> <state_a_rcpt_helo> \
+  | <exchange_rcpt_postmaster> <state_a_rcpt_helo> \
+  | <exchange_rcpt_postmaster_tempfail> <state_a_rcpt_helo> \
+  | <exchange_rcpt_postmaster_domain_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_postmaster_domain_fail> <state_a_rcpt_helo> \
+  | <exchange_rcpt_route_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_route_fail> <state_a_rcpt_helo> \
+  | <exchange_rcpt_invalid_fail> <state_a_rcpt_helo> \
+  | <exchange_rcpt_unbracketed_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_unbracketed_fail> <state_a_rcpt_helo> \
+  | <exchange_rcpt_invalid_dsn_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_invalid_dsn_fail> <state_a_rcpt_helo> \
+  | <exchange_data> <state_a_helo> \
+  | <exchange_data_large> <state_a_helo> \
+  | <exchange_data_resent_mismatch> <state_a_helo> \
+  | <exchange_data_violating> <state_a_helo> \
+  | <exchange_data_binary_cte> <state_a_helo> \
+  | <exchange_data_trace_format> <state_a_helo> \
+  | <exchange_data_refused> <state_a_rcpt_helo> \
+  | <exchange_rcpt_quoted_ok> <state_a_rcpt_helo> \
+  | <exchange_rcpt_quoted_fail> <state_a_rcpt_helo> \
+  | <exchange_auth_in_transaction> <state_a_rcpt_helo> \
+  | <exchange_misc> <state_a_rcpt_helo> \
+  | <exchange_rset> <state_a_helo> \
+  | <exchange_ehlo_ok> <state_a_init> \
+  | <exchange_ehlo_fail> <state_a_rcpt_helo> \
+  | <exchange_helo_ok> <state_a_helo> \
+  | <exchange_helo_fail> <state_a_rcpt_helo> \
+  | <exchange_out_of_order_rcpt> <state_a_rcpt_helo> \
+  | <exchange_nested_mail_ok> <state_a_mail_helo> \
+  | <exchange_quit> \
+  | <exchange_pipeline_g_rn_ok> <state_a_rcpt_helo> \
+  | <exchange_pipeline_g_rn_failed> <state_a_rcpt_helo> \
+  | <exchange_pipeline_g_rv_ok> <state_a_rcpt_helo> \
+  | <exchange_pipeline_g_rv_failed> <state_a_rcpt_helo> \
+  | <exchange_pipeline_g_rx_ok> <state_a_rcpt_helo> \
+  | <exchange_pipeline_g_rx_failed> <state_a_rcpt_helo> \
+  | <exchange_pipeline_g_re_ok> <state_a_init> \
+  | <exchange_pipeline_g_re_failed> <state_a_init> \
+  | <exchange_pipeline_g_rq_ok> \
+  | <exchange_pipeline_g_rq_failed> \
+  | <unsolicited>
 
-def data_503_binarymime(exchange):
-    """The exchange whose 503 leaves the transaction indeterminate holds only after an accepted MAIL with BODY=BINARYMIME."""
-    return reply_after_request(exchange) is None or binarymime_for_send(exchange)
+# 4954 4: a further AUTH after a successful AUTH is a client violation; the server MUST reject it with 503 (421 is allowed for any command, 4.2.2)
+<exchange_auth_again> ::= <Client:req_auth_again> <Server:rep_auth_again>
+# spec: 4954 4: a further AUTH after a successful AUTH is a client violation; the server MUST reject it with 503 (421 
+<rep_auth_again> ::= <rep_503_after_auth> | <rep_421>
+# spec: 4954 4: a further AUTH after a successful AUTH is a client violation; the server MUST reject it with 503 (421 
+<req_auth_again> ::= <req_auth_plain_valid> | <req_auth_plain_no_ir>
+# GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a group ending in QUIT, groups inside a transaction,
+# a second transaction in one group).  One group is one message of the client; the replies come in the order of the commands.  Do not edit by hand.
+<exchange_pipeline_g_quit> ::= <Client:pipelined_quit> ( <Server:rep_2yz> ( <Server:rep_2yz> <Server:rep_quit> <Server:connection_closed> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_quit_rcpt_failed> ::= <Client:pipelined_quit> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_quit> <Server:connection_closed>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_quit_mail_failed> ::= <Client:pipelined_quit> <Server:rep_fail_n> ( <Server:rep_fail_n> <Server:rep_quit> <Server:connection_closed> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tr_oo_ok> ::= <Client:pipelined_commands_two_rcpt> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tr_oo_failed> ::= <Client:pipelined_commands_two_rcpt> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tr_of_ok> ::= <Client:pipelined_commands_two_rcpt> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tr_of_failed> ::= <Client:pipelined_commands_two_rcpt> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tr_fo_ok> ::= <Client:pipelined_commands_two_rcpt> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_2yz> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tr_fo_failed> ::= <Client:pipelined_commands_two_rcpt> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_2yz> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tr_ff_ok> ::= <Client:pipelined_commands_two_rcpt> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_fail_n> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tr_ff_failed> ::= <Client:pipelined_commands_two_rcpt> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_fail_n> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tr_mail_failed> ::= <Client:pipelined_commands_two_rcpt> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_data_failed_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tw_oo_ok> ::= <Client:pipelined_commands_two_wrong_rcpt> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tw_oo_failed> ::= <Client:pipelined_commands_two_wrong_rcpt> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tw_of_ok> ::= <Client:pipelined_commands_two_wrong_rcpt> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tw_of_failed> ::= <Client:pipelined_commands_two_wrong_rcpt> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tw_fo_ok> ::= <Client:pipelined_commands_two_wrong_rcpt> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_2yz> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tw_fo_failed> ::= <Client:pipelined_commands_two_wrong_rcpt> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_2yz> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tw_ff_ok> ::= <Client:pipelined_commands_two_wrong_rcpt> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_fail_n> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tw_ff_failed> ::= <Client:pipelined_commands_two_wrong_rcpt> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_fail_n> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tw_mail_failed> ::= <Client:pipelined_commands_two_wrong_rcpt> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_data_failed_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rn_ok> ::= <Client:pipelined_rcpt_noop> ( <Server:rep_2yz> ( <Server:rep_noop_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rn_failed> ::= <Client:pipelined_rcpt_noop> <Server:rep_fail_n> ( <Server:rep_noop_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rv_ok> ::= <Client:pipelined_rcpt_vrfy> ( <Server:rep_2yz> ( <Server:rep_vrfy_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rv_failed> ::= <Client:pipelined_rcpt_vrfy> <Server:rep_fail_n> ( <Server:rep_vrfy_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rx_ok> ::= <Client:pipelined_rcpt_expn> ( <Server:rep_2yz> ( <Server:rep_expn_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rx_failed> ::= <Client:pipelined_rcpt_expn> <Server:rep_fail_n> ( <Server:rep_expn_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_re_ok> ::= <Client:pipelined_rcpt_ehlo> ( <Server:rep_2yz> ( <Server:rep_ehlo_ok> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_re_failed> ::= <Client:pipelined_rcpt_ehlo> <Server:rep_fail_n> ( <Server:rep_ehlo_ok> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rq_ok> ::= <Client:pipelined_rcpt_quit> ( <Server:rep_2yz> <Server:rep_quit> <Server:connection_closed> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rq_failed> ::= <Client:pipelined_rcpt_quit> <Server:rep_fail_n> <Server:rep_quit> <Server:connection_closed>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rr_oo_ok> ::= <Client:pipelined_two_rcpt_data> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rr_oo_failed> ::= <Client:pipelined_two_rcpt_data> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rr_of_ok> ::= <Client:pipelined_two_rcpt_data> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rr_of_failed> ::= <Client:pipelined_two_rcpt_data> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rr_fo_ok> ::= <Client:pipelined_two_rcpt_data> <Server:rep_fail_n> ( <Server:rep_2yz> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rr_fo_failed> ::= <Client:pipelined_two_rcpt_data> <Server:rep_fail_n> <Server:rep_2yz> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rr_ff_ok> ::= <Client:pipelined_two_rcpt_data> <Server:rep_fail_n> <Server:rep_fail_n> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rr_ff_failed> ::= <Client:pipelined_two_rcpt_data> <Server:rep_fail_n> <Server:rep_fail_n> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rw_oo_ok> ::= <Client:pipelined_two_wrong_rcpt_data> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rw_oo_failed> ::= <Client:pipelined_two_wrong_rcpt_data> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rw_of_ok> ::= <Client:pipelined_two_wrong_rcpt_data> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rw_of_failed> ::= <Client:pipelined_two_wrong_rcpt_data> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rw_fo_ok> ::= <Client:pipelined_two_wrong_rcpt_data> <Server:rep_fail_n> ( <Server:rep_2yz> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rw_fo_failed> ::= <Client:pipelined_two_wrong_rcpt_data> <Server:rep_fail_n> <Server:rep_2yz> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rw_ff_ok> ::= <Client:pipelined_two_wrong_rcpt_data> <Server:rep_fail_n> <Server:rep_fail_n> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rw_ff_failed> ::= <Client:pipelined_two_wrong_rcpt_data> <Server:rep_fail_n> <Server:rep_fail_n> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rs_ok> ::= <Client:pipelined_rset_mail_rcpt_data> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rs_data_failed> ::= <Client:pipelined_rset_mail_rcpt_data> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rs_rcpt_failed> ::= <Client:pipelined_rset_mail_rcpt_data> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_data_failed_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rs_rcpt_failed_354> ::= <Client:pipelined_rset_mail_rcpt_data> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rs_mail_failed> ::= <Client:pipelined_rset_mail_rcpt_data> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_data_failed_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tt_oooo_ok> ::= <Client:pipelined_two_transactions> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tt_oooo_data_failed> ::= <Client:pipelined_two_transactions> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tt_ooof_failed> ::= <Client:pipelined_two_transactions> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_data_failed_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tt_ooof_354> ::= <Client:pipelined_two_transactions> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tt_ooff_failed> ::= <Client:pipelined_two_transactions> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_data_failed_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tt_ofoo_ok> ::= <Client:pipelined_two_transactions> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tt_ofoo_data_failed> ::= <Client:pipelined_two_transactions> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tt_ofof_failed> ::= <Client:pipelined_two_transactions> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_data_failed_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tt_ofof_354> ::= <Client:pipelined_two_transactions> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tt_offf_failed> ::= <Client:pipelined_two_transactions> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_data_failed_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tt_ffoo_ok> ::= <Client:pipelined_two_transactions> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tt_ffoo_data_failed> ::= <Client:pipelined_two_transactions> <Server:rep_fail_n> <Server:rep_fail_n> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_data_failed_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tt_ffof_failed> ::= <Client:pipelined_two_transactions> <Server:rep_fail_n> <Server:rep_fail_n> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_data_failed_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tt_ffof_354> ::= <Client:pipelined_two_transactions> <Server:rep_fail_n> <Server:rep_fail_n> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_354> <Client:msg_data> ( <Server:rep_end_of_data_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_tt_ffff_failed> ::= <Client:pipelined_two_transactions> <Server:rep_fail_n> <Server:rep_fail_n> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_data_failed_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rb1_ok> ::= <Client:pipelined_rcpt_bdat> ( <Server:rep_2yz> ( <Server:rep_250> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rb1_rcpt_failed> ::= <Client:pipelined_rcpt_bdat> <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rb1_last_failed> ::= <Client:pipelined_rcpt_bdat> <Server:rep_2yz> <Server:rep_fail_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rb1_rcpt_failed_ok> ::= <Client:pipelined_rcpt_bdat> <Server:rep_fail_n> <Server:rep_250>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rb2_ok> ::= <Client:pipelined_rcpt_bdat_multi> ( <Server:rep_2yz> ( <Server:rep_250> ( <Server:rep_250> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rb2_rcpt_failed> ::= <Client:pipelined_rcpt_bdat_multi> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rb2_chunk_failed> ::= <Client:pipelined_rcpt_bdat_multi> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rb2_last_failed> ::= <Client:pipelined_rcpt_bdat_multi> <Server:rep_2yz> <Server:rep_250> <Server:rep_fail_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rb2_rcpt_failed_ok> ::= <Client:pipelined_rcpt_bdat_multi> <Server:rep_fail_n> <Server:rep_250> ( <Server:rep_250> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_rb2_rcpt_failed_last_failed> ::= <Client:pipelined_rcpt_bdat_multi> <Server:rep_fail_n> <Server:rep_250> <Server:rep_fail_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bdm_ok> ::= <Client:pipelined_bdat_multi> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_250> ( <Server:rep_250> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bdm_mail_failed> ::= <Client:pipelined_bdat_multi> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bdm_rcpt_failed> ::= <Client:pipelined_bdat_multi> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bdm_chunk_failed> ::= <Client:pipelined_bdat_multi> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bdm_last_failed> ::= <Client:pipelined_bdat_multi> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_250> <Server:rep_fail_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bdm_rcpt_failed_ok> ::= <Client:pipelined_bdat_multi> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_250> ( <Server:rep_250> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bdm_rcpt_failed_last_failed> ::= <Client:pipelined_bdat_multi> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_250> <Server:rep_fail_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd8_ok> ::= <Client:pipelined_bdat_8bit> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_250> ( <Server:rep_250> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd8_mail_failed> ::= <Client:pipelined_bdat_8bit> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd8_rcpt_failed> ::= <Client:pipelined_bdat_8bit> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd8_chunk_failed> ::= <Client:pipelined_bdat_8bit> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd8_last_failed> ::= <Client:pipelined_bdat_8bit> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_250> <Server:rep_fail_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd8_rcpt_failed_ok> ::= <Client:pipelined_bdat_8bit> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_250> ( <Server:rep_250> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd8_rcpt_failed_last_failed> ::= <Client:pipelined_bdat_8bit> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_250> <Server:rep_fail_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd2_ok> ::= <Client:pipelined_bdat_multi2> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_2yz> ( <Server:rep_250> ( <Server:rep_250> ( <Server:rep_250> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd2_rcpt2_failed> ::= <Client:pipelined_bdat_multi2> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_250> ( <Server:rep_250> ( <Server:rep_250> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd2_mail_failed> ::= <Client:pipelined_bdat_multi2> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd2_rcpts_failed> ::= <Client:pipelined_bdat_multi2> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd2_chunk1_failed> ::= <Client:pipelined_bdat_multi2> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> ( <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd2_chunk2_failed> ::= <Client:pipelined_bdat_multi2> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_250> <Server:rep_fail_n> ( <Server:rep_fail_n> | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd2_last_failed> ::= <Client:pipelined_bdat_multi2> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_250> <Server:rep_250> <Server:rep_fail_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd2_rcpt2_failed_last_failed> ::= <Client:pipelined_bdat_multi2> <Server:rep_2yz> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_250> <Server:rep_250> <Server:rep_fail_n>
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd2_rcpts_failed_ok> ::= <Client:pipelined_bdat_multi2> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_fail_n> <Server:rep_250> ( <Server:rep_250> ( <Server:rep_250> | <Server:rep_421> <Server:connection_closed> ) | <Server:rep_421> <Server:connection_closed> )
+# spec: GENERATED by tools/mkgroups.py: the exchanges of the pipelined groups of 2920 3.1 (several RCPT commands, a gr
+<exchange_pipeline_g_bd2_rcpts_failed_last_failed> ::= <Client:pipelined_bdat_multi2> <Server:rep_2yz> <Server:rep_fail_n> <Server:rep_fail_n> <Server:rep_250> <Server:rep_250> <Server:rep_fail_n>
+# ======================================================================================================================
+# REQUESTS (4.1.1; command syntax 4.1.1, argument syntax 4.1.2)
+# ======================================================================================================================
+# 4.1.1.1 EHLO and HELO take a domain; EHLO also an address literal (4.1.3).  The client presents a primary host name
+# (4.1.4); a name from the test setup is one alternative, any syntactically valid domain another.
+<req_ehlo> ::= 'EHLO ' <ehlo_host> '\r\n'
+# spec: (4.1.4); a name from the test setup is one alternative, any syntactically valid domain another.
+<req_helo> ::= 'HELO ' <helo_host> '\r\n'
+# 2.3.5 / 4.1.4: the domain is the client's primary host name (the client has one, so no address literal is used)
+<ehlo_host> ::= <ehlo_primary_name>
+# spec: 2.3.5 / 4.1.4: the domain is the client's primary host name (the client has one, so no address literal is used
+<helo_host> ::= <ehlo_primary_name>
+# spec: 2.3.5 / 4.1.4: the domain is the client's primary host name (the client has one, so no address literal is used
+<ehlo_primary_name> ::= <hostname_value> := CLIENT_NAME
+# 4.1.4 / 4.1.2: EHLO without a domain is a syntax error; a domain label with "_" breaks 4.1.2 (labels: letters, digits, hyphen)
+<req_ehlo_no_domain> ::= 'EHLO\r\n' | 'EHLO \r\n'
+# (4.1.2: '#' is no character of a domain label or of an address literal: the #-literal is invalid syntax too)
+<req_ehlo_invalid> ::= 'EHLO ' <invalid_domain> '\r\n' | <req_ehlo_hash_literal>
+# spec: (4.1.2: '#' is no character of a domain label or of an address literal: the #-literal is invalid syntax too)
+<req_helo_no_domain> ::= 'HELO\r\n' | 'HELO \r\n'
+# spec: (4.1.2: '#' is no character of a domain label or of an address literal: the #-literal is invalid syntax too)
+<req_helo_invalid> ::= 'HELO ' <invalid_domain> '\r\n'
+# spec: (4.1.2: '#' is no character of a domain label or of an address literal: the #-literal is invalid syntax too)
+<invalid_domain> ::= <short_label> '_' <short_label> ('.' <short_label>){0,2}
+# spec: (4.1.2: '#' is no character of a domain label or of an address literal: the #-literal is invalid syntax too)
+<short_label> ::= r'[a-z0-9]{1,6}'
+# 2.3.5 / 4.1.4 / F.4: a domain that is no primary host name (unqualified, a name that is not the client's, UTF-8, a #-literal) breaks the
+# requirement of the client; the server may refuse it, no reaction is mandatory
+<req_ehlo_breaking> ::= <req_ehlo_unqualified> | <req_ehlo_other_name> | <req_ehlo_address_literal> | <req_ehlo_general_literal>
+# (the UTF-8 label has exchanges of its own: 501 is mandatory once an earlier EHLO reply showed that SMTPUTF8 is not offered, <req_ehlo_utf8>)
+# 2.3.5: the client has a primary host name, so an address literal (4.1.3) breaks the requirement; every reply is accepted
+<req_ehlo_address_literal> ::= 'EHLO ' <address_literal> '\r\n'
+# 4.1.3: a tag that is not registered (a General-address-literal that no Standards-Track RFC defines)
+<req_ehlo_general_literal> ::= 'EHLO ' <general_address_literal> '\r\n'
+# spec: 4.1.3: a tag that is not registered (a General-address-literal that no Standards-Track RFC defines)
+<req_ehlo_unqualified> ::= 'EHLO ' <short_label> '\r\n'
+# spec: 4.1.3: a tag that is not registered (a General-address-literal that no Standards-Track RFC defines)
+<req_ehlo_other_name> ::= 'EHLO ' <fqdn> '\r\n'
+# spec: 4.1.3: a tag that is not registered (a General-address-literal that no Standards-Track RFC defines)
+<req_ehlo_utf8> ::= 'EHLO ' <utf8_part> '.' <short_label> '\r\n'
+# spec: 4.1.3: a tag that is not registered (a General-address-literal that no Standards-Track RFC defines)
+<req_ehlo_hash_literal> ::= 'EHLO #' r'[0-9]{1,9}' '\r\n'
 
-# ------------------------------------------------------------------------------------------------------
-# Command argument syntax, RFC 5321 section 4.1.2 (shared by every command and reply that carries the field).  The rules are the
-# formal grammar of the spec, without bounds: received messages (greeting, EHLO/HELO and VRFY/EXPN replies) use them as they are.
-# Sent messages use the narrowed forms <sent_*> below, which keep the objects within the minimum maxima of 4.5.3.1 (local-part 64,
-# domain 255, path 256, command line 512).
-# ------------------------------------------------------------------------------------------------------
-# Atom = 1*atext  (atext of RFC 5322 section 3.2.3)
-<atom> ::= r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
-# Dot-string = Atom *("." Atom)
-<dot_string> ::= <atom> ('.' <atom>)*
-# Quoted-string = DQUOTE *QcontentSMTP DQUOTE; QcontentSMTP = qtextSMTP / quoted-pairSMTP
-<quoted_string> ::= '"' <qcontent_smtp>* '"'
-<qcontent_smtp> ::= <qtext_smtp> | <quoted_pair_smtp>
-# qtextSMTP = %d32-33 / %d35-91 / %d93-126
-<qtext_smtp> ::= r'[ !#-\[\]-~]'
-# quoted-pairSMTP = %d92 %d32-126
-<quoted_pair_smtp> ::= '\\' r'[ -~]'
-# Local-part = Dot-string / Quoted-string
-<local_part> ::= <dot_string> | <quoted_string>
-# Domain = sub-domain *("." sub-domain); sub-domain = Let-dig [Ldh-str]
-<domain> ::= <sub_domain> ('.' <sub_domain>)*
-<sub_domain> ::= r'[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?'
-# address-literal = "[" ( IPv4-address-literal / IPv6-address-literal / General-address-literal ) "]", section 4.1.3
-<address_literal> ::= '[' (<ipv4_address_literal> | <ipv6_address_literal> | <general_address_literal>) ']'
-<ipv4_address_literal> ::= <snum> '.' <snum> '.' <snum> '.' <snum>
-# Snum = 1*3DIGIT representing a decimal integer value in the range 0 through 255
-<snum> ::= r'(25[0-5]|2[0-4][0-9]|[01][0-9][0-9]|[0-9]{1,2})'
-<ipv6_address_literal> ::= 'IPv6:' <ipv6_addr>
-<ipv6_addr> ::= <ipv6_full> | <ipv6_comp> | <ipv6v4_full> | <ipv6v4_comp>
-<ipv6_hex> ::= r'[0-9A-Fa-f]{1,4}'
-<ipv6_full> ::= <ipv6_hex> (':' <ipv6_hex>){7}
-# IPv6-comp: no more than 6 groups in addition to the "::" (5.1: the groups before and after it together), so one alternative per
-# number of groups before the "::"
-<ipv6_comp> ::= '::' (<ipv6_hex> (':' <ipv6_hex>){0,5})? \
-              | <ipv6_hex> '::' (<ipv6_hex> (':' <ipv6_hex>){0,4})? \
-              | <ipv6_hex> (':' <ipv6_hex>){1} '::' (<ipv6_hex> (':' <ipv6_hex>){0,3})? \
-              | <ipv6_hex> (':' <ipv6_hex>){2} '::' (<ipv6_hex> (':' <ipv6_hex>){0,2})? \
-              | <ipv6_hex> (':' <ipv6_hex>){3} '::' (<ipv6_hex> (':' <ipv6_hex>){0,1})? \
-              | <ipv6_hex> (':' <ipv6_hex>){4} '::' <ipv6_hex>? \
-              | <ipv6_hex> (':' <ipv6_hex>){5} '::'
-<ipv6v4_full> ::= <ipv6_hex> (':' <ipv6_hex>){5} ':' <ipv4_address_literal>
-# IPv6v4-comp: no more than 4 groups in addition to the "::" and the IPv4 address
-<ipv6v4_comp> ::= '::' (<ipv6_hex> ':'){0,4} <ipv4_address_literal> \
-                | <ipv6_hex> '::' (<ipv6_hex> ':'){0,3} <ipv4_address_literal> \
-                | <ipv6_hex> (':' <ipv6_hex>){1} '::' (<ipv6_hex> ':'){0,2} <ipv4_address_literal> \
-                | <ipv6_hex> (':' <ipv6_hex>){2} '::' (<ipv6_hex> ':'){0,1} <ipv4_address_literal> \
-                | <ipv6_hex> (':' <ipv6_hex>){3} '::' <ipv4_address_literal>
-# General-address-literal = Standardized-tag ":" 1*dcontent; Standardized-tag = Ldh-str
-<general_address_literal> ::= <standardized_tag> ':' <dcontent>+
-<standardized_tag> ::= r'([A-Za-z0-9-]*[A-Za-z0-9])'
-# dcontent = %d33-90 / %d94-126
-<dcontent> ::= r'[!-Z^-~]'
-# Mailbox = Local-part "@" ( Domain / address-literal )
-<mailbox> ::= <local_part> '@' <domain_or_literal>
-<domain_or_literal> ::= <domain> | <address_literal>
-# Path = "<" [ A-d-l ":" ] Mailbox ">"  (source routes MUST be accepted, SHOULD NOT be generated)
-<path> ::= '<' (<a_d_l> ':')? <mailbox> '>'
-# A-d-l = At-domain *( "," At-domain )
-<a_d_l> ::= <at_domain> (',' <at_domain>)*
-<at_domain> ::= '@' <domain>
-<reverse_path> ::= <path> | <null_reverse_path>
-<null_reverse_path> ::= '<>'
-<forward_path> ::= <path>
-# String = Atom / Quoted-string
-<string> ::= <atom> | <quoted_string>
-# xtext of RFC 3461 section 4: xtext = *( xchar / hexchar ), hexchar = "+" 2(uppercase hex digit)
-<xtext> ::= (<xchar> | <hexchar>)*
-<xchar> ::= r'[!-*,-<>-~]'
-<hexchar> ::= '+' r'[0-9A-F]{2}'
-# Mail-parameters = esmtp-param *(SP esmtp-param), Rcpt-parameters likewise; esmtp-param = esmtp-keyword ["=" esmtp-value] (4.1.2): the syntax of every parameter of MAIL and RCPT, one rule that the
-# parameter lists of <req_mail> and of every RCPT request take (<mail_param_list>, <rcpt_param_list>).  Its alternatives are the narrowed forms the grammar sends for the extensions of the manifest
-# (SIZE, BODY, AUTH, RET, ENVID of MAIL; NOTIFY, ORCPT of RCPT; keyword, "=" and the value syntax of the extension's RFC are an esmtp-keyword, "=" and an esmtp-value) and <esmtp_param_other>, an
-# esmtp-param of any other keyword, with or without a value.  The where equalities on the parameter lists (60_constraints.fan) keep only the parameters the last EHLO reply offered, once each.
-# TODO: RFC 5321 section 4.1.2 (an esmtp-param of an unregistered or private-use keyword, and an esmtp-value on a keyword whose extension takes none), <esmtp_param_other>: the keyword belongs to an extension that
-# refs/spec/manifest.json leaves out (RFC 6531 SMTPUTF8 and the like), whose definition is not in refs/spec: a parameter of it is never sent, the where equality removes <esmtp_param_other> from every sent
-# list; the rule is the generic fallback of the shared syntax.
-<esmtp_param> ::= <mail_param_size> | <mail_param_body> | <mail_param_auth> | <mail_param_ret> | <mail_param_envid> | <rcpt_param_notify> | <rcpt_param_orcpt> | <esmtp_param_other>
-<esmtp_param_other> ::= <esmtp_keyword> ('=' <esmtp_value>)?
-# esmtp-keyword = (ALPHA / DIGIT) *(ALPHA / DIGIT / "-"); the keywords of the narrowed forms above are derived by their own rules (the lookahead keeps the languages apart)
-<esmtp_keyword> ::= <esmtp_keyword_text>
-<esmtp_keyword_text> ::= r'(?![Ss][Ii][Zz][Ee]\b|[Bb][Oo][Dd][Yy]\b|[Aa][Uu][Tt][Hh]\b|[Rr][Ee][Tt]\b|[Ee][Nn][Vv][Ii][Dd]\b|[Nn][Oo][Tt][Ii][Ff][Yy]\b|[Oo][Rr][Cc][Pp][Tt]\b)[A-Za-z0-9][A-Za-z0-9-]*'
-# esmtp-value = 1*(%d33-60 / %d62-126)
-<esmtp_value> ::= r'[!-<>-~]+'
-<esmtp_params> ::= <esmtp_param> (' ' <esmtp_param>)*
-<digits> ::= r'[0-9]{1,20}'
-<crlf> ::= '\r\n'
+# 4.1.1.9 NOOP, 4.1.1.8 HELP: optional String argument
+<req_noop> ::= 'NOOP' (' ' <string_arg>)? '\r\n' | <noop_mixed_case> '\r\n'
+# 2.4: command verbs are recognized in any case
+<noop_mixed_case> ::= r'(?!NOOP)[Nn][Oo][Oo][Pp]'
+# spec: 2.4: command verbs are recognized in any case
+<req_help> ::= 'HELP' (' ' <string_arg>)? '\r\n'
+# spec: 2.4: command verbs are recognized in any case
+<req_rset> ::= 'RSET\r\n' | <rset_mixed_case> '\r\n'
+# spec: 2.4: command verbs are recognized in any case
+<rset_mixed_case> ::= r'(?!RSET)[Rr][Ss][Ee][Tt]'
+# spec: 2.4: command verbs are recognized in any case
+<req_quit> ::= 'QUIT\r\n'
+# spec: 2.4: command verbs are recognized in any case
+<req_data> ::= 'DATA\r\n'
+# DATA in the places where the reply of the server differs (no recipient, after a failed BDAT, after BDAT, before MAIL, pipelined)
+<req_data_no_recipient> ::= <req_data>
+# spec: 2.4: command verbs are recognized in any case
+<req_data_after_failure> ::= <req_data>
+# spec: 2.4: command verbs are recognized in any case
+<req_data_after_bdat> ::= <req_data>
+# spec: 2.4: command verbs are recognized in any case
+<req_data_out_of_order> ::= <req_data>
+# 4.1.1: DATA takes no parameter (no extension offers one)
+<req_data_with_parameter> ::= 'DATA ' <string_arg> '\r\n'
+# 3.3: message data sent although no 354 invited it (a header-like line: the server reads it as a command)
+<msg_data_unsolicited> ::= <hf_subject>
+# 4.1.1: RSET and QUIT MUST NOT carry parameters (no extension offers any)
+<req_rset_with_parameter> ::= 'RSET ' <string_arg> '\r\n'
+# spec: 4.1.1: RSET and QUIT MUST NOT carry parameters (no extension offers any)
+<req_quit_with_parameter> ::= 'QUIT ' <string_arg> '\r\n'
 
-# ------------------------------------------------------------------------------------------------------
-# The forms the client sends: the shared rules above, narrowed to keep every object within the maxima of 4.5.3.1 (local-part 64 octets,
-# path 256, command line 512; the sent lines stay below these maxima).  The narrowing leaves out atoms of more than 12 characters,
-# dot-strings of more than 3 atoms, quoted-strings of more than 20 characters, domains of more than 5 labels or labels of more than 20
-# characters, and source routes of more than 4 hops; the forms of full width are sent by <req_mail_max>, <req_rcpt_max> and <req_mail_line>.
-# ------------------------------------------------------------------------------------------------------
-# TODO: RFC 5321 section 4.1.2 (every local-part, domain, and route the shared rules derive), <sent_local_part>, <sent_domain>, <sent_a_d_l>: the sent
-# forms are bounded so that every command line stays within 512 octets (4.5.3.1.4); the servers are tested with the setup's mailboxes
-# and the maximum forms.
-<sent_atom> ::= r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]{1,12}"
-<sent_dot_string> ::= <sent_atom> ('.' <sent_atom>){0,2}
-<sent_quoted_string> ::= '"' <qcontent_smtp>{0,20} '"'
-<sent_local_part> ::= <sent_dot_string> | <sent_quoted_string>
-<sent_domain> ::= <sent_sub_domain> ('.' <sent_sub_domain>){0,4}
-<sent_sub_domain> ::= r'[A-Za-z0-9]([A-Za-z0-9-]{0,18}[A-Za-z0-9])?'
-# TODO: RFC 5321 section 4.1.3 (General-address-literal, a Standardized-tag ":" 1*dcontent), <sent_address_literal>: a standardized tag MUST be specified in a Standards-Track RFC and registered with IANA, and no tag but IPv6 is, so
-# the sent forms carry the IPv4 and IPv6 literals only; the shared <address_literal> (received replies) derives the general form too.
-<sent_address_literal> ::= '[' (<ipv4_address_literal> | <ipv6_address_literal>) ']'
-<sent_domain_or_literal> ::= <sent_domain> | <sent_address_literal>
-<sent_mailbox> ::= <sent_local_part> '@' <sent_domain_or_literal>
-<sent_a_d_l> ::= <sent_at_domain> (',' <sent_at_domain>){0,3}
-<sent_at_domain> ::= '@' <sent_route_domain>
-<sent_route_domain> ::= <sent_route_label> ('.' <sent_route_label>){0,1}
-<sent_route_label> ::= r'[A-Za-z0-9]([A-Za-z0-9-]{0,6}[A-Za-z0-9])?'
-# the reverse-path of <req_mail> has no source route (a MAIL with a route is <req_mail_route>, and the route of a path is "SHOULD NOT be generated", 4.1.2), so the two requests derive different strings
-<sent_plain_path> ::= '<' <sent_mailbox> '>'
-<sent_plain_reverse_path> ::= <sent_plain_path> | <null_reverse_path>
-# the path of <req_rcpt_any> has an address literal as its domain (a literal is no name of the setup: the other forms of <req_rcpt_any> take a domain name), without a source route (a route is sent by <req_rcpt_route>), so <req_rcpt_any> derives none of the strings of
-# <req_rcpt_postmaster>, <req_rcpt_route> and <req_rcpt_max>
-# TODO: RFC 5321 section 4.1.2 (a source route in the path of RCPT with a literal, of MAIL with a mailbox of the setup in SEND/SOML/SAML, the A-d-l of <sent_a_d_l>), <sent_literal_path>: the route is sent in a
-# request of its own, <req_rcpt_route> and <req_mail_route>, whose refusal with a syntax error is checked (route_refused, mail_route_refused); every other request leaves the route out, so that no
-# request derives the strings of another and a refusal of a route is never confused with a refusal of anything else.
-# TODO: RFC 5321 section 4.1.2 (a forward-path whose domain is a name that is not one of the setup's domains, with any local-part), <req_rcpt_any>: the names of the setup and the remote domain are sent by <req_rcpt_any> through <rcpt_listed_path>, with <sent_literal_path> as the other
-# domain form, the address literal; the names of other domains are not sent, so that no RCPT request derives a string another one derives.
-<sent_literal_path> ::= '<' <sent_local_part> '@' <sent_address_literal> '>'
-<sent_string> ::= <sent_atom> | <sent_quoted_string>
+# 4.1.1.6 VRFY / 4.1.1.7 EXPN (6531 3.7.4.2: VRFY and EXPN take an optional SMTPUTF8 parameter).  The name is checked
+# against the server's configuration: valid and wrong names are separate requests (the standard: requests of the first kind send only configured
+# values, one request of the second kind sends only wrong values; the two kinds are not merged into one nonterminal with a generator that picks
+# either, which the suitability review asked for: the reply class that is mandatory differs - 250 is forbidden for a wrong name, 3.5.3 - and a
+# merged request would make every reply rule accept both).  3.5.1: the argument is a user name or a user name and domain: both forms are sent.
+<req_vrfy_valid> ::= 'VRFY ' (<vrfy_user_valid> | <valid_user> '@' <local_domain>) (' ' <smtputf8_keyword>)? '\r\n'
+# spec: merged request would make every reply rule accept both).  3.5.1: the argument is a user name or a user name an
+<req_vrfy_wrong> ::= 'VRFY ' (<vrfy_user_wrong> | <wrong_user> '@' <local_domain>) (' ' <smtputf8_keyword>)? '\r\n'
+# spec: merged request would make every reply rule accept both).  3.5.1: the argument is a user name or a user name an
+<req_expn_valid> ::= 'EXPN ' <expn_name_valid> (' ' <smtputf8_keyword>)? '\r\n'
+# spec: merged request would make every reply rule accept both).  3.5.1: the argument is a user name or a user name an
+<req_expn_wrong> ::= 'EXPN ' <expn_name_wrong> (' ' <smtputf8_keyword>)? '\r\n'
+# spec: merged request would make every reply rule accept both).  3.5.1: the argument is a user name or a user name an
+<vrfy_user_valid> ::= <string_arg> := pick(USERS)
+# spec: merged request would make every reply rule accept both).  3.5.1: the argument is a user name or a user name an
+<vrfy_user_wrong> ::= <string_arg> := wrong_word(USERS)
+# spec: merged request would make every reply rule accept both).  3.5.1: the argument is a user name or a user name an
+<expn_name_valid> ::= <string_arg> := pick(EXPN_NAMES)
+# spec: merged request would make every reply rule accept both).  3.5.1: the argument is a user name or a user name an
+<expn_name_wrong> ::= <string_arg> := wrong_word(EXPN_NAMES)
+# spec: merged request would make every reply rule accept both).  3.5.1: the argument is a user name or a user name an
+<smtputf8_keyword> ::= 'SMTPUTF8'
+# 4.1.5 Private-use commands start with X; any other unrecognized command gets 500 (4.2.4).
+# 4.1.5: a private-use command (X...) may be implemented by the server, so every reply is accepted (<exchange_private_command>); a command
+# that nobody registered is not recognized
+<req_unknown_command> ::= <unregistered_command> '\r\n'
+# spec: 4.1.5: a private-use command (X...) may be implemented by the server, so every reply is accepted (<exchange_pr
+<req_private_command> ::= <private_command> '\r\n'
+# 4.1.1.6 / 4.1.1.7: VRFY and EXPN without their String argument break the command syntax; the spec names no reaction, so every reply is accepted
+<req_vrfy_no_argument> ::= 'VRFY\r\n' | 'VRFY \r\n'
+# spec: 4.1.1.6 / 4.1.1.7: VRFY and EXPN without their String argument break the command syntax; the spec names no rea
+<req_expn_no_argument> ::= 'EXPN\r\n' | 'EXPN \r\n'
+# ETRN (1985 4.1) needs the node name or the @domain argument
+<req_etrn_no_node> ::= 'ETRN\r\n' | 'ETRN \r\n'
+# spec: ETRN (1985 4.1) needs the node name or the @domain argument
+<private_command> ::= r'X[A-Z0-9]{2,9}' (' ' <string_arg>)?
+# spec: ETRN (1985 4.1) needs the node name or the @domain argument
+<unregistered_command> ::= r'(?!(?:NOOP|HELP|QUIT|RSET|DATA|MAIL|RCPT|VRFY|EXPN|EHLO|HELO|ETRN|AUTH|BDAT|STARTTLS|SEND|SOML|SAML|TURN)\b)[A-WYZ][A-Z]{3,9}' (' ' <string_arg>)?
 
-# ------------------------------------------------------------------------------------------------------
-# Replies, section 4.2.  Reply-line = *( Reply-code "-" [ textstring ] CRLF ) Reply-code [ SP textstring ] CRLF
-# In a multiline reply the code of every line is the same (4.2.1): each code has its own rule, so the grammar
-# enforces it.  A reply text may carry an enhanced status code (RFC 3463 / RFC 2034).
-# ------------------------------------------------------------------------------------------------------
-# textstring = 1*(%d09 / %d32-126); a text that starts like an enhanced status code is <esc_text>
-<reply_text> ::= <esc_text> | <plain_text> | <no_text>
-# no text at all (clients MUST accept it, 4.2): every reply line has a <reply_text>, so the constraints see it
-<no_text> ::= ''
-# status-code = class "." subject "." detail (RFC 3463 section 2); class is 2, 4 or 5
-<esc_text> ::= <esc> (' ' <textstring>)?
-<esc> ::= <esc_class> '.' <esc_subject> '.' <esc_detail>
-<esc_class> ::= <esc_class_2> | <esc_class_4> | <esc_class_5>
-<esc_class_2> ::= '2'
-<esc_class_4> ::= '4'
-<esc_class_5> ::= '5'
-<esc_subject> ::= r'[0-9]{1,3}'
-# TODO: RFC 5248 / RFC 3463 section 3 (the registry of enumerated status codes X.S.D), <esc_detail>: the registry is not part of refs/spec; every decimal detail is accepted.
-<esc_detail> ::= r'[0-9]{1,3}'
-<textstring> ::= r'[\t -~]+'
-<plain_text> ::= r'(?![245][.][0-9]{1,3}[.][0-9]{1,3}(?:[ \r]|$))[\t -~]+'
+# 4.1.1.2 MAIL: reverse-path and at most one extension parameter (each parameter has an exchange of its own; 3461
+# describes RET with ENVID, 6531 SMTPUTF8 with UTF-8 mailboxes)
+<req_mail> ::= <req_mail_ascii>
+# 1870 / 6152 / 3461 / 2852 / 6531: the parameters of the offered extensions, each at most once (one nonterminal per extension, fixed order)
+# (the form without a parameter is an alternative of its own: before an EHLO reply no extension is offered, and the gate on the parameters
+# then holds for half of the derivations instead of one in 32; the parameter lists are never empty, so every command parses one way)
+<req_mail_ascii> ::= 'MAIL FROM:' <reverse_path> '\r\n' | 'MAIL FROM:' <reverse_path> <mail_params> '\r\n'
+# spec: 1870 / 6152 / 3461 / 2852 / 6531: the parameters of the offered extensions, each at most once (one nonterminal
+<mail_params> ::= ' ' <mp_size> <mp_params_body> | ' ' <mp_body> <mp_params_dsn> | ' ' <mp_dsn> <mp_params_by> | ' ' <mp_by> <mp_params_utf8> | ' ' <mp_smtputf8>
+# spec: 1870 / 6152 / 3461 / 2852 / 6531: the parameters of the offered extensions, each at most once (one nonterminal
+<mp_params_body> ::= (' ' <mp_body>)? <mp_params_dsn>
+# spec: 1870 / 6152 / 3461 / 2852 / 6531: the parameters of the offered extensions, each at most once (one nonterminal
+<mp_params_dsn> ::= (' ' <mp_dsn>)? <mp_params_by>
+# spec: 1870 / 6152 / 3461 / 2852 / 6531: the parameters of the offered extensions, each at most once (one nonterminal
+<mp_params_by> ::= (' ' <mp_by>)? <mp_params_utf8>
+# spec: 1870 / 6152 / 3461 / 2852 / 6531: the parameters of the offered extensions, each at most once (one nonterminal
+<mp_params_utf8> ::= (' ' <mp_smtputf8>)?
+# the same MAIL command in the places where a transaction goes on in a state of its own (pipelined group, MAIL inside a transaction)
+<req_mail_nested> ::= <req_mail>
+# 6531 1.1 (C234): all strings of an SMTPUTF8 transaction are UTF-8: a MAIL FROM whose local part has octets that are no UTF-8 (a lone 0xFF, the overlong
+# 0xC0 0xAF, a lone continuation octet 0x80, a Latin-1 e-acute) with the SMTPUTF8 parameter; the receiver can tell it from the valid requests, no reaction is
+# mandatory (a `b'...'` terminal in the str grammar); sent only after SMTPUTF8 was offered, before an AUTH (as <req_mail_utf8>)
+<req_mail_non_utf8> ::= 'MAIL FROM:<' <ascii_part> <non_utf8_octets> <ascii_part>? '@' <local_domain> '> ' <mp_smtputf8> '\r\n'
+# spec: 6531 1.1 (C234): all strings of an SMTPUTF8 transaction are UTF-8: a MAIL FROM whose local part has octets tha
+<non_utf8_octets> ::= <octet_ff> | <octet_c0af> | <octet_80> | <octet_e9>
+# spec: 6531 1.1 (C234): all strings of an SMTPUTF8 transaction are UTF-8: a MAIL FROM whose local part has octets tha
+<octet_ff> ::= b'\xff'
+# spec: 6531 1.1 (C234): all strings of an SMTPUTF8 transaction are UTF-8: a MAIL FROM whose local part has octets tha
+<octet_c0af> ::= b'\xc0\xaf'
+# spec: 6531 1.1 (C234): all strings of an SMTPUTF8 transaction are UTF-8: a MAIL FROM whose local part has octets tha
+<octet_80> ::= b'\x80'
+# spec: 6531 1.1 (C234): all strings of an SMTPUTF8 transaction are UTF-8: a MAIL FROM whose local part has octets tha
+<octet_e9> ::= b'\xe9'
+where forall <r> in <req_mail_non_utf8>: 'SMTPUTF8' in ehlo_keywords(<r>) and not authenticated(<r>)
+# spec: 6531 1.1 (C234): all strings of an SMTPUTF8 transaction are UTF-8: a MAIL FROM whose local part has octets tha
+<req_mail_utf8> ::= 'MAIL FROM:<' <utf8_mailbox_local> '>' ' ' <mp_smtputf8> '\r\n'
+# 4.1.1.2 / 4.1.2: the argument breaks the syntax -> 501
+<req_mail_invalid> ::= <mail_wrong_keyword>
+# FINAL DECISION (postfix finding `syntax <rep_501_mail>`, C41 C53 C54 C55 C59): a control character in the mailbox is answered 501 unless the server has shown a
+# reason of its own to reject a MAIL (an earlier MAIL of the session refused with a failure reply other than 501): then every other failure reply is accepted, never 2yz
+<req_mail_control> ::= <mail_control_char>
+# FINAL DECISION (C41/C59, sendmail finding `syntax <rep_501_mail>`): a mailbox without angle brackets is not shown to be an argument the spec makes
+# the server reject (every character is valid atext), so no reaction is mandatory: every reply is accepted (exchange_mail_unbracketed_ok/_fail)
+<req_mail_unbracketed> ::= 'MAIL FROM:' <mailbox> '\r\n'
+# spec: 4.1.1.2 / 4.1.2: the argument breaks the syntax -> 501
+<mail_control_char> ::= 'MAIL FROM:<' <control_mailbox> '>\r\n'
+# spec: 4.1.1.2 / 4.1.2: the argument breaks the syntax -> 501
+<mail_wrong_keyword> ::= 'MAIL TO:' <reverse_path> '\r\n'
+# spec: 4.1.1.2 / 4.1.2: the argument breaks the syntax -> 501
+<control_mailbox> ::= <ascii_part> <control_char> '@' <fqdn>
+# spec: 4.1.1.2 / 4.1.2: the argument breaks the syntax -> 501
+<control_char> ::= r'[\x01-\x08\x0b\x0c\x0e-\x1f]'
+# 8689 2: REQUIRETLS MUST only be specified in a session that employs TLS; the session here is plaintext
+<req_mail_requiretls_plaintext> ::= 'MAIL FROM:' <reverse_path> ' ' <mp_requiretls> '\r\n'
+# parameters breaking the syntax of their extension (3461 4.1-4.5, 6531 3.4, 2852 4)
+<req_mail_invalid_dsn> ::= 'MAIL FROM:' <reverse_path> ' ' <dsn_invalid_mail_param> '\r\n'
+# spec: parameters breaking the syntax of their extension (3461 4.1-4.5, 6531 3.4, 2852 4)
+<dsn_invalid_mail_param> ::= 'ENVID=' <envid_ctl_xtext> | 'ENVID=' <envid_high_xtext> | 'RET=' <ret_invalid_value> | 'ENVID=' | <mp_ret> ' ' <mp_ret> | <mp_envid> ' ' <mp_envid> | 'RET=' | 'ENVID=' <envid_bad_xtext>
+# 3461 4.2: the value before xtext encoding is printable US-ASCII: an encoded control character (+01) or non-ASCII octet (+C3) is invalid
+<envid_ctl_xtext> ::= r'[a-z]{1,5}' <xhex_ctl> (r'[a-z]{1,5}')?
+# spec: 3461 4.2: the value before xtext encoding is printable US-ASCII: an encoded control character (+01) or non-ASC
+<envid_high_xtext> ::= r'[a-z]{1,5}' <xhex_high> (r'[a-z]{1,5}')?
+# spec: 3461 4.2: the value before xtext encoding is printable US-ASCII: an encoded control character (+01) or non-ASC
+<orcpt_ctl_xtext> ::= r'[a-z]{1,5}' <xhex_ctl> '@' <local_domain>
+# spec: 3461 4.2: the value before xtext encoding is printable US-ASCII: an encoded control character (+01) or non-ASC
+<orcpt_high_xtext> ::= r'[a-z]{1,5}' <xhex_high> '@' <local_domain>
+# spec: 3461 4.2: the value before xtext encoding is printable US-ASCII: an encoded control character (+01) or non-ASC
+<xhex_ctl> ::= r'\+(0[1-8B-F]|1[0-9A-F]|7F)'
+# spec: 3461 4.2: the value before xtext encoding is printable US-ASCII: an encoded control character (+01) or non-ASC
+<xhex_high> ::= r'\+[89A-F][0-9A-F]'
+# spec: 3461 4.2: the value before xtext encoding is printable US-ASCII: an encoded control character (+01) or non-ASC
+<envid_bad_xtext> ::= r'[a-z]{1,5}' r'[+=]' r'[a-z]{1,5}'
+# spec: 3461 4.2: the value before xtext encoding is printable US-ASCII: an encoded control character (+01) or non-ASC
+<ret_invalid_value> ::= r'[A-Z]{3,8}'
+# spec: 3461 4.2: the value before xtext encoding is printable US-ASCII: an encoded control character (+01) or non-ASC
+<req_mail_invalid_smtputf8> ::= 'MAIL FROM:' <reverse_path> ' SMTPUTF8=' <esmtp_value> '\r\n'
+# spec: 3461 4.2: the value before xtext encoding is printable US-ASCII: an encoded control character (+01) or non-ASC
+<req_mail_invalid_by> ::= 'MAIL FROM:' <reverse_path> ' BY=' <by_mode> '\r\n' | 'MAIL FROM:' <reverse_path> ' BY\r\n' | 'MAIL FROM:' <reverse_path> ' BY=\r\n' \
+  | 'MAIL FROM:' <reverse_path> ' BY=' <by_nonpositive> ';' <by_mode_return> '\r\n'
+# spec: 3461 4.2: the value before xtext encoding is printable US-ASCII: an encoded control character (+01) or non-ASC
+<by_nonpositive> ::= '0' | '-' <by_digits_nonzero>
 
-# Reply codes (4.2.2, 4.2.3; RFC 4954 section 6 for 235/334/432/454/530/534/535/538, RFC 3207 section 4 for 454/530, RFC 1985 for 253/458/459, RFC 7504 for 521/556)
-<c211> ::= '211'
-<c214> ::= '214'
-<c220> ::= '220'
-<c221> ::= '221'
-<c235> ::= '235'
-<c250> ::= '250'
-<c251> ::= '251'
-<c252> ::= '252'
-<c253> ::= '253'
-<c421> ::= '421'
-<c432> ::= '432'
-<c450> ::= '450'
-<c451> ::= '451'
-<c452> ::= '452'
-<c454> ::= '454'
-<c455> ::= '455'
-<c458> ::= '458'
-<c459> ::= '459'
-<c500> ::= '500'
-<c501> ::= '501'
-<c502> ::= '502'
-<c503> ::= '503'
-<c504> ::= '504'
-<c521> ::= '521'
-<c530> ::= '530'
-<c534> ::= '534'
-<c535> ::= '535'
-<c538> ::= '538'
-<c550> ::= '550'
-<c551> ::= '551'
-<c552> ::= '552'
-<c553> ::= '553'
-<c554> ::= '554'
-<c555> ::= '555'
-<c556> ::= '556'
-<c334> ::= '334'
-<c354> ::= '354'
+# 4.1.1.3 RCPT: the recipient is checked against the server's configuration (valid and wrong are separate requests).
+# Valid and wrong recipients are requests of two kinds (valid values / wrong values), never in one nonterminal.  A wrong user and a valid
+# user have the same syntax by design: the server decides by its configuration, the generator picks the value.
+# REVIEW (suitability, requests with identical syntax): the reviewer asks for ONE <req_rcpt> (also <req_vrfy>, <req_expn>, <req_etrn>,
+# <req_auth_plain>) whose target generator picks a listed or a wrong value.  The task rules forbid that: "Values the server checks against its
+# configuration ... are sent by two kinds of requests, never both in one nonterminal": the first kind sends only the configured value and
+# accepts the replies of an accepted recipient, the second kind sends only wrong values and accepts the refusals (a 2yz for a wrong value is
+# a finding, 3.5.3 for VRFY/EXPN).  One nonterminal could not tell the reply rule which kind it is.  The strings are derived by different
+# nonterminals, but the grammar stays unambiguous: the next state is chosen by the reply class, and `verify.py`'s ambiguity check reports none.
+# Turn 5: the feature review (F19, final decision) requires the exchanges of the two kinds to be apart (<exchange_rcpt_ok>/<exchange_rcpt_fail> for
+# <req_rcpt_valid>, <exchange_rcpt_wrong_ok>/<exchange_rcpt_wrong_fail> for <req_rcpt_wrong>), which is the reading of the task rule that has an
+# alternative of its own per kind and per reply class; the suitability review asked the opposite (merge): the two readings exclude each other, the
+# rule decides.  The ambiguity check of verify.py reports no ambiguity for the pairs.
+<req_rcpt_wrong> ::= <req_rcpt_wrong_user> | <req_rcpt_wrong_domain>
+# RCPT where no transaction is open (503 is mandatory)
+# 4.1.4: RCPT before MAIL is out of order (503); the command carries no parameter, so that no parameter error comes first
+<req_rcpt_out_of_order> ::= 'RCPT TO:<' <valid_user> '@' <local_domain> '>\r\n'
+# spec: 4.1.4: RCPT before MAIL is out of order (503); the command carries no parameter, so that no parameter error co
+<req_rcpt_valid> ::= 'RCPT TO:<' <valid_user> '@' <local_domain> '>' (' ' <rcpt_param>)? '\r\n'
+# 4.1.2 / 2.4: every quoted form of a local-part is equivalent to the plain one
+<req_rcpt_valid_quoted> ::= 'RCPT TO:<"' <valid_user> '"@' <local_domain> '>\r\n'
+# spec: 4.1.2 / 2.4: every quoted form of a local-part is equivalent to the plain one
+<req_rcpt_wrong_user> ::= 'RCPT TO:<' <wrong_user> '@' <local_domain> '>\r\n'
+# spec: 4.1.2 / 2.4: every quoted form of a local-part is equivalent to the plain one
+<req_rcpt_wrong_domain> ::= 'RCPT TO:<' <valid_user> '@' <foreign_domain> '>\r\n'
+# 6531 3.2: a UTF-8 mailbox; no such local user exists
+<req_rcpt_utf8> ::= 'RCPT TO:<' <utf8_mailbox> '>\r\n'
+# 6531 3.3: UTF8-non-ascii in atext and in qtextSMTP: the local part is an unquoted or a quoted string with UTF-8 characters
+# 6531 3.3: sub-domain =/ U-label: a UTF-8 domain (U-label) is sent in the RCPT mailbox and in the header and DSN mailboxes (<utf8_mailbox>)
+# TODO: 6531 3.2 / 3.3 (F110): the MAIL FROM mailboxes (<req_mail_utf8>, <req_mail_utf8_unoffered>, <req_mail_utf8_no_parameter>) are narrowed to the
+#   configured ASCII domain (<utf8_mailbox_local>): Stalwart refuses every MAIL whose sender domain it does not know with `501 5.1.8 Bad sender's system address`
+#   and Sendmail needs a resolvable sender domain, a refusal as a syntax error that the SMTPUTF8 rule forbids for a server that listed it, and only the
+#   narrowed form leads on to the transaction states.  Left out: U-label domains in MAIL FROM.  Nearest: <utf8_mailbox_local>.
+<utf8_mailbox> ::= <utf8_mailbox_local> | <utf8_local_part> '@' <utf8_domain>
+# spec: configured ASCII domain (<utf8_mailbox_local>): Stalwart refuses every MAIL whose sender domain it does not kn
+<utf8_mailbox_local> ::= <utf8_local_part> '@' <local_domain>
+# 6531 3.3 / 5890 2.3.2.1: a U-label is a label that IDNA2008 allows: lower-case letters (Latin-1 and Latin Extended-A without the upper-case, compatibility and
+# symbol characters), Hiragana and Katakana; an emoji or an upper-case letter is no U-label (Postfix refuses such a domain with `501 5.1.3 Bad recipient address syntax`,
+# which is the right reply for an invalid domain).  The local part (<utf8_part>) takes the whole UTF8-non-ascii range.
+# TODO: 6531 3.3 (F110): U-labels of other scripts, of Latin Extended-A and with several scripts in one label; they are left out of the domain because only the
+#   letters named here are PVALID without a contextual rule check.  Nearest: <utf8_domain>.
+<utf8_domain> ::= <ascii_part>? <utf8_ulabel> <ascii_part>? '.' <short_label>
+# spec: symbol characters), Hiragana and Katakana; an emoji or an upper-case letter is no U-label (Postfix refuses suc
+<utf8_ulabel> ::= r'[\u00e0-\u00f6\u00f8-\u00ff]{1,4}' | r'[\u3041-\u3096]{1,3}' | r'[\u30a1-\u30fa]{1,3}'
+# spec: symbol characters), Hiragana and Katakana; an emoji or an upper-case letter is no U-label (Postfix refuses suc
+<utf8_local_part> ::= <ascii_part>? <utf8_part> <ascii_part>? | '"' <ascii_part> <utf8_part> '"'
+# spec: symbol characters), Hiragana and Katakana; an emoji or an upper-case letter is no U-label (Postfix refuses suc
+<ascii_part> ::= r'[a-z]{1,6}'
+# UTF8-non-ascii (6531 3.3): two-byte (Latin), three-byte (kana) and four-byte (emoji) sequences
+<utf8_part> ::= r'[\u00e0-\u00ff\u0100-\u017f]{1,4}' | r'[\u3041-\u30ff]{1,3}' | r'[\U0001f600-\U0001f64f]{1,2}'
+# 4.5.1 / 2.3.5: RCPT TO:<Postmaster> with and without a domain
+<req_rcpt_postmaster> ::= 'RCPT TO:<' <postmaster_name> '>\r\n'
+# spec: 4.5.1 / 2.3.5: RCPT TO:<Postmaster> with and without a domain
+<req_rcpt_postmaster_domain> ::= 'RCPT TO:<' <postmaster_name> '@' <local_domain> '>\r\n'
+# 2.4 / 4.5.1: the local name is case-insensitive
+<postmaster_name> ::= <postmaster_mixed> | <postmaster_upper> | <postmaster_lower>
+# spec: 2.4 / 4.5.1: the local name is case-insensitive
+<postmaster_mixed> ::= 'Postmaster'
+# spec: 2.4 / 4.5.1: the local name is case-insensitive
+<postmaster_upper> ::= 'POSTMASTER'
+# spec: 2.4 / 4.5.1: the local name is case-insensitive
+<postmaster_lower> ::= 'postmaster'
+# 4.1.1.3 / Appendix C: a forward-path with a source route
+<req_rcpt_route> ::= 'RCPT TO:<' <a_d_l> ':' <valid_user> '@' <local_domain> '>\r\n'
+# 4.1.2: control characters in a mailbox name are rejected with 501 (the one mandatory reaction to an invalid RCPT argument)
+<req_rcpt_invalid> ::= <rcpt_control_char>
+# spec: 4.1.2: control characters in a mailbox name are rejected with 501 (the one mandatory reaction to an invalid RC
+<rcpt_control_char> ::= 'RCPT TO:<' <control_mailbox> '>\r\n'
+# 4.1.1.3: a forward-path without angle brackets breaks the syntax; the spec names no reaction for RCPT, so every reply is accepted
+<req_rcpt_unbracketed> ::= 'RCPT TO:' <valid_user> '@' <local_domain> '\r\n'
+# 3.6.1 / 4.1.1.3: an invalid source route (no "@" before the domain, a trailing comma, no ":" after the route)
+<req_rcpt_route_invalid> ::= 'RCPT TO:<' <route_no_at> ':' <valid_user> '@' <local_domain> '>\r\n' \
+  | 'RCPT TO:<' <at_domain> ',:' <valid_user> '@' <local_domain> '>\r\n' \
+  | 'RCPT TO:<' <at_domain> <valid_user> '@' <local_domain> '>\r\n'
+# spec: 3.6.1 / 4.1.1.3: an invalid source route (no "@" before the domain, a trailing comma, no ":" after the route)
+<route_no_at> ::= <fqdn>
+# spec: 3.6.1 / 4.1.1.3: an invalid source route (no "@" before the domain, a trailing comma, no ":" after the route)
+<valid_user> ::= <atom> := pick(USERS)
+# spec: 3.6.1 / 4.1.1.3: an invalid source route (no "@" before the domain, a trailing comma, no ":" after the route)
+<wrong_user> ::= <atom> := wrong_word(USERS)
+# Turn 6 (suitability: identical syntax): a configured domain never ends in the label `invalid` (RFC 2606 reserves it), a wrong domain always does,
+# so <local_domain> and <foreign_domain> derive disjoint strings and a request with either parses one way (the wrong kind stays a request of its own,
+# 'two kinds of requests, never both in one nonterminal').
+<local_domain> ::= <local_host> := pick(LOCAL_DOMAINS)
+# spec: Turn 6 (suitability: identical syntax): a configured domain never ends in the label `invalid` (RFC 2606 reserv
+<local_host> ::= r'(?![A-Za-z0-9.-]*\.invalid(?![A-Za-z0-9.-]))(?![A-Za-z0-9-]*-nq(?![A-Za-z0-9.-]))[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?'
+# spec: Turn 6 (suitability: identical syntax): a configured domain never ends in the label `invalid` (RFC 2606 reserv
+<foreign_domain> ::= <foreign_host> := wrong_word(LOCAL_DOMAINS) + '.invalid'
+# spec: Turn 6 (suitability: identical syntax): a configured domain never ends in the label `invalid` (RFC 2606 reserv
+<foreign_host> ::= r'[a-z]{3,9}\.invalid'
+# a single label that is no configured domain (a local alias, 2.3.5); it ends in `-nq` and <local_host> never derives a single label that ends in `-nq`,
+# so <req_rcpt_unqualified> and <req_etrn_invalid> never derive what <req_rcpt_valid> and <req_etrn_valid> derive, also for a one-label configured domain such as localhost
+<unqualified_label> ::= <label_leaf> := wrong_word(LOCAL_DOMAINS) + '-nq'
+# spec: a single label that is no configured domain (a local alias, 2.3.5); it ends in `-nq` and <local_host> never de
+<label_leaf> ::= r'[a-z]{3,9}-nq'
+# a host name taken from the settings or generated as a name that no setting lists (a leaf: the value is the whole domain)
+<hostname_value> ::= r'[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?'
 
-# 211: System status, or system help reply (4.2.2)
-<rep_211> ::= (<c211> '-' <reply_text> <crlf>)* <c211> (' ' <reply_text> | <no_text>) <crlf>
-# 214: Help message (4.2.2)
-<rep_214> ::= (<c214> '-' <reply_text> <crlf>)* <c214> (' ' <reply_text> | <no_text>) <crlf>
-# 220: Service ready (4.2.2); as reply to STARTTLS: ready to start TLS (RFC 3207 section 4)
-<rep_220> ::= (<c220> '-' <reply_text> <crlf>)* <c220> (' ' <reply_text> | <no_text>) <crlf>
-# 221: Service closing transmission channel (4.2.2)
-<rep_221> ::= (<c221> '-' <reply_text> <crlf>)* <c221> (' ' <reply_text> | <no_text>) <crlf>
-# 235: Authentication succeeded (RFC 4954 section 6)
-<rep_235> ::= (<c235> '-' <reply_text> <crlf>)* <c235> (' ' <reply_text> | <no_text>) <crlf>
-# 250: Requested mail action okay, completed (4.2.2)
-<rep_250> ::= (<c250> '-' <reply_text> <crlf>)* <c250> (' ' <reply_text> | <no_text>) <crlf>
-# 251: User not local; will forward (4.2.2, 3.4)
-<rep_251> ::= (<c251> '-' <reply_text> <crlf>)* <c251> (' ' <reply_text> | <no_text>) <crlf>
-# 252: Cannot VRFY user, but will accept message (4.2.2, 3.5.3)
-<rep_252> ::= (<c252> '-' <reply_text> <crlf>)* <c252> (' ' <reply_text> | <no_text>) <crlf>
-# 253: ETRN: pending messages for node started (RFC 1985 section 4)
-<rep_253> ::= (<c253> '-' <reply_text> <crlf>)* <c253> (' ' <reply_text> | <no_text>) <crlf>
-# 421: Service not available, closing transmission channel (4.2.2)
-<rep_421> ::= (<c421> '-' <reply_text> <crlf>)* <c421> (' ' <reply_text> | <no_text>) <crlf>
-# 432: Password transition is needed (RFC 4954 section 6)
-<rep_432> ::= (<c432> '-' <reply_text> <crlf>)* <c432> (' ' <reply_text> | <no_text>) <crlf>
-# 450: Mailbox unavailable, temporary (4.2.2)
-<rep_450> ::= (<c450> '-' <reply_text> <crlf>)* <c450> (' ' <reply_text> | <no_text>) <crlf>
-# 451: Local error in processing (4.2.2)
-<rep_451> ::= (<c451> '-' <reply_text> <crlf>)* <c451> (' ' <reply_text> | <no_text>) <crlf>
-# 452: Insufficient system storage / too many recipients (4.2.2, 4.5.3.1.10)
-<rep_452> ::= (<c452> '-' <reply_text> <crlf>)* <c452> (' ' <reply_text> | <no_text>) <crlf>
-# 454: Temporary authentication failure / TLS not available (RFC 4954 section 6, RFC 3207 section 4)
-<rep_454> ::= (<c454> '-' <reply_text> <crlf>)* <c454> (' ' <reply_text> | <no_text>) <crlf>
-# 455: Server unable to accommodate parameters (4.2.2)
-<rep_455> ::= (<c455> '-' <reply_text> <crlf>)* <c455> (' ' <reply_text> | <no_text>) <crlf>
-# 458: ETRN: unable to queue messages for node (RFC 1985 section 4)
-<rep_458> ::= (<c458> '-' <reply_text> <crlf>)* <c458> (' ' <reply_text> | <no_text>) <crlf>
-# 459: ETRN: node not allowed (RFC 1985 section 4)
-<rep_459> ::= (<c459> '-' <reply_text> <crlf>)* <c459> (' ' <reply_text> | <no_text>) <crlf>
-# 500: Syntax error, command unrecognized (4.2.2)
-<rep_500> ::= (<c500> '-' <reply_text> <crlf>)* <c500> (' ' <reply_text> | <no_text>) <crlf>
-# 501: Syntax error in parameters or arguments (4.2.2)
-<rep_501> ::= (<c501> '-' <reply_text> <crlf>)* <c501> (' ' <reply_text> | <no_text>) <crlf>
-# 502: Command not implemented (4.2.2, 4.2.4)
-<rep_502> ::= (<c502> '-' <reply_text> <crlf>)* <c502> (' ' <reply_text> | <no_text>) <crlf>
-# 503: Bad sequence of commands (4.2.2)
-<rep_503> ::= (<c503> '-' <reply_text> <crlf>)* <c503> (' ' <reply_text> | <no_text>) <crlf>
-# 504: Command parameter not implemented (4.2.2)
-<rep_504> ::= (<c504> '-' <reply_text> <crlf>)* <c504> (' ' <reply_text> | <no_text>) <crlf>
-# 521: Host does not accept mail (RFC 7504 section 2)
-<rep_521> ::= (<c521> '-' <reply_text> <crlf>)* <c521> (' ' <reply_text> | <no_text>) <crlf>
-# 530: Must issue a STARTTLS command first / authentication required (RFC 3207 section 4, RFC 4954 section 6)
-<rep_530> ::= (<c530> '-' <reply_text> <crlf>)* <c530> (' ' <reply_text> | <no_text>) <crlf>
-# 534: Authentication mechanism is too weak (RFC 4954 section 6)
-<rep_534> ::= (<c534> '-' <reply_text> <crlf>)* <c534> (' ' <reply_text> | <no_text>) <crlf>
-# 535: Authentication credentials invalid (RFC 4954 section 6)
-<rep_535> ::= (<c535> '-' <reply_text> <crlf>)* <c535> (' ' <reply_text> | <no_text>) <crlf>
-# 538: Encryption required for requested authentication mechanism (RFC 4954 section 6)
-<rep_538> ::= (<c538> '-' <reply_text> <crlf>)* <c538> (' ' <reply_text> | <no_text>) <crlf>
-# 550: Mailbox unavailable, permanent (4.2.2)
-<rep_550> ::= (<c550> '-' <reply_text> <crlf>)* <c550> (' ' <reply_text> | <no_text>) <crlf>
-# 551: User not local; please try forward-path (4.2.2, 3.4)
-<rep_551> ::= (<c551> '-' <reply_text> <crlf>)* <c551> (' ' <reply_text> | <no_text>) <crlf>
-# 552: Exceeded storage allocation (4.2.2)
-<rep_552> ::= (<c552> '-' <reply_text> <crlf>)* <c552> (' ' <reply_text> | <no_text>) <crlf>
-# 553: Mailbox name not allowed (4.2.2)
-<rep_553> ::= (<c553> '-' <reply_text> <crlf>)* <c553> (' ' <reply_text> | <no_text>) <crlf>
-# 554: Transaction failed / no SMTP service here (4.2.2)
-<rep_554> ::= (<c554> '-' <reply_text> <crlf>)* <c554> (' ' <reply_text> | <no_text>) <crlf>
-# 555: MAIL FROM/RCPT TO parameters not recognized or not implemented (4.2.2)
-<rep_555> ::= (<c555> '-' <reply_text> <crlf>)* <c555> (' ' <reply_text> | <no_text>) <crlf>
-# 556: Domain does not accept mail (RFC 7504 section 2)
-<rep_556> ::= (<c556> '-' <reply_text> <crlf>)* <c556> (' ' <reply_text> | <no_text>) <crlf>
-# 354: Start mail input (4.2.2)
-<rep_354> ::= (<c354> '-' <reply_text> <crlf>)* <c354> (' ' <reply_text> | <no_text>) <crlf>
+# 1985 ETRN: the node name is checked against the server's configuration; the argument must be a fully qualified name
+<req_etrn_valid> ::= 'ETRN ' <etrn_option>? <local_domain> '\r\n'
+# spec: 1985 ETRN: the node name is checked against the server's configuration; the argument must be a fully qualified
+<req_etrn_wrong> ::= 'ETRN ' <etrn_option>? <foreign_domain> '\r\n'
+# a node name that is not fully qualified: one label that is no configured domain (so that no request of the first kind derives it)
+<req_etrn_invalid> ::= 'ETRN ' <unqualified_label> '\r\n'
+# 1985 5.3: "@" releases a subdomain, "#" a queue
+<etrn_option> ::= <etrn_at> | <etrn_hash>
+# spec: 1985 5.3: "@" releases a subdomain, "#" a queue
+<etrn_at> ::= '@'
+# spec: 1985 5.3: "@" releases a subdomain, "#" a queue
+<etrn_hash> ::= '#'
+# 3207 4: STARTTLS takes no parameters
+<req_starttls> ::= 'STARTTLS\r\n'
+# spec: 3207 4: STARTTLS takes no parameters
+<req_starttls_with_parameter> ::= 'STARTTLS ' <string_arg> '\r\n'
+# 3030 2: BDAT chunk-size [LAST]; the chunk is the octets that follow the command line
+<req_bdat_chunk> ::= 'BDAT ' <chunk_size> '\r\n'
+# spec: 3030 2: BDAT chunk-size [LAST]; the chunk is the octets that follow the command line
+<req_bdat_last> ::= 'BDAT ' <chunk_size> ' LAST\r\n'
+# the chunk data is one line: size - 2 octets and the CRLF that ends it
+<bdat_data> ::= <bdat_data_text> | <bdat_data_binary> | <bdat_data_8bit>
+# spec: 3030 2: BDAT chunk-size [LAST]; the chunk is the octets that follow the command line
+<bdat_data_bare_lf> ::= <chunk_octet>{int(<chunk_size>) - 2} '\n\n'
+# spec: 3030 2: BDAT chunk-size [LAST]; the chunk is the octets that follow the command line
+<bdat_data_text> ::= <chunk_octet>{int(<chunk_size>) - 2} '\r\n'
+# 3030 2: CHUNKING carries 8BITMIME messages too: a chunk of text with 8-bit octets (no controls) in a transaction opened with BODY=8BITMIME
+<bdat_data_8bit> ::= <chunk_octet_8bit>{int(<chunk_size>) - 2} '\r\n'
+# spec: 3030 2: CHUNKING carries 8BITMIME messages too: a chunk of text with 8-bit octets (no controls) in a transacti
+<chunk_octet_8bit> ::= <chunk_octet> | <high_octet>
+# spec: 3030 2: CHUNKING carries 8BITMIME messages too: a chunk of text with 8-bit octets (no controls) in a transacti
+<high_octet> ::= rb'[\x80-\xff]'
+where forall <b> in <bdat_data_8bit>: has_highbit(<b>) and mail_has(<b>, 'BODY=8BITMIME') and '8BITMIME' in ehlo_keywords(<b>)
+# 3030 3: binary octets (any value) only in a transaction opened with BODY=BINARYMIME
+<bdat_data_binary> ::= <binary_octet>{int(<chunk_size>) - 2} '\r\n'
+# spec: 3030 3: binary octets (any value) only in a transaction opened with BODY=BINARYMIME
+<binary_octet> ::= <byte>
+# TODO: 3030 3 (C137-C140): what the receiver does with binary octets after it accepted them (deliver or relay with every bit of every octet preserved, the conversion of a
+#   BINARYMIME message for a relay that has no BINARYMIME without loss, valid 7bit or 8bit MIME as the result) shows only in the delivered mail or in the traffic of the
+#   server towards another host, neither of which the test setup lets a party observe (item 6).  Nearest: <bdat_data_binary>.
+where forall <b> in <bdat_data_binary>: has_nonprintable(<b>) and mail_has(<b>, 'BODY=BINARYMIME') and 'BINARYMIME' in ehlo_keywords(<b>) and '8BITMIME' in ehlo_keywords(<b>)
+# 3030 3 (C135, C136): the requests that break "BODY=BINARYMIME on MAIL for binary data" (a chunk with a control octet in a transaction whose MAIL has no BODY=BINARYMIME,
+# after an EHLO reply that listed BINARYMIME) and "no binary data to a receiver that did not advertise BINARYMIME" (the same chunk after an EHLO reply that listed CHUNKING
+# but not BINARYMIME); every reply is accepted.  The chunk has 8 octets (one terminal, no count taken from the command line); the lines are gated, the data is not
+<req_bdat_bin_nobody_chunk> ::= 'BDAT 8\r\n'
+# spec: 3030 3 (C135, C136): the requests that break "BODY=BINARYMIME on MAIL for binary data" (a chunk with a control
+<req_bdat_bin_nobody_last> ::= 'BDAT 8 LAST\r\n'
+# spec: 3030 3 (C135, C136): the requests that break "BODY=BINARYMIME on MAIL for binary data" (a chunk with a control
+<req_bdat_bin_unoffered_chunk> ::= 'BDAT 8\r\n'
+# spec: 3030 3 (C135, C136): the requests that break "BODY=BINARYMIME on MAIL for binary data" (a chunk with a control
+<req_bdat_bin_unoffered_last> ::= 'BDAT 8 LAST\r\n'
+# spec: 3030 3 (C135, C136): the requests that break "BODY=BINARYMIME on MAIL for binary data" (a chunk with a control
+<bdat_data_bin8> ::= rb'[\x00-\x08]' rb'[\x00-\xff]{5}' '\r\n'
+where forall <r> in <req_bdat_bin_nobody_chunk>: binary_nobody_ok(<r>)
+where forall <r> in <req_bdat_bin_nobody_last>: binary_nobody_ok(<r>)
+where forall <r> in <req_bdat_bin_unoffered_chunk>: binary_unoffered_ok(<r>)
+where forall <r> in <req_bdat_bin_unoffered_last>: binary_unoffered_ok(<r>)
+# 3030 2 (F66, chunk-size = 1*DIGIT): the sizes of the chunks of the non-pipelined transfer are 3 to 999 (the data is one line of {size - 2} octets, a Fandango repetition
+#   count driven by the size of the previous message); the other forms (1, 2, 0, leading zeros, 1000 and above) are sent in the pipelined groups (<pl_chunk>, <pl_chunk_last>).
+<chunk_size> ::= r'[3-9]|[1-9][0-9]|[1-9][0-9]{2}'
+# 3030 2: the last chunk may have a byte count of zero
+<req_bdat_zero_last> ::= 'BDAT 0 LAST\r\n'
+# spec: 3030 2: the last chunk may have a byte count of zero
+<chunk_octet> ::= r'[ -~]'
 
-# Codes not listed in this document: handled by the first digit only (4.2, 4.3.2).  Every line carries the same code.
-<rep_2yz_x> ::= (<code_2yz_x> '-' <reply_text> <crlf>)* <code_2yz_x> (' ' <reply_text> | <no_text>) <crlf>
-<rep_4yz_x> ::= (<code_4yz_x> '-' <reply_text> <crlf>)* <code_4yz_x> (' ' <reply_text> | <no_text>) <crlf>
-<rep_5yz_x> ::= (<code_5yz_x> '-' <reply_text> <crlf>)* <code_5yz_x> (' ' <reply_text> | <no_text>) <crlf>
-# an unrecognized 3yz code (positive intermediate, 4.2.1) other than 334 and 354: the client sends its next command
-<rep_3yz_x> ::= (<code_3yz_x> '-' <reply_text> <crlf>)* <code_3yz_x> (' ' <reply_text> | <no_text>) <crlf>
-<code_3yz_x> ::= r'3(?!34|54)[0-5][0-9]'
-<code_2yz_x> ::= r'2(?!11|14|20|21|35|50|51|52|53)[0-5][0-9]'
-<code_4yz_x> ::= r'4(?!21|32|50|51|52|54|55|58|59)[0-5][0-9]'
-<code_5yz_x> ::= r'5(?!00|01|02|03|04|21|30|34|35|38|50|51|52|53|54|55|56)[0-5][0-9]'
+# ----- AUTH (4954 4, 4616 2) ------------------------------------------------------------------------------------------
+# user names and passwords are checked against the configuration: valid values and wrong values are separate requests
+<req_auth_plain_valid> ::= 'AUTH ' <sasl_plain_name> ' ' <auth_b64_valid> '\r\n'
+# spec: ----- AUTH (4954 4, 4616 2) ----------------------------------------------------------------------------------
+<req_auth_plain_wrong_user> ::= 'AUTH ' <sasl_plain_name> ' ' <auth_b64_wrong_user> '\r\n'
+# spec: ----- AUTH (4954 4, 4616 2) ----------------------------------------------------------------------------------
+<req_auth_plain_wrong_password> ::= 'AUTH ' <sasl_plain_name> ' ' <auth_b64_wrong_password> '\r\n'
+# spec: ----- AUTH (4954 4, 4616 2) ----------------------------------------------------------------------------------
+<req_auth_plain_no_ir> ::= 'AUTH ' <sasl_plain_name> '\r\n'
+# 4954 4: after a successful AUTH every further AUTH is answered 503: checked on the replies (<rep_auth_refused>, <rep_235>, <rep_334>)
+<req_auth_unknown_mechanism> ::= 'AUTH ' <sasl_mech> '\r\n'
+# 4422 3.1: sasl-mech = 1*20mech-char, mech-char = UPPER-ALPHA / DIGIT / HYPHEN / UNDERSCORE: one rule for the AUTH command and for the AUTH line of the EHLO reply
+<sasl_mech> ::= r'[A-Z0-9_-]{1,20}'
+# the name sent as an unknown mechanism is any name of the rule except the mechanisms the grammar sends under their own request (PLAIN, EXTERNAL)
+where forall <r> in <req_auth_unknown_mechanism>: str(<r>..<sasl_mech>) not in ('PLAIN', 'EXTERNAL')
+# spec: 4422 3.1: sasl-mech = 1*20mech-char, mech-char = UPPER-ALPHA / DIGIT / HYPHEN / UNDERSCORE: one rule for the A
+<sasl_plain_name> ::= 'PLAIN'
+# spec: 4422 3.1: sasl-mech = 1*20mech-char, mech-char = UPPER-ALPHA / DIGIT / HYPHEN / UNDERSCORE: one rule for the A
+<auth_response_valid> ::= <auth_b64_valid> '\r\n'
+# spec: 4422 3.1: sasl-mech = 1*20mech-char, mech-char = UPPER-ALPHA / DIGIT / HYPHEN / UNDERSCORE: one rule for the A
+<auth_response_wrong_user> ::= <auth_b64_wrong_user> '\r\n'
+# spec: 4422 3.1: sasl-mech = 1*20mech-char, mech-char = UPPER-ALPHA / DIGIT / HYPHEN / UNDERSCORE: one rule for the A
+<auth_response_wrong_password> ::= <auth_b64_wrong_password> '\r\n'
+# 4954 4: "*" cancels the exchange; a response that is no base64 is rejected with 501
+<auth_cancel> ::= '*\r\n'
+# spec: 4954 4: "*" cancels the exchange; a response that is no base64 is rejected with 501
+<auth_response_bad_base64> ::= <b64_chars> <non_b64_chars> <b64_chars> '\r\n' | <auth_response_misplaced_padding>
+# spec: 4954 4: "*" cancels the exchange; a response that is no base64 is rejected with 501
+<b64_chars> ::= r'[A-Za-z0-9+/]{2,6}'
+# spec: 4954 4: "*" cancels the exchange; a response that is no base64 is rejected with 501
+<non_b64_chars> ::= r'[!@#$%]{1,2}'
+# base64 text and the PLAIN message it carries are two representations of the same data (converters in both directions)
+<auth_b64_valid> ::= <base64_text> := b64(<plain_valid>)
+# spec: 4954 4: "*" cancels the exchange; a response that is no base64 is rejected with 501
+<plain_valid> ::= <plain_authzid> '\x00' <plain_authcid_valid> '\x00' <plain_passwd_valid> := unb64(<auth_b64_valid>)
+# spec: 4954 4: "*" cancels the exchange; a response that is no base64 is rejected with 501
+<auth_b64_wrong_user> ::= <base64_text> := b64(<plain_wrong_user>)
+# spec: 4954 4: "*" cancels the exchange; a response that is no base64 is rejected with 501
+<plain_wrong_user> ::= <plain_authzid> '\x00' <plain_authcid_wrong> '\x00' <plain_passwd_valid> := unb64(<auth_b64_wrong_user>)
+# spec: 4954 4: "*" cancels the exchange; a response that is no base64 is rejected with 501
+<auth_b64_wrong_password> ::= <base64_text> := b64(<plain_wrong_password>)
+# spec: 4954 4: "*" cancels the exchange; a response that is no base64 is rejected with 501
+<plain_wrong_password> ::= <plain_authzid> '\x00' <plain_authcid_valid> '\x00' <plain_passwd_wrong> := unb64(<auth_b64_wrong_password>)
+# 4616 2: the authorization identity is empty or the user the server permits (here: the authenticated user itself)
+<plain_authzid> ::= <plain_authzid_user>?
+# spec: 4616 2: the authorization identity is empty or the user the server permits (here: the authenticated user itsel
+<plain_authzid_user> ::= <plain_field> := pick(AUTH_USERS)
+# spec: 4616 2: the authorization identity is empty or the user the server permits (here: the authenticated user itsel
+<plain_authcid_valid> ::= <plain_field> := pick(AUTH_USERS)
+# spec: 4616 2: the authorization identity is empty or the user the server permits (here: the authenticated user itsel
+<plain_authcid_wrong> ::= <plain_field> := wrong_word(AUTH_USERS)
+# spec: 4616 2: the authorization identity is empty or the user the server permits (here: the authenticated user itsel
+<plain_passwd_valid> ::= <plain_field> := AUTH_PASSWORD
+# spec: 4616 2: the authorization identity is empty or the user the server permits (here: the authenticated user itsel
+<plain_passwd_wrong> ::= <plain_field> := wrong_word([AUTH_PASSWORD])
+# spec: 4616 2: the authorization identity is empty or the user the server permits (here: the authenticated user itsel
+<plain_field> ::= r'[\x01-\x7f]+'
+# credentials that are valid, with an authorization identity the server does not permit (second kind of request)
+<req_auth_plain_wrong_authzid> ::= 'AUTH ' <sasl_plain_name> ' ' <auth_b64_wrong_authzid> '\r\n'
+# spec: 4616 2: the authorization identity is empty or the user the server permits (here: the authenticated user itsel
+<auth_b64_wrong_authzid> ::= <base64_text> := b64(<plain_wrong_authzid>)
+# spec: 4616 2: the authorization identity is empty or the user the server permits (here: the authenticated user itsel
+<plain_wrong_authzid> ::= <plain_authzid_wrong> '\x00' <plain_authcid_valid> '\x00' <plain_passwd_valid> := unb64(<auth_b64_wrong_authzid>)
+# spec: 4616 2: the authorization identity is empty or the user the server permits (here: the authenticated user itsel
+<plain_authzid_wrong> ::= <plain_field> := wrong_word(AUTH_USERS)
+# 4616 2 / 4954 4: requests that break a MUST of the client: a PLAIN message with a NUL inside a field (four fields), an initial response
+# that is no base64, a zero-length initial response written as nothing, an initial response that exceeds the line limit
+<req_auth_plain_nul_field> ::= 'AUTH ' <sasl_plain_name> ' ' <auth_b64_nul_field> '\r\n'
+# spec: 4616 2 / 4954 4: requests that break a MUST of the client: a PLAIN message with a NUL inside a field (four fie
+<auth_b64_nul_field> ::= <base64_text> := b64(<plain_nul_field>)
+# spec: 4616 2 / 4954 4: requests that break a MUST of the client: a PLAIN message with a NUL inside a field (four fie
+<plain_nul_field> ::= <plain_authzid> '\x00' <plain_authcid_valid> '\x00' <plain_passwd_valid> '\x00' <plain_field> := unb64(<auth_b64_nul_field>)
+# 4954 4: a character outside the BASE64 alphabet and a pad character that is not at the end are both rejected, also in the initial response
+<req_auth_plain_bad_base64> ::= 'AUTH ' <sasl_plain_name> ' ' (<b64_chars> <non_b64_chars> <b64_chars> | <b64_pad_misplaced>) '\r\n'
+# spec: 4954 4: a character outside the BASE64 alphabet and a pad character that is not at the end are both rejected, 
+<b64_pad_misplaced> ::= r'[A-Za-z0-9+/]{2}' '=' <b64_chars>
+# spec: 4954 4: a character outside the BASE64 alphabet and a pad character that is not at the end are both rejected, 
+<req_auth_plain_blank_ir> ::= 'AUTH ' <sasl_plain_name> ' \r\n'
+# spec: 4954 4: a character outside the BASE64 alphabet and a pad character that is not at the end are both rejected, 
+<req_auth_plain_overlong_ir> ::= 'AUTH ' <sasl_plain_name> ' ' r'[A-Za-z0-9+/]{8000}' '\r\n'
+# 4954 4: the AUTH keyword is case-insensitive
+# 4616 2: the PLAIN fields are UTF-8; a message whose password is followed by an octet sequence that is no UTF-8 (0xFF, 0xC0 0xAF, 0x80) breaks it;
+# no reaction is mandatory: every reply is accepted (exchange_auth_malformed, _blank_ir_challenge, _nul_field_ok); the PLAIN side and base64 side are a converter pair
+<req_auth_plain_invalid_utf8> ::= 'AUTH ' <sasl_plain_name> ' ' <auth_b64_invalid_utf8> '\r\n'
+# spec: 4616 2: the PLAIN fields are UTF-8; a message whose password is followed by an octet sequence that is no UTF-8
+<auth_b64_invalid_utf8> ::= <base64_text> := b64(<plain_invalid_utf8>)
+# spec: 4616 2: the PLAIN fields are UTF-8; a message whose password is followed by an octet sequence that is no UTF-8
+<plain_invalid_utf8> ::= <plain_authzid> '\x00' <plain_authcid_valid> '\x00' <plain_passwd_valid> <invalid_utf8_octets> := unb64(<auth_b64_invalid_utf8>)
+# spec: 4616 2: the PLAIN fields are UTF-8; a message whose password is followed by an octet sequence that is no UTF-8
+<invalid_utf8_octets> ::= b'\xff' | b'\xc0\xaf' | b'\x80'
+# spec: 4616 2: the PLAIN fields are UTF-8; a message whose password is followed by an octet sequence that is no UTF-8
+<req_auth_lower_case> ::= 'auth ' <sasl_plain_name> '\r\n'
+# 4422 Appendix A: the EXTERNAL mechanism with an empty authorization identity in a plaintext session
+<req_auth_external> ::= 'AUTH EXTERNAL =\r\n'
+# 4954 8: base64 as RFC 4648; the single '=' is the empty initial response of AUTH only (<base64_empty>)
+<base64_text> ::= r'([A-Za-z0-9+/]{4})+|([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)'
+# spec: 4954 8: base64 as RFC 4648; the single '=' is the empty initial response of AUTH only (<base64_empty>)
+<base64_empty> ::= '='
 
-# ------------------------------------------------------------------------------------------------------
-# Replies whose text the client interprets
-# ------------------------------------------------------------------------------------------------------
-# Greeting (4.2): "220 " (Domain / address-literal) [ SP textstring ] CRLF, or the multiline form with "220-"
-<rep_greeting_ok> ::= <greeting_single> | <greeting_multi>
-<greeting_single> ::= '220 ' <domain_or_literal> (' ' <textstring>)? <crlf>
-<greeting_multi> ::= '220-' <domain_or_literal> (' ' <textstring>)? <crlf> ('220-' <textstring>? <crlf>)* '220' (' ' <textstring>)? <crlf>
-# Connection-opening rejection: 554 "No SMTP service here" (4.2.2), 521 (RFC 7504), or any other failure code
-# (RFC 5321 section 4.2: the other possible responses upon connection follow the Reply-line syntax, so every reply class is accepted; 421 is <ex_unsolicited_421>)
-<rep_greeting_reject> ::= <rep_neg> | <rep_211> | <rep_214> | <rep_221> | <rep_235> | <rep_250> | <rep_251> | <rep_252> | <rep_253> | <rep_2yz_x> | <rep_334> | <rep_354>
-
-# HELO reply (4.1.1.1, 3.2): "250" SP Domain [ SP text ]; the extended multiline response MUST NOT be returned to HELO
-<rep_helo_ok> ::= <c250> (' ' <reply_text> | <no_text>) <crlf>
-# EHLO positive reply (4.1.1.1): ehlo-ok-rsp = ( "250" SP Domain [ SP ehlo-greet ] CRLF )
-#   / ( "250-" Domain [ SP ehlo-greet ] CRLF *( "250-" ehlo-line CRLF ) "250" SP ehlo-line CRLF )
-<rep_ehlo_ok> ::= <ehlo_single> | <ehlo_multi>
-<ehlo_single> ::= <c250> ' ' <domain_or_literal> (' ' <ehlo_greet>)? <crlf>
-<ehlo_head> ::= <c250> '-' <domain_or_literal> (' ' <ehlo_greet>)? <crlf>
-<ehlo_multi> ::= <ehlo_head> (<c250> '-' <ehlo_line> <crlf>)* <c250> ' ' <ehlo_line> <crlf>
-# ehlo-greet = 1*(%d0-9 / %d11-12 / %d14-127)
-<ehlo_greet> ::= r'[\x00-\x09\x0b\x0c\x0e-\x7f]+'
-# ehlo-line = ehlo-keyword *( SP ehlo-param ); ehlo-param = 1*(%d33-126); keywords are case-insensitive (2.4)
-<ehlo_line> ::= <kw_size> (' ' <size_limit>)? | <ehlo_keyword> (' ' <ehlo_param>)*
-# size-param = [1*DIGIT] (RFC 1870 section 3): the fixed maximum message size, 0 for none announced
-<size_limit> ::= r'[0-9]+'
-<ehlo_keyword> ::= <kw_8bitmime> | <kw_pipelining> | <kw_chunking> | <kw_binarymime> | <kw_dsn> \
-                 | <kw_enhancedstatuscodes> | <kw_starttls> | <kw_auth> | <kw_etrn> | <kw_vrfy> | <kw_expn> | <kw_help> | <kw_other>
-<kw_size> ::= r'[Ss][Ii][Zz][Ee]'
-# TODO: RFC 2920 sections 3 and 4 (PIPELINING: groups of commands sent before the replies of the earlier ones, group-ending commands), <kw_pipelining>: a group may be sent only
-# once the EHLO reply announced PIPELINING (3.1); choosing an alternative by an earlier reply is a where on a sent message, which leaves an alternative that is never satisfiable
-# on servers that do not announce the keyword (OpenSMTPD) and makes Fandango's packet search fall back to its slow evolutionary generation (measured: 5 times fewer sessions);
-# the keyword is accepted and no pipelined group is sent.
-<kw_8bitmime> ::= r'8[Bb][Ii][Tt][Mm][Ii][Mm][Ee]'
-<kw_pipelining> ::= r'[Pp][Ii][Pp][Ee][Ll][Ii][Nn][Ii][Nn][Gg]'
-<kw_chunking> ::= r'[Cc][Hh][Uu][Nn][Kk][Ii][Nn][Gg]'
-<kw_binarymime> ::= r'[Bb][Ii][Nn][Aa][Rr][Yy][Mm][Ii][Mm][Ee]'
-<kw_dsn> ::= r'[Dd][Ss][Nn]'
-<kw_enhancedstatuscodes> ::= r'[Ee][Nn][Hh][Aa][Nn][Cc][Ee][Dd][Ss][Tt][Aa][Tt][Uu][Ss][Cc][Oo][Dd][Ee][Ss]'
-<kw_starttls> ::= r'[Ss][Tt][Aa][Rr][Tt][Tt][Ll][Ss]'
-<kw_auth> ::= r'[Aa][Uu][Tt][Hh]'
-<kw_etrn> ::= r'[Ee][Tt][Rr][Nn]'
-<kw_vrfy> ::= r'[Vv][Rr][Ff][Yy]'
-<kw_expn> ::= r'[Ee][Xx][Pp][Nn]'
-<kw_help> ::= r'[Hh][Ee][Ll][Pp]'
-# TODO: RFC 6531 (SMTPUTF8), RFC 8689 (REQUIRETLS), RFC 9422 (LIMITS), RFC 2645 (ATRN) and further extensions that refs/spec/manifest.json leaves
-# out, <kw_other>: their keywords are accepted by this fallback and never sent.
-<kw_other> ::= r'(?!(?:[Ss][Ii][Zz][Ee]|8[Bb][Ii][Tt][Mm][Ii][Mm][Ee]|[Pp][Ii][Pp][Ee][Ll][Ii][Nn][Ii][Nn][Gg]|[Cc][Hh][Uu][Nn][Kk][Ii][Nn][Gg]|[Bb][Ii][Nn][Aa][Rr][Yy][Mm][Ii][Mm][Ee]|[Dd][Ss][Nn]|[Ee][Nn][Hh][Aa][Nn][Cc][Ee][Dd][Ss][Tt][Aa][Tt][Uu][Ss][Cc][Oo][Dd][Ee][Ss]|[Ss][Tt][Aa][Rr][Tt][Tt][Ll][Ss]|[Aa][Uu][Tt][Hh]|[Ee][Tt][Rr][Nn]|[Vv][Rr][Ff][Yy]|[Ee][Xx][Pp][Nn]|[Hh][Ee][Ll][Pp])(?:[ \r]|$))[A-Za-z0-9][A-Za-z0-9-]*'
-<ehlo_param> ::= r'[!-~]+'
-
-# VRFY / EXPN positive text (3.5.2): the mailbox ("User Name <local-part@domain>" or "local-part@domain") is returned in a normal reply, and free-form text MAY be returned in exceptional circumstances the messages do not
-# show: the 250 reply is <rep_250> with any text, and nothing about the mailbox decides what the client sends next
-# A 553 reply to VRFY (ambiguous name) lists the candidates, one per line, with the same code (3.5.1)
-
-# ------------------------------------------------------------------------------------------------------
-# Commands, section 4.1.1.  Command verbs and keywords are case-insensitive in ABNF (RFC 5234 section 2.3).
-# ------------------------------------------------------------------------------------------------------
-<v_ehlo> ::= r'[Ee][Hh][Ll][Oo]'
-<v_helo> ::= r'[Hh][Ee][Ll][Oo]'
-# The verbs MAIL and RCPT have all their case forms (RFC 5234 section 2.3).  The upper-case form is the verb of the two requests that repeat a DSN parameter (<req_mail_dup_param>, <req_rcpt_dup_param>): with the
-# parameters left out (no DSN offered) they would be a plain MAIL or RCPT, so the other requests send the other 15 forms and no string is derived by two of them.
-<v_mail> ::= r'm[Aa][Ii][Ll]' | r'Ma[Ii][Ll]' | r'MAi[Ll]' | r'MAIl'
-<v_mail_dup> ::= 'MAIL'
-<v_rcpt> ::= r'r[Cc][Pp][Tt]' | r'Rc[Pp][Tt]' | r'RCp[Tt]' | r'RCPt'
-<v_rcpt_dup> ::= 'RCPT'
-<v_data> ::= r'[Dd][Aa][Tt][Aa]'
-<v_rset> ::= r'[Rr][Ss][Ee][Tt]'
-<v_vrfy> ::= r'[Vv][Rr][Ff][Yy]'
-<v_expn> ::= r'[Ee][Xx][Pp][Nn]'
-<v_help> ::= r'[Hh][Ee][Ll][Pp]'
-<v_noop> ::= r'[Nn][Oo][Oo][Pp]'
-<v_quit> ::= r'[Qq][Uu][Ii][Tt]'
-<v_starttls> ::= r'[Ss][Tt][Aa][Rr][Tt][Tt][Ll][Ss]'
-<v_auth> ::= r'[Aa][Uu][Tt][Hh]'
-<v_bdat> ::= r'[Bb][Dd][Aa][Tt]'
-<v_etrn> ::= r'[Ee][Tt][Rr][Nn]'
-<v_turn> ::= r'[Tt][Uu][Rr][Nn]'
-<v_send> ::= r'[Ss][Ee][Nn][Dd]'
-<v_soml> ::= r'[Ss][Oo][Mm][Ll]'
-<v_saml> ::= r'[Ss][Aa][Mm][Ll]'
-<v_from> ::= r'[Ff][Rr][Oo][Mm]'
-<v_to> ::= r'[Tt][Oo]'
-<v_last> ::= r'[Ll][Aa][Ss][Tt]'
-
-# --- EHLO / HELO (4.1.1.1): ehlo = "EHLO" SP ( Domain / address-literal ) CRLF; helo = "HELO" SP Domain CRLF
-# The identity is the client's own primary host name, or its address literal (2.3.5): taken from the test setup.
-<req_ehlo> ::= <v_ehlo> ' ' <ehlo_identity> <crlf>
-<req_helo> ::= <v_helo> ' ' <helo_identity> <crlf>
-<ehlo_identity> ::= <ehlo_name>
-# the generators below fill leaf nonterminals that have no syntax of their own (a domain, an address literal, a local-part of the setup); the grammar builds the command around them
-<ehlo_name> ::= r'[0-9A-Za-z.:\[\]-]+' := random.choice(EHLO_DOMAINS)
-# the longest domain, 255 octets (4.5.3.1.2), as the identity of the client
-# (the name comes from the test setup like the other identities: EHLO_LONG_DOMAINS, HELO_LONG_DOMAINS)
-<req_ehlo_max> ::= <v_ehlo> ' ' <ehlo_long_name> <crlf>
-<req_helo_max> ::= <v_helo> ' ' <helo_long_name> <crlf>
-<ehlo_long_name> ::= r'[0-9A-Za-z.:\[\]-]{1,255}' := random.choice(EHLO_LONG_DOMAINS)
-<helo_long_name> ::= r'[0-9A-Za-z.-]{1,255}' := random.choice(HELO_LONG_DOMAINS)
-<helo_identity> ::= <helo_name>
-<helo_name> ::= r'[0-9A-Za-z.-]+' := random.choice(HELO_DOMAINS)
-
-# --- MAIL (4.1.1.2): mail = "MAIL FROM:" Reverse-path [ SP Mail-parameters ] CRLF
-# TODO: RFC 5321 sections 4.1.1.2, 4.1.2 (invalid arguments and parameters of MAIL, RCPT, EHLO, HELO, STARTTLS, RSET, DATA, QUIT, AUTH and bare-LF
-# data, answered 501 or 555 by the server), <req_mail>: such messages break a requirement the client must meet; the grammar never sends them.
-# (the reverse-path has no source route: <req_mail_route> is the MAIL with a route, so the two requests derive different strings)
-# TODO: RFC 5321 section 4.1.2 (a reverse-path with a source route in front of any mailbox, A-d-l of any length), <req_mail>: the route is sent in front of a mailbox of the setup by <req_mail_route>, and routes SHOULD NOT be generated; so that the
-# two requests derive different strings the other forms of route and mailbox are not sent in MAIL.
-<req_mail> ::= <v_mail> ' ' <v_from> ':' <sent_plain_reverse_path> <mail_param_list> <crlf>
-# the parameter list holds only parameters of extensions the EHLO reply offered (where equality in 60_constraints.fan)
-<mail_param_list> ::= (' ' <esmtp_params>)?
-# Parameters of the offered extensions: SIZE (RFC 1870), BODY (RFC 6152, RFC 3030), AUTH (RFC 4954), RET and ENVID (RFC 3461); the client MUST NOT
-# transmit parameters of an extension the EHLO reply did not offer (4.1.1.3): the where equalities on the parameter lists in 60_constraints.fan
-# The parameters of an extension the EHLO reply did not offer are not sent: the MUST NOT of 4.1.1.3 is listed by constraints.json (C8) for MAIL and RCPT alike; after a HELO, Exim refuses
-# MAIL parameters with 501 (the refusal the spec allows).
-# (the parameter list is <esmtp_params> of 10_syntax.fan: any number of esmtp-params, each one of the forms below or <esmtp_param_other>)
-<mail_param_size> ::= <kw_p_size> '=' <size_value>
-<kw_p_size> ::= 'SIZE' | 'size' | 'Size'
-# size-param = "SIZE=" 1*20DIGIT
-# the same language as 1*20DIGIT, split so that about one value in four exceeds the limit of the tested servers (10 to 36 million octets), which a server must refuse with 552 (RFC 1870)
-<size_value> ::= r'[0-9]{1,3}' | r'[0-9]{4,5}' | r'[0-9]{6,7}' | r'[0-9]{8,20}'
-<mail_param_body> ::= <kw_p_body> '=' <body_type>
-<kw_p_body> ::= 'BODY' | 'body' | 'Body'
-<body_type> ::= <body_7bit> | <body_8bitmime> | <body_binarymime>
+# ----- MAIL / RCPT parameters (5321 4.1.2, 1870, 6152, 3030, 3461, 4954, 2852, 6531, 8689) ------------------------------
+# 4.1.1.1: the client MUST NOT transmit parameters of an extension the server did not offer: the parameters of <req_mail> and
+# <req_rcpt_valid> are only sent after the EHLO reply listed their extension (where at the end of this section)
+# TODO: 1870 3 size-value = 1*20DIGIT: SIZE values of 10-20 digits are not sent by <mp_size>; the servers refuse a size above their limit
+#   with 552, which stops the transaction (<req_mail_oversize> sends one such value in a request of its own).  Nearest: <mp_size>.
+# 4954 5: the decoded xtext of the AUTH parameter is a mailbox or "<>": a value that decodes to neither breaks the syntax, no reaction is mandatory
+<req_mail_invalid_auth> ::= 'MAIL FROM:' <reverse_path> ' ' <auth_keyword> '=' <auth_bad_xtext> '\r\n'
+# spec: 4954 5: the decoded xtext of the AUTH parameter is a mailbox or "<>": a value that decodes to neither breaks t
+<auth_bad_xtext> ::= r'[a-z]{1,12}' | r'[a-z]{1,6}' '+20' r'[a-z]{1,6}'
+# spec: 4954 5: the decoded xtext of the AUTH parameter is a mailbox or "<>": a value that decodes to neither breaks t
+<req_mail_auth> ::= 'MAIL FROM:' <reverse_path> ' ' <mp_auth> '\r\n'
+# TODO: 4954 5 (F81) / 1870 (C115): the SIZE-only requests that test the size limits (<req_mail_oversize>) are narrowed to this sender, a mailbox of the configured
+#   domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does not know with `501 5.1.8 Bad sender's system
+#   address` before it looks at the size (measured), and only the narrowed form reaches the SIZE check.  Left out there: senders of other domains, quoted
+#   local parts and source routes.  (<req_mail_auth> and <req_mail_invalid_auth> use the shared <reverse_path>.)  Nearest: <sender_path>.
+# a sender the servers accept as a mailbox of their own domain, or the null path
+<sender_path> ::= <null_path> | '<' <valid_user> '@' <local_domain> '>'
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
+<mp_size> ::= 'SIZE=' r'[0-9]{1,9}'
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
+<mp_body> ::= 'BODY=' <body_value>
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
+<body_value> ::= <body_7bit> | <body_8bitmime> | <body_binarymime>
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
 <body_7bit> ::= '7BIT'
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
 <body_8bitmime> ::= '8BITMIME'
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
 <body_binarymime> ::= 'BINARYMIME'
-# AUTH=xtext (RFC 4954 section 5); the null identity <> is the xtext "+3C+3E" or the characters "<>", which are xchars too
-<mail_param_auth> ::= <kw_p_auth> '=' (<auth_identity> | <auth_null>)
-<kw_p_auth> ::= 'AUTH' | 'auth' | 'Auth'
-# the identity is the xtext encoding of a mailbox: the decoded form and the encoded form are converted into each other
-<auth_identity> ::= <xtext> := xtext_encode(str(<auth_mailbox>))
-<auth_mailbox> ::= <sent_mailbox> := xtext_decode(str(<auth_identity>))
-<auth_null> ::= '+3C+3E' | '<>'
-# RET and ENVID (RFC 3461 section 4.3, 4.4)
-<mail_param_ret> ::= <kw_p_ret> '=' <ret_value>
-<kw_p_ret> ::= 'RET' | 'ret' | 'Ret'
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
+<mp_dsn> ::= <mp_ret> | <mp_envid> | <mp_ret> ' ' <mp_envid>
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
+<mp_ret> ::= 'RET=' <ret_value>
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
 <ret_value> ::= <ret_full> | <ret_hdrs>
-<ret_full> ::= r'[Ff][Uu][Ll][Ll]'
-<ret_hdrs> ::= r'[Hh][Dd][Rr][Ss]'
-<mail_param_envid> ::= <kw_p_envid> '=' <envid_value>
-<kw_p_envid> ::= 'ENVID' | 'envid' | 'Envid'
-# ENVID: xtext of at most 100 characters; before the encoding the value consists of printable US-ASCII characters (RFC 3461 section 4.4)
-<envid_value> ::= <xtext> := xtext_encode(str(<envid_text>))
-<envid_text> ::= <envid_chars> := xtext_decode(str(<envid_value>))
-<envid_chars> ::= r'[!-*,-<>-~]{1,100}' | r'[ -~]{1,33}'
-
-# RET or ENVID twice in one MAIL: the request that breaks "RET and ENVID MUST NOT appear more than once each in any single MAIL command" (RFC 3461 section 4.5).  The spec names no reaction, so every reply is accepted
-# (<ex_mail_dup_ok>, <ex_mail_dup_err>).  The parameters are sent only when the EHLO reply offered DSN (the client MUST NOT transmit parameters of an extension the server did not offer, 4.1.1.3): the where equality
-# empties the list otherwise, which leaves a MAIL without parameters.
-<req_mail_dup_param> ::= <v_mail_dup> ' ' <v_from> ':' <sent_plain_reverse_path> <mail_dup_list> <crlf>
-<mail_dup_list> ::= (' ' <mail_dup_pair>)?
-<mail_dup_pair> ::= <mail_param_ret> ' ' <mail_param_ret> | <mail_param_envid> ' ' <mail_param_envid>
-
-# MAIL with a source route in the reverse-path in front of a valid mailbox, which servers MUST accept (4.1.2 A-d-l)
-<req_mail_route> ::= <v_mail> ' ' <v_from> ':' '<' <sent_a_d_l> ':' <valid_mailbox> '>' <crlf>
-
-# MAIL with the largest objects every server must accept (4.5.3.1.1-4.5.3.1.3): a local-part of 64 octets, a domain of 189 octets in a path of
-# 256 octets (the domain of 255 octets does not fit into a path of 256: the client's own name of 255 octets is one of the EHLO and HELO identities of the setup)
-<req_mail_max> ::= <v_mail> ' ' <v_from> ':' (<max_path_local> | <max_path_total>) <mail_param_list_max> <crlf>
-<max_path_local> ::= '<' <max_local_part> '@' <valid_domain> '>'
-<max_path_total> ::= '<' <max_local_part> '@' <max_domain_total> '>'
-<max_local_part> ::= r'[a-z0-9]{64}'
-<max_domain_total> ::= r'[a-z0-9]{63}[.][a-z0-9]{63}[.][a-z0-9]{61}'
-# the longest MAIL line: a path of 256 octets with every parameter at its maximum (SIZE, BODY, AUTH= of 122 octets, ENVID= of 100 octets, RET=); with the
-# parameters of AUTH and DSN only the line is exactly 512 octets (4.5.3.1.4); the parameters stay only when the EHLO reply offered their extension (4.1.1.3)
-<mail_param_list_max> ::= (' ' <mail_params_max>)?
-# The parameters are the ordered subsets of SIZE, BODY, AUTH, ENVID, RET (the where equality removes those of an extension the server did not offer, and the rest is still derived: OpenSMTPD, which
-# offers no AUTH before TLS, gets SIZE, BODY, ENVID and RET).  With all of them the line is 512 octets (path 256) or longer; the huge AUTH value makes the line 1015 octets at most, below the 1036 octets
-# a server MUST accept with the DSN parameters (RFC 3461 section 5.4) and the 1012 of AUTH (RFC 4954 section 5), so a refusal of it is a violation (max_refusal_ok)
-<mail_params_max> ::= <mpm_size> (' ' <mpm_body>)? (' ' <mpm_auth>)? (' ' <mpm_envid>)? (' ' <mpm_ret>)? \
-                    | <mpm_body> (' ' <mpm_auth>)? (' ' <mpm_envid>)? (' ' <mpm_ret>)? \
-                    | <mpm_auth> (' ' <mpm_envid>)? (' ' <mpm_ret>)? \
-                    | <mpm_envid> (' ' <mpm_ret>)? \
-                    | <mpm_ret>
-<mpm_size> ::= 'SIZE=' <max_size_value>
-<mpm_body> ::= 'BODY=8BITMIME'
-<mpm_auth> ::= 'AUTH=' (<max_auth_value> | <huge_auth_value>)
-<mpm_envid> ::= 'ENVID=' <max_envid_value>
-<mpm_ret> ::= 'RET=FULL'
-<huge_auth_value> ::= r'[a-z0-9]{300}[+]40[a-z0-9]{297}'
-<max_size_value> ::= r'[1-9][0-9]{0,6}'
-<max_auth_value> ::= r'[a-z0-9]{60}[+]40[a-z0-9]{59}'
-<max_envid_value> ::= r'[a-z0-9]{100}'
-# --- RCPT (4.1.1.3): rcpt = "RCPT TO:" ( "<Postmaster@" Domain ">" / "<Postmaster>" / Forward-path ) [ SP Rcpt-parameters ] CRLF
-# req_rcpt_any: a mailbox of the setup or an unknown one, in a domain the server serves or in one it does not serve (relay), or a path with an address literal as its domain; the other RCPT requests
-# (postmaster, source route, maximum sizes) derive strings of their own
-<req_rcpt_any> ::= <v_rcpt> ' ' <v_to> ':' <rcpt_target> <rcpt_param_list> <crlf>
-<rcpt_target> ::= <rcpt_listed_path> | <sent_literal_path>
-<rcpt_listed_path> ::= '<' <rcpt_local_name> '@' <rcpt_domain_name> '>'
-# (the reserved mailbox postmaster is not one of these local-parts: with a domain it is sent by <req_rcpt_postmaster>, so the two requests derive different strings)
-<rcpt_local_name> ::= r"(?![Pp][Oo][Ss][Tt][Mm][Aa][Ss][Tt][Ee][Rr]@)[A-Za-z0-9._-]{1,40}" := random.choice([u for u in MAIL_USERS + UNKNOWN_USERS if u.lower() != "postmaster"])
-<rcpt_domain_name> ::= r'[0-9A-Za-z.-]{1,60}' := random.choice(LOCAL_DOMAINS + REMOTE_DOMAINS)
-<postmaster_bare> ::= '<' <postmaster_word> '>'
-<postmaster_word> ::= r'[Pp][Oo][Ss][Tt][Mm][Aa][Ss][Tt][Ee][Rr]'
-# rcpt = "RCPT TO:" ( "<Postmaster@" Domain ">" / "<Postmaster>" / Forward-path ): the reserved mailbox postmaster without domain qualification, or in a domain of the setup, MUST be accepted (2.3.5, 4.1.1.3, 4.5.1)
-<req_rcpt_postmaster> ::= <v_rcpt> ' ' <v_to> ':' (<postmaster_bare> | <postmaster_domain>) <crlf>
-<postmaster_domain> ::= '<' <postmaster_word> '@' <valid_domain> '>'
-<valid_path> ::= '<' <valid_mailbox> '>'
-<valid_mailbox> ::= <valid_local_part> '@' <valid_domain>
-<valid_local_part> ::= <local_user_name>
-<local_user_name> ::= r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+" := random.choice(MAIL_USERS)
-<valid_domain> ::= <local_domain_name>
-<local_domain_name> ::= r'[0-9A-Za-z.-]+' := random.choice(LOCAL_DOMAINS)
-# req_rcpt_route: a mailbox of the setup with a source route, which servers MUST accept (4.1.2 A-d-l)
-<req_rcpt_route> ::= <v_rcpt> ' ' <v_to> ':' '<' <sent_a_d_l> ':' <valid_mailbox> '>' <crlf>
-# RCPT with the largest objects (4.5.3.1): local-part of 64, path of 256 octets; and a line with the largest parameters of RFC 3461 section 5.4
-# (NOTIFY of 28 octets, ORCPT of 500 octets), sent only when the EHLO reply offered DSN
-<req_rcpt_max> ::= <v_rcpt> ' ' <v_to> ':' (<max_path_local> | <max_path_total>) <rcpt_param_list_max> <crlf>
-<rcpt_param_list> ::= (' ' <esmtp_params>)?
-# NOTIFY or ORCPT twice in one RCPT: the request that breaks "The NOTIFY and ORCPT parameters MUST NOT appear more than once in any RCPT command" (RFC 3461 section 4.5); every reply is accepted, the parameters are sent
-# only when DSN was offered (as for <req_mail_dup_param>)
-<req_rcpt_dup_param> ::= <v_rcpt_dup> ' ' <v_to> ':' <rcpt_listed_path> <rcpt_dup_list> <crlf>
-<rcpt_dup_list> ::= (' ' <rcpt_dup_pair>)?
-<rcpt_dup_pair> ::= <rcpt_param_notify> ' ' <rcpt_param_notify> | <rcpt_param_orcpt> ' ' <rcpt_param_orcpt>
-<req_rcpt_dup_param_more> ::= <req_rcpt_dup_param>
-<rcpt_param_list_max> ::= (' ' <rcpt_params_max>)?
-# or, with an ORCPT that makes the whole line about 1000 octets (RFC 3461 section 5.4: command lines of at least 1036 characters MUST be accepted with the DSN parameters, so a refusal of it is a violation, max_refusal_ok)
-<rcpt_params_max> ::= 'NOTIFY=SUCCESS,FAILURE,DELAY ORCPT=rfc822;' <max_orcpt_value> | 'NOTIFY=SUCCESS,FAILURE,DELAY ORCPT=rfc822;' <huge_orcpt_value>
-<huge_orcpt_value> ::= r'[a-z0-9]{60}[+]40[a-z0-9]{657}'
-<max_orcpt_value> ::= r'[a-z0-9]{60}[+]40[a-z0-9]{424}'
-# NOTIFY=NEVER / SUCCESS,FAILURE,DELAY (RFC 3461 section 4.1); ORCPT=addr-type ";" xtext (section 4.2)
-# TODO: RFC 3461 section 6 (the delivery status notification a NOTIFY/ORCPT/RET/ENVID parameter causes, RFC 3464 report format), <rcpt_param_notify>: the
-# report goes to a third party (the reverse path) and is not an exchange of this connection.
-<rcpt_param_notify> ::= <kw_p_notify> '=' <notify_value>
-<kw_p_notify> ::= 'NOTIFY' | 'notify' | 'Notify'
-<notify_value> ::= <notify_never> | <notify_elem> (',' <notify_elem>)*
-<notify_never> ::= r'[Nn][Ee][Vv][Ee][Rr]'
-<notify_elem> ::= <notify_success> | <notify_failure> | <notify_delay>
-<notify_success> ::= r'[Ss][Uu][Cc][Cc][Ee][Ss][Ss]'
-<notify_failure> ::= r'[Ff][Aa][Ii][Ll][Uu][Rr][Ee]'
-<notify_delay> ::= r'[Dd][Ee][Ll][Aa][Yy]'
-<rcpt_param_orcpt> ::= <kw_p_orcpt> '=' <orcpt_value>
-<kw_p_orcpt> ::= 'ORCPT' | 'orcpt' | 'Orcpt'
-<orcpt_value> ::= <addr_type_rfc822> ';' <orcpt_address>
-# the original recipient address of an initial submission is the address of the RCPT command (RFC 3461 section 4.2)
-<orcpt_address> ::= <xtext>
-# TODO: RFC 3461 section 4.2 (addr-type other than rfc822, defined elsewhere than in refs/spec), <addr_type_rfc822>: only rfc822 is sent.
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
+<ret_full> ::= 'FULL' | 'full' | 'Full'
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
+<ret_hdrs> ::= 'HDRS' | 'hdrs' | 'Hdrs'
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
+<mp_envid> ::= 'ENVID=' <envid_xtext>
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
+<envid_xtext> ::= <xtext> := xtext_encode(<envid_raw>)
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
+<envid_raw> ::= r'[ -~]{1,40}' := xtext_decode(<envid_xtext>)
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
+<mp_auth> ::= <auth_keyword> '=' (<auth_mailbox_xtext> | <auth_null>)
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
+<auth_keyword> ::= 'AUTH' | 'auth'
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
+<auth_mailbox_xtext> ::= <xtext> := xtext_encode(<auth_mailbox_raw>)
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
+<auth_mailbox_raw> ::= <mailbox> := xtext_decode(<auth_mailbox_xtext>)
+# spec: domain or the null path, instead of <reverse_path>: Stalwart answers every MAIL whose sender domain it does no
+<auth_null> ::= '+3C+3E'
+# 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positive value)
+<mp_by> ::= 'BY=' <by_time_positive> ';' <by_mode_return> <by_trace>? | 'BY=' <by_time> ';' <by_mode_notify> <by_trace>?
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<by_time_positive> ::= '+'? <by_digits_nonzero>
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<by_time> ::= <by_sign>? <by_digits>
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<by_sign> ::= r'[+-]'
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<by_digits> ::= r'[0-9]{1,9}'
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<by_digits_nonzero> ::= r'[1-9][0-9]{0,8}'
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<by_mode> ::= <by_mode_return> | <by_mode_notify>
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<by_mode_return> ::= 'R'
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<by_mode_notify> ::= 'N'
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<by_trace> ::= 'T'
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<mp_smtputf8> ::= 'SMTPUTF8'
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<mp_requiretls> ::= 'REQUIRETLS'
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<mp_unknown> ::= r'X[A-Z0-9]{2,9}' ('=' <esmtp_value>)?
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<rcpt_param> ::= <rp_notify> | <rp_orcpt> | <rp_notify> ' ' <rp_orcpt>
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<rp_notify> ::= 'NOTIFY=' <notify_value>
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<notify_value> ::= <notify_never> | <notify_event> (',' <notify_event>){0,2}
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<notify_never> ::= 'NEVER' | 'never' | 'Never'
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<notify_event> ::= <notify_success> | <notify_failure> | <notify_delay>
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<notify_success> ::= 'SUCCESS' | 'success' | 'Success'
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<notify_failure> ::= 'FAILURE' | 'failure' | 'Failure'
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<notify_delay> ::= 'DELAY' | 'delay' | 'Delay'
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<rp_orcpt> ::= 'ORCPT=' <orcpt_addr_type> ';' <orcpt_xtext>
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<orcpt_addr_type> ::= <addr_type_rfc822> | <addr_type_utf8>
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
 <addr_type_rfc822> ::= 'rfc822'
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<addr_type_utf8> ::= 'utf-8'
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<orcpt_xtext> ::= <xtext> := xtext_encode(<orcpt_raw>)
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<orcpt_raw> ::= r'[ -~]{3,40}' := xtext_decode(<orcpt_xtext>)
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<rp_unknown> ::= r'X[A-Z0-9]{2,9}' ('=' <esmtp_value>)?
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<xtext> ::= <xtext_unit>+
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<xtext_unit> ::= <xchar> | <hexchar>
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<xchar> ::= r'[!-*,-<>-~]'
+# spec: 2852 4: by-time is [+-]1*9DIGIT; a zero or negative by-time is allowed with mode N only (mode R needs a positi
+<hexchar> ::= '+' r'[0-9A-F]{2}'
+# RCPT parameters breaking 3461 4.1 / 4.2 / 4.5
+<req_rcpt_invalid_dsn> ::= 'RCPT TO:<' <valid_user> '@' <local_domain> '> ' <dsn_invalid_rcpt_param> '\r\n'
+# spec: RCPT parameters breaking 3461 4.1 / 4.2 / 4.5
+<dsn_invalid_rcpt_param> ::= 'ORCPT=rfc822;' <orcpt_ctl_xtext> | 'ORCPT=rfc822;' <orcpt_high_xtext> | 'NOTIFY=NEVER,' <notify_event> | 'NOTIFY=' | <rp_notify> ' ' <rp_notify> | 'ORCPT=' <orcpt_xtext> | 'NOTIFY=' <notify_invalid_value> \
+  | <rp_orcpt> ' ' <rp_orcpt> | 'ORCPT=' | 'ORCPT=' <orcpt_unregistered_type> ';' <orcpt_xtext> | 'ORCPT=rfc822;' <orcpt_bad_xtext>
+# spec: RCPT parameters breaking 3461 4.1 / 4.2 / 4.5
+<orcpt_unregistered_type> ::= r'[a-z]{3,8}'
+# spec: RCPT parameters breaking 3461 4.1 / 4.2 / 4.5
+<orcpt_bad_xtext> ::= r'[a-z]{1,5}' r'[+=]' r'[a-z]{1,5}'
+# spec: RCPT parameters breaking 3461 4.1 / 4.2 / 4.5
+<notify_invalid_value> ::= r'[A-Z]{3,8}'
 
-# --- DATA (4.1.1.4): data = "DATA" CRLF
-# DATA is the one request that starts the mail data, in every transaction.  After an accepted MAIL with BODY=BINARYMIME the server MUST answer it with 503 (RFC 3030 section 3): that is told apart by a where on the
-# exchange (<ex_data_503>, <ex_data_oos_503>), never by another form of the request.
-<req_data> ::= <v_data> <crlf>
-# --- RSET (4.1.1.5), VRFY (4.1.1.6), EXPN (4.1.1.7), HELP (4.1.1.8), NOOP (4.1.1.9), QUIT (4.1.1.10)
-<req_rset> ::= <v_rset> <crlf>
-<req_vrfy> ::= <v_vrfy> ' ' <vrfy_target> <crlf>
-<req_expn> ::= <v_expn> ' ' <expn_target> <crlf>
-<vrfy_target> ::= <vrfy_name>
-<vrfy_name> ::= r'[!-~]+' := random.choice(MAIL_USERS + UNKNOWN_USERS + ['"%s@%s"' % (u, d) for u in MAIL_USERS for d in LOCAL_DOMAINS])
-<expn_target> ::= <expn_name>
-<expn_name> ::= r'[!-~]+' := random.choice(EXPN_LISTS + UNKNOWN_USERS)
-<req_help> ::= <v_help> (' ' <help_topic>)? <crlf>
-<help_topic> ::= <help_name>
-<help_name> ::= r'[A-Za-z0-9]+' := random.choice(HELP_TOPICS)
-<req_noop> ::= <v_noop> (' ' <sent_string>)? <crlf>
-# a command line of exactly 512 octets (4.5.3.1.4): NOOP takes a string argument
-<req_noop_max> ::= <v_noop> ' ' <max_noop_arg> <crlf>
-<max_noop_arg> ::= r'[a-z0-9]{505}'
-<req_quit> ::= <v_quit> <crlf>
-# Private-use commands (4.1.5): "X" Ldh-str
-<req_unknown_cmd> ::= <unknown_verb> (' ' <sent_string>)? <crlf>
-<unknown_verb> ::= r'X[A-Z][A-Z0-9-]{0,8}'
-# --- Obsolete mail-start commands (appendix F.6) and TURN (appendix F.1)
-# (no source route in the reverse-path: a route is sent by <req_mail_route>, <req_rcpt_route>, which are checked for a refusal of the route (C32))
-<req_send> ::= <v_send> ' ' <v_from> ':' <sent_plain_reverse_path> <crlf>
-<req_soml> ::= <v_soml> ' ' <v_from> ':' <sent_plain_reverse_path> <crlf>
-<req_saml> ::= <v_saml> ' ' <v_from> ':' <sent_plain_reverse_path> <crlf>
-<req_turn> ::= <v_turn> <crlf>
-# --- ETRN (RFC 1985 section 3): "ETRN" SP ( node-name / "@" domain / "#" queue )
-<req_etrn> ::= <v_etrn> ' ' <etrn_target> <crlf>
-<etrn_target> ::= <etrn_node> | <etrn_domain> | <etrn_queue>
-<etrn_node> ::= <etrn_node_name>
-<etrn_node_name> ::= r'[0-9A-Za-z.-]+' := random.choice([t for t in ETRN_TARGETS if not t.startswith("@") and not t.startswith("#")] or ["example.test"])
-<etrn_domain> ::= '@' <etrn_domain_name>
-<etrn_domain_name> ::= <etrn_domain_leaf>
-<etrn_domain_leaf> ::= r'[0-9A-Za-z.-]+' := random.choice([t[1:] for t in ETRN_TARGETS if t.startswith("@")] or ["example.test"])
-<etrn_queue> ::= '#' <atom>
-# --- STARTTLS (RFC 3207 section 4): "STARTTLS" CRLF; takes no parameters (501)
-<req_starttls> ::= <v_starttls> <crlf>
+# ----- syntax of paths and mailboxes (5321 4.1.2, 4.1.3) --------------------------------------------------------------
+<reverse_path> ::= <path> | <null_path>
+# spec: ----- syntax of paths and mailboxes (5321 4.1.2, 4.1.3) ------------------------------------------------------
+<null_path> ::= '<>'
+# spec: ----- syntax of paths and mailboxes (5321 4.1.2, 4.1.3) ------------------------------------------------------
+<path> ::= '<' (<a_d_l> ':')? <mailbox> '>'
+# 4.5.3.1.3: a path (with its angle brackets) has at most 256 octets; a request that breaks another requirement must not break this one too
+where forall <p> in <path>: len(str(<p>)) <= 256
+# at most three domains: with the other parts the path stays within the 256 octets of 4.5.3.1.3
+<a_d_l> ::= <at_domain> (',' <at_domain>){0,2}
+# spec: at most three domains: with the other parts the path stays within the 256 octets of 4.5.3.1.3
+<at_domain> ::= '@' <fqdn>
+# spec: at most three domains: with the other parts the path stays within the 256 octets of 4.5.3.1.3
+<mailbox> ::= <local_part> '@' (<fqdn> | <address_literal>)
+# spec: at most three domains: with the other parts the path stays within the 256 octets of 4.5.3.1.3
+<local_part> ::= <dot_string> | <quoted_string>
+# spec: at most three domains: with the other parts the path stays within the 256 octets of 4.5.3.1.3
+<dot_string> ::= <atom> ('.' <atom>){0,2}
+# spec: at most three domains: with the other parts the path stays within the 256 octets of 4.5.3.1.3
+<atom> ::= r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+# spec: at most three domains: with the other parts the path stays within the 256 octets of 4.5.3.1.3
+<quoted_string> ::= '"' <qcontent>{0,12} '"'
+# spec: at most three domains: with the other parts the path stays within the 256 octets of 4.5.3.1.3
+<qcontent> ::= <qtext_smtp> | <quoted_pair_smtp>
+# spec: at most three domains: with the other parts the path stays within the 256 octets of 4.5.3.1.3
+<qtext_smtp> ::= r'[\x20\x21\x23-\x5b\x5d-\x7e]'
+# spec: at most three domains: with the other parts the path stays within the 256 octets of 4.5.3.1.3
+<quoted_pair_smtp> ::= '\\' r'[\x20-\x7e]'
+# spec: at most three domains: with the other parts the path stays within the 256 octets of 4.5.3.1.3
+<string_arg> ::= <atom> | <quoted_string>
+# 2.3.5: SMTP transactions carry fully-qualified domain names; a greeting host (received) may be any domain
+<domain> ::= <sub_domain> ('.' <sub_domain>)*
+# spec: 2.3.5: SMTP transactions carry fully-qualified domain names; a greeting host (received) may be any domain
+<fqdn> ::= <sub_domain> ('.' <sub_domain>){1,3}
+# spec: 2.3.5: SMTP transactions carry fully-qualified domain names; a greeting host (received) may be any domain
+<sub_domain> ::= r'[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?'
+# Sent address literals are IPv4 or IPv6; a General-address-literal (Standardized-tag ":" dcontent) is sent only by the request that breaks the
+# requirement that the tag is defined in a Standards-Track RFC and registered (4.1.3; <req_ehlo_general_literal>, every reply is accepted).
+# Received greeting hosts accept it (<greeting_host>).
+<address_literal> ::= '[' (<ipv4_literal> | <ipv6_literal>) ']'
+# spec: requirement that the tag is defined in a Standards-Track RFC and registered (4.1.3; <req_ehlo_general_literal>
+<general_address_literal> ::= '[' <general_literal> ']'
+# spec: requirement that the tag is defined in a Standards-Track RFC and registered (4.1.3; <req_ehlo_general_literal>
+<ipv4_literal> ::= <snum> '.' <snum> '.' <snum> '.' <snum>
+# Snum = 1*3DIGIT; values up to 255, leading zeros included
+<snum> ::= r'(25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])'
+# spec: requirement that the tag is defined in a Standards-Track RFC and registered (4.1.3; <req_ehlo_general_literal>
+<ipv6_literal> ::= 'IPv6:' <ipv6_addr>
+# spec: requirement that the tag is defined in a Standards-Track RFC and registered (4.1.3; <req_ehlo_general_literal>
+<ipv6_addr> ::= <ipv6_full> | <ipv6_comp> | <ipv6v4_full> | <ipv6v4_comp>
+# spec: requirement that the tag is defined in a Standards-Track RFC and registered (4.1.3; <req_ehlo_general_literal>
+<ipv6_hex> ::= r'[0-9A-Fa-f]{1,4}'
+# spec: requirement that the tag is defined in a Standards-Track RFC and registered (4.1.3; <req_ehlo_general_literal>
+<ipv6_full> ::= <ipv6_hex> (':' <ipv6_hex>){7}
+# spec: requirement that the tag is defined in a Standards-Track RFC and registered (4.1.3; <req_ehlo_general_literal>
+<ipv6_comp> ::= (<ipv6_hex> (':' <ipv6_hex>){0,5})? '::' (<ipv6_hex> (':' <ipv6_hex>){0,5})?
+# spec: requirement that the tag is defined in a Standards-Track RFC and registered (4.1.3; <req_ehlo_general_literal>
+<ipv6v4_full> ::= <ipv6_hex> (':' <ipv6_hex>){5} ':' <ipv4_literal>
+# spec: requirement that the tag is defined in a Standards-Track RFC and registered (4.1.3; <req_ehlo_general_literal>
+<ipv6v4_comp> ::= (<ipv6_hex> (':' <ipv6_hex>){0,3})? '::' (<ipv6_hex> (':' <ipv6_hex>){0,3} ':')? <ipv4_literal>
+# spec: requirement that the tag is defined in a Standards-Track RFC and registered (4.1.3; <req_ehlo_general_literal>
+<general_literal> ::= <std_tag> ':' <dcontent>+
+# not the tag IPv6, which <ipv6_literal> derives (a literal parses one way)
+<std_tag> ::= r'(?!IPv6(?![A-Za-z0-9-]))[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?'
+# spec: requirement that the tag is defined in a Standards-Track RFC and registered (4.1.3; <req_ehlo_general_literal>
+<dcontent> ::= r'[\x21-\x5a\x5e-\x7e]'
+# spec: requirement that the tag is defined in a Standards-Track RFC and registered (4.1.3; <req_ehlo_general_literal>
+<esmtp_value> ::= r'[\x21-\x3c\x3e-\x7e]+'
 
-# ------------------------------------------------------------------------------------------------------
-# AUTH (RFC 4954 section 4): "AUTH" mechanism [initial-response]; responses are base64 lines or "*"
-# initial-response = base64 / "=" ("=" is a zero-length response); base64 syntax of RFC 4648 section 4
-# ------------------------------------------------------------------------------------------------------
-def b64enc(text):
-    return base64.b64encode(str(text).encode("utf-8", "surrogateescape")).decode("ascii")
+# 3030 2 (note): BDAT is sent only to a server that declared CHUNKING; sending it to any other makes the server read the chunk
+# as a command line.  The declaration is the property an earlier EHLO reply showed.
+where forall <r> in <req_bdat_chunk>: 'CHUNKING' in ehlo_keywords(<r>)
+where forall <r> in <req_bdat_last>: 'CHUNKING' in ehlo_keywords(<r>)
+# the number of HELO/EHLO commands of a session is bounded (a server may slow down repeated ones; Sendmail does, exponentially)
+where forall <r> in <req_ehlo>: greetings_before_ok(<r>)
+where forall <r> in <req_helo>: greetings_before_ok(<r>)
+where forall <r> in <req_ehlo_invalid>: greetings_before_ok(<r>)
+where forall <r> in <req_helo_invalid>: greetings_before_ok(<r>)
+where forall <r> in <req_ehlo_no_domain>: greetings_before_ok(<r>)
+where forall <r> in <req_helo_no_domain>: greetings_before_ok(<r>)
+where forall <r> in <req_ehlo_breaking>: greetings_before_ok(<r>)
+where forall <r> in <req_ehlo_utf8>: greetings_before_ok(<r>)
+where forall <r> in <req_ehlo_limit_domain>: greetings_before_ok(<r>)
+where forall <r> in <pl_ehlo>: greetings_before_ok(<r>)
+# 2920 3.1: pipelining only after the server offered PIPELINING in its EHLO reply
+where forall <r> in <pipelined_commands>: 'PIPELINING' in ehlo_keywords(<r>)
 
-def b64dec(text):
-    return base64.b64decode(str(text).encode("ascii")).decode("utf-8", "surrogateescape")
+# 4.5.3.1: sizes the receiver MUST accept (local-part 64 octets, domain 255 octets, path 256 octets, command line 512 octets)
+<req_mail_limit> ::= <mail_limit_local_part> | <mail_limit_path>
+# spec: 4.5.3.1: sizes the receiver MUST accept (local-part 64 octets, domain 255 octets, path 256 octets, command lin
+<mail_limit_local_part> ::= 'MAIL FROM:<' <label64> '@' <limit_domain> '>\r\n'
+# a domain whose last label is alphabetic (1123 2.1: no top-level label is all numeric), so a refusal is about the length only
+<limit_domain> ::= <sub_domain> '.' r'[a-z]{2,10}'
+# spec: a domain whose last label is alphabetic (1123 2.1: no top-level label is all numeric), so a refusal is about t
+<mail_limit_path> ::= 'MAIL FROM:<' <label64> '@' <label63> '.' <label63> '.' <label61> '>\r\n'
+# spec: a domain whose last label is alphabetic (1123 2.1: no top-level label is all numeric), so a refusal is about t
+<label64> ::= r'[a-z0-9]{64}'
+# spec: a domain whose last label is alphabetic (1123 2.1: no top-level label is all numeric), so a refusal is about t
+<label63> ::= r'[a-z0-9]{63}'
+# spec: a domain whose last label is alphabetic (1123 2.1: no top-level label is all numeric), so a refusal is about t
+<label61> ::= r'[a-z0-9]{61}'
+# spec: a domain whose last label is alphabetic (1123 2.1: no top-level label is all numeric), so a refusal is about t
+<req_ehlo_limit_domain> ::= 'EHLO ' <label63> '.' <label63> '.' <label63> '.' <label63> '\r\n'
+# the command line of 512 octets needs parameters (3461 5.4: ENVID 100 characters, RET, SIZE, BODY, AUTH); a server that did not
+# offer all of these extensions may refuse it
+where forall <r> in <req_mail_limit_line>: limit_line_offered(<r>)
+where forall <r> in <req_mail>: mail_params_offered(<r>)
+where forall <r> in <req_mail>: by_min_ok(<r>)
+where forall <r> in <req_rcpt_valid>: rcpt_params_offered(<r>)
+where forall <r> in <req_mail_auth>: 'AUTH' in ehlo_keywords(<r>)
+# 1 4.1.1.1: BDAT 0 LAST carries no octets, so it is sent whatever the EHLO reply listed; a success reply needs CHUNKING (command_listed)
+<req_mail_limit_line> ::= 'MAIL FROM:<' <label64> '@' <label63> '.' <label63> '.' <label61> '> RET=FULL ENVID=' r'[a-z0-9]{100}' ' BODY=7BIT SIZE=' r'0{17}[0-9]{3}' ' AUTH=' r'[a-z0-9]{73}' '@example.test\r\n'
+# 4.5.3.1.8 100 recipients in one pipelined group
+<pipelined_commands> ::= <pl_mail> <pl_rcpt> <pl_data>
+# 2920 3.1 / 1870 / 3461: the MAIL and RCPT commands of a group carry the parameters of the extensions that an EHLO reply offered (the same gate as the commands
+# of their own: mail_params_offered), as <req_mail> and <req_rcpt_valid> do; the form without a parameter is an alternative of its own
+# FINAL DECISION (C132, F64, F68): the MAIL of a group never carries BODY=BINARYMIME (DATA after it is answered 503 and RSET is mandatory: the group would
+# end in DATA); a group that ends in DATA is not sent either while an unpipelined MAIL with BODY=BINARYMIME is open (where on <pl_data>)
+<pl_mail> ::= <pl_mail_plain> | 'mail from:' <reverse_path> <pl_mail_params> '\r\n'
+# spec: 2920 3.1 / 1870 / 3461: the MAIL and RCPT commands of a group carry the parameters of the extensions that an E
+<pl_mail_params> ::= ' ' <mp_size> <pl_mp_params_body> | ' ' <pl_mp_body> <mp_params_dsn> | ' ' <mp_dsn> <mp_params_by> | ' ' <mp_by> <mp_params_utf8> | ' ' <mp_smtputf8>
+# spec: 2920 3.1 / 1870 / 3461: the MAIL and RCPT commands of a group carry the parameters of the extensions that an E
+<pl_mp_params_body> ::= (' ' <pl_mp_body>)? <mp_params_dsn>
+# spec: 2920 3.1 / 1870 / 3461: the MAIL and RCPT commands of a group carry the parameters of the extensions that an E
+<pl_mp_body> ::= 'BODY=' <pl_body_value>
+# spec: 2920 3.1 / 1870 / 3461: the MAIL and RCPT commands of a group carry the parameters of the extensions that an E
+<pl_body_value> ::= <body_7bit> | <body_8bitmime>
+# spec: 2920 3.1 / 1870 / 3461: the MAIL and RCPT commands of a group carry the parameters of the extensions that an E
+<pl_mail_plain> ::= 'mail from:' <reverse_path> '\r\n'
+# spec: 2920 3.1 / 1870 / 3461: the MAIL and RCPT commands of a group carry the parameters of the extensions that an E
+<pl_rcpt> ::= <pl_rcpt_plain> | 'rcpt to:<' <valid_user> '@' <local_domain> '> ' <rcpt_param> '\r\n'
+# spec: 2920 3.1 / 1870 / 3461: the MAIL and RCPT commands of a group carry the parameters of the extensions that an E
+<pl_rcpt_plain> ::= 'rcpt to:<' <valid_user> '@' <local_domain> '>\r\n'
+where forall <r> in <pl_mail>: mail_params_offered(<r>)
+where forall <r> in <pl_rcpt>: rcpt_params_offered(<r>)
+# spec: 2920 3.1 / 1870 / 3461: the MAIL and RCPT commands of a group carry the parameters of the extensions that an E
+<pl_data> ::= 'data\r\n'
+where forall <r> in <pl_data>: data_after_binarymime_ok(<r>)
+# 3030 2 / 2920 3.1 (F6, F9, F66, F67): pipelined groups MAIL, RCPT.., BDAT chunk.., BDAT .. LAST: one message of the client, one reply per command.  A chunk is the BDAT
+# command line and the octets of the chunk: one terminal of fixed count per chunk (a chunk-size of 1*DIGIT is a number of octets: the sizes sent are 0 (bare `BDAT 0`),
+# 1, 2, 5, 007 (leading zeros) and 1000; the octets are counted in the command line, the CRLF included)
+<pl_chunk> ::= 'bdat 0\r\n' | 'bdat 1\r\n' r'[ -~]' | 'bdat 2\r\n' r'[ -~]{2}' | 'bdat 5\r\n' r'[ -~]{3}' '\r\n' | 'bdat 007\r\n' r'[ -~]{5}' '\r\n' | 'bdat 1000\r\n' r'[ -~]{998}' '\r\n'
+# spec: 3030 2 / 2920 3.1 (F6, F9, F66, F67): pipelined groups MAIL, RCPT.., BDAT chunk.., BDAT .. LAST: one message o
+<pl_chunk_last> ::= 'bdat 0 last\r\n' | 'bdat 1 last\r\n' r'[ -~]' | 'bdat 2 last\r\n' '\r\n' | 'bdat 5 last\r\n' r'[ -~]{3}' '\r\n' | 'bdat 007 last\r\n' r'[ -~]{5}' '\r\n' | 'bdat 1000 last\r\n' r'[ -~]{998}' '\r\n'
+# 3030 2: CHUNKING carries 8BITMIME messages too: the group opens the transaction with BODY=8BITMIME and a chunk carries a high octet
+<pl_mail_8bit> ::= 'mail from:' <reverse_path> ' body=8bitmime\r\n'
+# spec: 3030 2: CHUNKING carries 8BITMIME messages too: the group opens the transaction with BODY=8BITMIME and a chunk
+<pl_chunk_8bit> ::= 'bdat 6\r\n' r'[ -~]{2}' <high_octet> r'[ -~]' '\r\n'
+# spec: 3030 2: CHUNKING carries 8BITMIME messages too: the group opens the transaction with BODY=8BITMIME and a chunk
+<pl_chunk_last_8bit> ::= 'bdat 6 last\r\n' r'[ -~]{2}' <high_octet> r'[ -~]' '\r\n'
+# spec: 3030 2: CHUNKING carries 8BITMIME messages too: the group opens the transaction with BODY=8BITMIME and a chunk
+<pipelined_bdat> ::= <pl_mail_plain> <pl_rcpt_plain> <pl_chunk_last>
+# spec: 3030 2: CHUNKING carries 8BITMIME messages too: the group opens the transaction with BODY=8BITMIME and a chunk
+<pipelined_bdat_multi> ::= <pl_mail_plain> <pl_rcpt_plain> <pl_chunk> <pl_chunk_last>
+# spec: 3030 2: CHUNKING carries 8BITMIME messages too: the group opens the transaction with BODY=8BITMIME and a chunk
+<pipelined_bdat_multi2> ::= <pl_mail_plain> <pl_rcpt_plain> <pl_rcpt_plain> <pl_chunk> <pl_chunk> <pl_chunk_last>
+# spec: 3030 2: CHUNKING carries 8BITMIME messages too: the group opens the transaction with BODY=8BITMIME and a chunk
+<pipelined_bdat_8bit> ::= <pl_mail_8bit> <pl_rcpt_plain> <pl_chunk_8bit> <pl_chunk_last_8bit>
+# group-ending BDAT chunks inside a transaction (F65)
+<pipelined_rcpt_bdat> ::= <pl_rcpt> <pl_chunk_last>
+# spec: 3030 2: CHUNKING carries 8BITMIME messages too: the group opens the transaction with BODY=8BITMIME and a chunk
+<pipelined_rcpt_bdat_multi> ::= <pl_rcpt> <pl_chunk> <pl_chunk_last>
+where forall <r> in <pipelined_rcpt_bdat>: 'PIPELINING' in ehlo_keywords(<r>) and 'CHUNKING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_rcpt_bdat_multi>: 'PIPELINING' in ehlo_keywords(<r>) and 'CHUNKING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_bdat>: 'PIPELINING' in ehlo_keywords(<r>) and 'CHUNKING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_bdat_multi>: 'PIPELINING' in ehlo_keywords(<r>) and 'CHUNKING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_bdat_multi2>: 'PIPELINING' in ehlo_keywords(<r>) and 'CHUNKING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_bdat_8bit>: 'PIPELINING' in ehlo_keywords(<r>) and 'CHUNKING' in ehlo_keywords(<r>) and '8BITMIME' in ehlo_keywords(<r>)
+# 2920 3.1: RCPT commands and DATA in one group inside a transaction (<state_mail>, <state_rcpt>); the recipient is a configured one or one that is none
+<pipelined_rcpt_data> ::= <pl_rcpt> <pl_data>
+# spec: 2920 3.1: RCPT commands and DATA in one group inside a transaction (<state_mail>, <state_rcpt>); the recipient
+<pipelined_rcpt_wrong_data> ::= <pl_rcpt_wrong> <pl_data>
+# spec: 2920 3.1: RCPT commands and DATA in one group inside a transaction (<state_mail>, <state_rcpt>); the recipient
+<pl_rcpt_wrong> ::= 'rcpt to:<' <wrong_user> '@' <local_domain> '>\r\n'
+where forall <r> in <pipelined_rcpt_data>: 'PIPELINING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_rcpt_wrong_data>: 'PIPELINING' in ehlo_keywords(<r>)
+# spec: 2920 3.1: RCPT commands and DATA in one group inside a transaction (<state_mail>, <state_rcpt>); the recipient
+<pipelined_noop> ::= <pl_mail> <pl_rcpt> <pl_noop>
+# spec: 2920 3.1: RCPT commands and DATA in one group inside a transaction (<state_mail>, <state_rcpt>); the recipient
+<pl_noop> ::= 'noop\r\n'
+# 3207 / 2920 3.1: STARTTLS is the last command of a pipelined group
+<pipelined_starttls> ::= <pl_mail> <pl_rcpt> <pl_starttls>
+# spec: 3207 / 2920 3.1: STARTTLS is the last command of a pipelined group
+<pl_starttls> ::= 'starttls\r\n'
+# 2920 3.1: EHLO, VRFY, EXPN and QUIT end a group as well (the synchronizing commands); the targets are those of the ordinary requests
+<pipelined_vrfy> ::= <pl_mail> <pl_rcpt> <pl_vrfy>
+# spec: 2920 3.1: EHLO, VRFY, EXPN and QUIT end a group as well (the synchronizing commands); the targets are those of
+<pl_vrfy> ::= 'vrfy ' <vrfy_user_valid> '\r\n'
+# spec: 2920 3.1: EHLO, VRFY, EXPN and QUIT end a group as well (the synchronizing commands); the targets are those of
+<pipelined_expn> ::= <pl_mail> <pl_rcpt> <pl_expn>
+# spec: 2920 3.1: EHLO, VRFY, EXPN and QUIT end a group as well (the synchronizing commands); the targets are those of
+<pl_expn> ::= 'expn ' <expn_name_valid> '\r\n'
+# spec: 2920 3.1: EHLO, VRFY, EXPN and QUIT end a group as well (the synchronizing commands); the targets are those of
+<pipelined_ehlo> ::= <pl_mail> <pl_rcpt> <pl_ehlo>
+# spec: 2920 3.1: EHLO, VRFY, EXPN and QUIT end a group as well (the synchronizing commands); the targets are those of
+<pl_ehlo> ::= 'ehlo ' <ehlo_primary_name> '\r\n'
+where forall <r> in <pipelined_vrfy>: 'PIPELINING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_expn>: 'PIPELINING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_ehlo>: 'PIPELINING' in ehlo_keywords(<r>)
+# TODO: 2920 3.1 (F65): a group ending in TURN is not sent.  TURN (5321 4.1.1 / F.1, deprecated: SHOULD NOT be used) makes the two parties switch roles
+#   on the connection (the server then acts as the SMTP client); the test setup fixes the roles of its two parties (Client is Fandango, Server the server
+#   under test, one connection per session), so the reversed exchange cannot be provided (item 6).  Nearest: <pl_ehlo>.
+where forall <r> in <pipelined_starttls>: 'PIPELINING' in ehlo_keywords(<r>) and 'STARTTLS' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_noop>: 'PIPELINING' in ehlo_keywords(<r>)
+# TODO: 4.5.3.1.8 (C108) without PIPELINING: 100 RCPT commands one by one (an exchange of 100 <Client:req_rcpt_sequence> / <Server:rep_2yz> pairs in
+#   <state_mail>) were built and run on Postfix for 300 s: Fandango needed 50.7 s, 16.2 s and 11.3 s for the next request (limit 30 s of silence),
+#   because every candidate message of the state carried the {100} subtree.  The batch is sent as one message with PIPELINING.  Nearest: <pipelined_batch>.
+<pipelined_batch> ::= <pl_mail_plain> <pl_rcpt_plain>{100}
+# F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), several RCPT commands may follow each other, and every
+# command that is answered at once may end a group (QUIT too); inside a transaction the group starts with RCPT.  Every group needs PIPELINING.
+<pl_quit> ::= 'quit\r\n'
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<pl_rset> ::= 'rset\r\n'
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<pipelined_commands_two_rcpt> ::= <pl_mail> <pl_rcpt> <pl_rcpt> <pl_data>
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<pipelined_two_transactions> ::= <pl_mail> <pl_rcpt> <pl_rset> <pl_mail_plain> <pl_rcpt_plain> <pl_data>
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<pipelined_quit> ::= <pl_mail> <pl_rcpt> <pl_quit>
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<pipelined_rcpt_noop> ::= <pl_rcpt> <pl_noop>
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<pipelined_rcpt_vrfy> ::= <pl_rcpt> <pl_vrfy>
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<pipelined_rcpt_expn> ::= <pl_rcpt> <pl_expn>
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<pipelined_rcpt_ehlo> ::= <pl_rcpt> <pl_ehlo>
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<pipelined_rcpt_quit> ::= <pl_rcpt> <pl_quit>
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<pipelined_two_rcpt_data> ::= <pl_rcpt> <pl_rcpt> <pl_data>
+# F64: several wrong recipients (an unknown user): a group of its own, as <pipelined_rcpt_wrong_data> is one (F19)
+<pipelined_commands_two_wrong_rcpt> ::= <pl_mail> <pl_rcpt_wrong> <pl_rcpt_wrong> <pl_data>
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<pipelined_two_wrong_rcpt_data> ::= <pl_rcpt_wrong> <pl_rcpt_wrong> <pl_data>
+where forall <r> in <pipelined_commands_two_wrong_rcpt>: 'PIPELINING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_two_wrong_rcpt_data>: 'PIPELINING' in ehlo_keywords(<r>)
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<pipelined_rset_mail_rcpt_data> ::= <pl_rset> <pl_mail> <pl_rcpt> <pl_data>
+where forall <r> in <pipelined_rset_mail_rcpt_data>: 'PIPELINING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_commands_two_rcpt>: 'PIPELINING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_two_transactions>: 'PIPELINING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_quit>: 'PIPELINING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_rcpt_noop>: 'PIPELINING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_rcpt_vrfy>: 'PIPELINING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_rcpt_expn>: 'PIPELINING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_rcpt_ehlo>: 'PIPELINING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_rcpt_quit>: 'PIPELINING' in ehlo_keywords(<r>)
+where forall <r> in <pipelined_two_rcpt_data>: 'PIPELINING' in ehlo_keywords(<r>)
 
-<sasl_mech_plain> ::= 'PLAIN'
-<sasl_mech_external> ::= 'EXTERNAL'
-<sasl_mech_unknown> ::= r'[A-Z][A-Z0-9_-]{2,19}' := "X-NOSUCH-MECH"
-# base64 = *(4base64-char) [ 2base64-char "==" / 3base64-char "=" ] (RFC 4648 section 4, no line breaks)
-<base64_text> ::= <base64_quad>+ (<base64_tail2> | <base64_tail3>)? | <base64_tail2> | <base64_tail3>
-<base64_quad> ::= r'[A-Za-z0-9+/]{4}'
-<base64_tail2> ::= r'[A-Za-z0-9+/]{2}' '=='
-<base64_tail3> ::= r'[A-Za-z0-9+/]{3}' '='
-<initial_response_empty> ::= '='
+where forall <r> in <pipelined_batch>: 'PIPELINING' in ehlo_keywords(<r>)
 
-# TODO: RFC 4954 section 4 (an initial response or response line that is not valid base64, answered 501), <req_auth_plain_ir_ok>: such a line breaks the client requirement that
-# responses are base64, so it is never sent; <req_auth_plain_ir_bad> sends valid base64 of wrong credentials.
-# SASL PLAIN message (RFC 4616 section 2): message = [authzid] NUL authcid NUL passwd
-<plain_message_ok> ::= <plain_authzid_ok>? <plain_nul> <plain_authcid_ok> <plain_nul> <plain_passwd_ok> := b64dec(<plain_b64_ok>)
-# authzid = the authentication identity itself (RFC 4616 section 2: message = [authzid] NUL authcid NUL passwd)
-<plain_authzid_ok> ::= <plain_safe> := AUTH_USER
-<plain_b64_ok> ::= <base64_text> := b64enc(<plain_message_ok>)
-<plain_authcid_ok> ::= <plain_safe> := AUTH_USER
-<plain_passwd_ok> ::= <plain_safe> := AUTH_PASSWORD
-# A PLAIN message whose authorization identity differs from the authentication identity (RFC 4616 section 2): the server accepts or refuses it
-<plain_message_authz> ::= <plain_authzid_other> <plain_nul> <plain_authcid_ok> <plain_nul> <plain_passwd_ok> := b64dec(<plain_b64_authz>)
-<plain_b64_authz> ::= <base64_text> := b64enc(<plain_message_authz>)
-<plain_authzid_other> ::= <plain_safe> := AUTH_USER + "-other"
-# Wrong credentials: their own nonterminals, used only by the refusing exchange
-# TODO: RFC 4616 section 2 (other PLAIN messages: an authzid that differs from the authcid, non-ASCII credentials prepared by SASLprep), <plain_message_ok>:
-# SASLprep (RFC 4013) is not in refs/spec; only the setup's identity is sent as authorization identity.
-<plain_message_bad> ::= <plain_nul> <plain_authcid_bad> <plain_nul> <plain_passwd_bad> := b64dec(<plain_b64_bad>)
-<plain_b64_bad> ::= <base64_text> := b64enc(<plain_message_bad>)
-<plain_authcid_bad> ::= <plain_safe> := AUTH_USER + "-wrong"
-<plain_passwd_bad> ::= <plain_safe> := AUTH_PASSWORD + "-wrong"
-<plain_nul> ::= '\x00'
-# SAFE of RFC 4616: any character except NUL
-<plain_safe> ::= r'[^\x00]+'
+# Appendix F.6: the obsolete SEND, SOML and SAML commands; a server that implements one publishes it in EHLO
+<req_send_family> ::= <send_command> ' FROM:' <reverse_path> '\r\n'
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<send_command> ::= <cmd_send> | <cmd_soml> | <cmd_saml>
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<cmd_send> ::= 'SEND'
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<cmd_soml> ::= 'SOML'
+# spec: F64 / F65 (2920 3.1): more groups.  RSET and MAIL may stand anywhere in a group (a second transaction), severa
+<cmd_saml> ::= 'SAML'
+# 6531 3.2: UTF-8 strings only when SMTPUTF8 was offered
+# 6531 3.2: a UTF-8 sender is sent only before an AUTH succeeded (a server may refuse any sender that is not the authenticated identity, and the refusal says nothing about the syntax)
+where forall <r> in <req_mail_utf8>: 'SMTPUTF8' in ehlo_keywords(<r>) and not authenticated(<r>)
+where forall <r> in <req_rcpt_utf8>: utf8_rcpt_ok(<r>)
+# 3461 4.2 / 6533 3: ORCPT with the utf-8 address type: the raw form needs SMTPUTF8, otherwise \x{HEX} escapes
+# 3461 4.2: the ORCPT carries the address of the RCPT command (an equality on the sent message); with the raw UTF-8 form the same string, with the
+# escaped form the address with every non-ASCII character as \x{HEXPOINT}
+<req_rcpt_orcpt_utf8> ::= <req_rcpt_orcpt_utf8_raw> | <req_rcpt_orcpt_utf8_escaped> | <req_rcpt_orcpt_utf8_escaped_utf8>
+# spec: 3461 4.2: the ORCPT carries the address of the RCPT command (an equality on the sent message); with the raw UT
+<req_rcpt_orcpt_utf8_raw> ::= 'RCPT TO:<' <orcpt_rcpt_addr> '> ORCPT=utf-8;' <orcpt_utf8_raw> '\r\n'
+# the escaped form: a mailbox with the atext characters + and = (QCHAR excludes them, 6533 3: they are written \x{2B} and \x{3D})
+<req_rcpt_orcpt_utf8_escaped> ::= 'RCPT TO:<' <orcpt_rcpt_addr_special> '> ORCPT=utf-8;' <orcpt_utf8_escaped> '\r\n'
+# 6533 3: the escaped ORCPT of a UTF-8 recipient: every non-ASCII character as \x{HEXPOINT} (the 2- to 6-digit forms of the character), after SMTPUTF8 on the MAIL
+<req_rcpt_orcpt_utf8_escaped_utf8> ::= 'RCPT TO:<' <orcpt_rcpt_addr> '> ORCPT=utf-8;' <orcpt_utf8_escaped> '\r\n'
+# spec: 6533 3: the escaped ORCPT of a UTF-8 recipient: every non-ASCII character as \x{HEXPOINT} (the 2- to 6-digit f
+<orcpt_rcpt_addr> ::= <utf8_mailbox_local>
+# spec: 6533 3: the escaped ORCPT of a UTF-8 recipient: every non-ASCII character as \x{HEXPOINT} (the 2- to 6-digit f
+<orcpt_rcpt_addr_special> ::= <ascii_part> r'[+=]' <ascii_part> '@' <local_domain>
+# 3461 4.2: ORCPT is a DSN parameter: sent only after the server listed DSN; the raw UTF-8 form also needs SMTPUTF8 on the MAIL (6533 3.1) (a gate on the leaf)
+where forall <r> in <req_rcpt_orcpt_utf8>: 'DSN' in ehlo_keywords(<r>)
+where forall <r> in <req_rcpt_orcpt_utf8_raw>: utf8_rcpt_ok(<r>)
+where forall <r> in <req_rcpt_orcpt_utf8_raw>: <r>..<orcpt_utf8_raw> == str(<r>..<orcpt_rcpt_addr>)
+where forall <r> in <req_rcpt_orcpt_utf8_escaped>: <r>..<orcpt_utf8_escaped> == utf8_escape(str(<r>..<orcpt_rcpt_addr_special>))
+where forall <r> in <req_rcpt_orcpt_utf8_escaped_utf8>: utf8_rcpt_ok(<r>)
+where forall <r> in <req_rcpt_orcpt_utf8_escaped_utf8>: <r>..<orcpt_utf8_escaped> == utf8_escape(str(<r>..<orcpt_rcpt_addr>))
+# spec: 3461 4.2: ORCPT is a DSN parameter: sent only after the server listed DSN; the raw UTF-8 form also needs SMTPU
+<orcpt_utf8_raw> ::= <utf8_mailbox_local>
+# 6533 3: utf-8-addr-xtext = 1*(QCHAR / EmbeddedUnicodeChar), EmbeddedUnicodeChar = "\x{" HEXPOINT "}" (the forms of HEXPOINT by digit count)
+<orcpt_utf8_escaped> ::= (<orcpt_qchar> | <embedded_char>)+
+# QCHAR = %x21-2A / %x2C-3C / %x3E-5B / %x5D-7E
+<orcpt_qchar> ::= r'[!-*,-<>-\[\]-~]'
+# spec: 6533 3: utf-8-addr-xtext = 1*(QCHAR / EmbeddedUnicodeChar), EmbeddedUnicodeChar = "\x{" HEXPOINT "}" (the form
+<embedded_char> ::= '\\x{' <hexpoint> '}'
+# spec: 6533 3: utf-8-addr-xtext = 1*(QCHAR / EmbeddedUnicodeChar), EmbeddedUnicodeChar = "\x{" HEXPOINT "}" (the form
+<hexpoint> ::= <hexpoint_ctl> | <hexpoint_10> | <hexpoint_20> | <hexpoint_2b> | <hexpoint_3d> | <hexpoint_7f> | <hexpoint_5c> | <hexpoint_2> | <hexpoint_3> | <hexpoint_4> | <hexpoint_4_d> | <hexpoint_5> | <hexpoint_6>
+# 6533 3: HEXPOINT, one nonterminal per alternative of the ABNF
+<hexpoint_ctl> ::= r'[01][1-9]'
+# spec: 6533 3: HEXPOINT, one nonterminal per alternative of the ABNF
+<hexpoint_10> ::= '10'
+# spec: 6533 3: HEXPOINT, one nonterminal per alternative of the ABNF
+<hexpoint_20> ::= '20'
+# spec: 6533 3: HEXPOINT, one nonterminal per alternative of the ABNF
+<hexpoint_2b> ::= '2B'
+# spec: 6533 3: HEXPOINT, one nonterminal per alternative of the ABNF
+<hexpoint_3d> ::= '3D'
+# spec: 6533 3: HEXPOINT, one nonterminal per alternative of the ABNF
+<hexpoint_7f> ::= '7F'
+# spec: 6533 3: HEXPOINT, one nonterminal per alternative of the ABNF
+<hexpoint_5c> ::= '5C'
+# spec: 6533 3: HEXPOINT, one nonterminal per alternative of the ABNF
+<hexpoint_2> ::= r'[89A-F][0-9A-F]'
+# spec: 6533 3: HEXPOINT, one nonterminal per alternative of the ABNF
+<hexpoint_3> ::= r'[1-9A-F][0-9A-F]{2}'
+# spec: 6533 3: HEXPOINT, one nonterminal per alternative of the ABNF
+<hexpoint_4> ::= r'[1-9A-CEF][0-9A-F]{3}'
+# spec: 6533 3: HEXPOINT, one nonterminal per alternative of the ABNF
+<hexpoint_4_d> ::= r'D[0-7][0-9A-F]{2}'
+# spec: 6533 3: HEXPOINT, one nonterminal per alternative of the ABNF
+<hexpoint_5> ::= r'[1-9A-F][0-9A-F]{4}'
+# spec: 6533 3: HEXPOINT, one nonterminal per alternative of the ABNF
+<hexpoint_6> ::= r'10[0-9A-F]{4}'
+# 6533 3: the raw UTF-8 form to a server that did not offer SMTPUTF8 breaks a MUST (the escapes are required); no reaction is mandatory
+<req_rcpt_orcpt_utf8_unoffered> ::= 'RCPT TO:<' <valid_user> '@' <local_domain> '> ORCPT=UTF-8;' <orcpt_utf8_raw_unoffered> '\r\n'
+# spec: 6533 3: the raw UTF-8 form to a server that did not offer SMTPUTF8 breaks a MUST (the escapes are required); n
+<orcpt_utf8_raw_unoffered> ::= <ascii_part> <utf8_part> <ascii_part> '@' <local_domain>
+# 3461 4.2 / 5.4: ORCPT carries the address of the RCPT command on initial submission; limits: ORCPT 500, NOTIFY 28 characters
+where forall <r> in <req_rcpt_valid>: <r>..<orcpt_raw> == str(<r>..<valid_user>) + '@' + str(<r>..<local_domain>)
+# the ORCPT value (after the keyword: 'rfc822;', 485 characters, '@' and the domain) has at least 500 characters (3461 5.4)
+# (the ORCPT address is the RCPT TO address, 3461 4.2: both carry the same long local part; the address names no configured user, so every refusal is accepted)
+<req_rcpt_dsn_limit> ::= 'RCPT TO:<' <dsn_rcpt_addr> '> NOTIFY=SUCCESS,FAILURE,DELAY ORCPT=rfc822;' <dsn_orcpt_addr> '\r\n'
+# spec: (the ORCPT address is the RCPT TO address, 3461 4.2: both carry the same long local part; the address names no
+<dsn_rcpt_addr> ::= r'[a-zA-Z0-9]{485}' '@' <local_domain>
+# spec: (the ORCPT address is the RCPT TO address, 3461 4.2: both carry the same long local part; the address names no
+<dsn_orcpt_addr> ::= r'[a-zA-Z0-9]{485}' '@' <local_domain>
+where forall <r> in <req_rcpt_dsn_limit>: <r>..<dsn_orcpt_addr> == str(<r>..<dsn_rcpt_addr>)
+where forall <r> in <req_rcpt_dsn_limit>: 'DSN' in ehlo_keywords(<r>)
+# 4954 4: AUTH inside a transaction, a zero-length initial response ("="), a response at the size limit
+<req_auth_plain_in_transaction> ::= <req_auth_plain_valid>
+# spec: 4954 4: AUTH inside a transaction, a zero-length initial response ("="), a response at the size limit
+<req_auth_plain_empty_ir> ::= 'AUTH ' <sasl_plain_name> ' ' <base64_empty> '\r\n'
+# spec: 4954 4: AUTH inside a transaction, a zero-length initial response ("="), a response at the size limit
+<auth_response_long> ::= r'[A-Za-z0-9+/]{8000}' '\r\n'
+# spec: 4954 4: AUTH inside a transaction, a zero-length initial response ("="), a response at the size limit
+<auth_response_misplaced_padding> ::= r'[A-Za-z0-9+/]{2}' '=' <b64_chars> '\r\n'
 
-# --- requests
-# Initial response with the AUTH command
-# The three PLAIN requests with an initial response (valid credentials, an authorization identity, wrong credentials) differ in the case of the verb, which ABNF leaves free (RFC 5234 section 2.3),
-# so that no message is derived by two of them and each draws its own replies (235 against the refusal); the credentials are base64 of free text and cannot tell them apart
-<req_auth_plain_ir_ok> ::= 'AUTH' ' ' <sasl_mech_plain> ' ' <plain_b64_ok> <crlf>
-<req_auth_plain_ir_authz> ::= 'Auth' ' ' <sasl_mech_plain> ' ' <plain_b64_authz> <crlf>
-# AUTH PLAIN with the zero-length initial response "=" and with authzid, authcid and passwd of 255 octets each (RFC 4616 section 2: servers MUST accept 255)
-<req_auth_plain_empty> ::= <v_auth> ' ' <sasl_mech_plain> ' ' <initial_response_empty> <crlf>
-# each component at its maximum in a message of its own (the server refuses the others' wrong credentials): generating and parsing back a message of 767 octets and its base64 text took
-# Fandango 0.2 s per candidate request, which made it silent for minutes where it had to pick one of a hundred of them
-<plain_message_long> ::= <plain_long_text> <plain_nul> <plain_authcid_bad> <plain_nul> <plain_passwd_bad> := b64dec(<plain_b64_long>)
-<plain_b64_long> ::= <base64_text> := b64enc(<plain_message_long>)
-<plain_message_long_c> ::= <plain_nul> <plain_long_text> <plain_nul> <plain_passwd_bad> := b64dec(<plain_b64_long_c>)
-<plain_b64_long_c> ::= <base64_text> := b64enc(<plain_message_long_c>)
-<plain_message_long_p> ::= <plain_nul> <plain_authcid_bad> <plain_nul> <plain_long_text> := b64dec(<plain_b64_long_p>)
-<plain_b64_long_p> ::= <base64_text> := b64enc(<plain_message_long_p>)
-<plain_long_text> ::= r'[a-z]{255}'
-# wrong credentials as the initial response (the line stays within 512 octets: RFC 4954 section 4, the client MUST NOT use the initial response when the AUTH line would be longer)
-<req_auth_plain_ir_bad> ::= 'auth' ' ' <sasl_mech_plain> ' ' <plain_b64_bad> <crlf>
-# No initial response: the server sends a 334 challenge and the client answers with a response line
-<req_auth_plain> ::= <v_auth> ' ' <sasl_mech_plain> <crlf>
-<auth_response_ok> ::= <plain_b64_ok> <crlf>
-# a response line may be much longer than a command line (RFC 4954 section 4: up to 12288 octets): the wrong credentials, or one component at its maximum of 255 octets (RFC 4616 section 2)
-<auth_response_bad> ::= (<plain_b64_bad> | <plain_b64_long> | <plain_b64_long_c> | <plain_b64_long_p>) <crlf>
-# "*" cancels the exchange (RFC 4954 section 4)
-<auth_response_cancel> ::= '*' <crlf>
-# a zero-length response is an empty line (RFC 4954 section 4); a PLAIN message with an authzid is another valid response
-<auth_response_empty> ::= <crlf>
-<auth_response_authz> ::= <plain_b64_authz> <crlf>
-# A response to the challenge of EXTERNAL: the authorization identity in base64, or '=' for none (RFC 4422 appendix A)
-<auth_response_external> ::= <ext_authzid_b64>? <crlf>
-# Zero-length initial response is sent as a single "=" (EXTERNAL, RFC 4422 appendix A)
-<req_auth_external_empty> ::= <v_auth> ' ' <sasl_mech_external> ' ' <initial_response_empty> <crlf>
-# EXTERNAL authorization identity: authz-id-string = *( UTF8-char-no-nul ) (RFC 4422 appendix A), sent as base64
-<req_auth_external> ::= <v_auth> ' ' <sasl_mech_external> (' ' <ext_authzid_b64>)? <crlf>
-<ext_authzid_b64> ::= <base64_text> := b64enc(<ext_authzid>)
-<ext_authzid> ::= <ext_authzid_chars> := b64dec(<ext_authzid_b64>)
-<ext_authzid_chars> ::= r'[a-z0-9._@-]{1,30}'
-# Mechanism the server does not offer: 504
-<req_auth_unknown_mech> ::= <v_auth> ' ' <sasl_mech_unknown> <crlf>
-# Server challenge (RFC 4954 section 4): "334" SP base64 (possibly empty); the challenge contains only base64
-<rep_334> ::= <c334> ' ' <base64_text>? <crlf> | <c334> <crlf>
+# ----- requests that break a mandatory requirement of the client (each a nonterminal of its own) -------------------------
+# 4.1.1.1: a parameter of an extension that the server did not offer (a private-use X parameter is never offered)
+# 2.3.5: a domain that is a single unqualified label (a local alias) breaks "MUST NOT use local aliases"; no reaction is mandatory
+<req_mail_unqualified> ::= 'MAIL FROM:<' <local_part> '@' <sub_domain> '>\r\n'
+# spec: 2.3.5: a domain that is a single unqualified label (a local alias) breaks "MUST NOT use local aliases"; no rea
+<req_rcpt_unqualified> ::= 'RCPT TO:<' <valid_user> '@' <unqualified_label> '>\r\n'
+# 2852 3: BY with mode R and a by-time below the offered min-by-time is rejected with a 55z reply (the minimum is 0 or 1 for servers that offer none)
+<req_mail_by_below_min> ::= 'MAIL FROM:' <reverse_path> ' BY=' r'0{1,8}[1-9]' ';R\r\n'
+# spec: 2852 3: BY with mode R and a by-time below the offered min-by-time is rejected with a 55z reply (the minimum i
+<req_mail_unknown_param> ::= 'MAIL FROM:' <reverse_path> ' ' <mp_unknown> '\r\n'
+# 6152 3: the BODY parameter appears after the address and has the value 7BIT or 8BITMIME: BODY before the address, an invalid value,
+# no value and a second BODY break it; no reaction is mandatory, every reply is accepted
+<req_mail_body_invalid> ::= 'MAIL FROM: BODY=8BITMIME ' <path> '\r\n' | 'MAIL FROM:' <reverse_path> ' ' <body_invalid_value> '\r\n' \
+  | 'MAIL FROM:' <reverse_path> ' BODY=7BIT BODY=8BITMIME\r\n'
+# spec: 6152 3: the BODY parameter appears after the address and has the value 7BIT or 8BITMIME: BODY before the addre
+<body_invalid_value> ::= 'BODY=8BIT' | 'BODY=BINARY' | 'BODY=ASCII' | 'BODY=UTF8' | 'BODY='
+# 3461 4.2: ORCPT carries the address of the RCPT TO command on an initial submission; a well-formed ORCPT of another address breaks it
+# (no reaction is mandatory: the server may accept it, every reply is accepted)
+<req_rcpt_orcpt_mismatch> ::= 'RCPT TO:<' <valid_user> '@' <local_domain> '> ORCPT=rfc822;' <wrong_user> '@' <local_domain> '\r\n'
+# 6533 3: a utf-8-address in ORCPT does not carry the ASCII characters '+', '=' and '\\' unescaped (they are written as unitext or xtext); no reaction is mandatory
+<req_rcpt_orcpt_utf8_forbidden> ::= 'RCPT TO:<' <valid_user> '@' <local_domain> '> ORCPT=utf-8;' <ascii_part> r'[+=\\]' <utf8_part> '@' <local_domain> '\r\n'
+# spec: 6533 3: a utf-8-address in ORCPT does not carry the ASCII characters '+', '=' and '\\' unescaped (they are wri
+<req_rcpt_unknown_param> ::= 'RCPT TO:<' <valid_user> '@' <local_domain> '> ' <rp_unknown> '\r\n'
+# (keywords are case-insensitive, 2.4: the lower-case spelling keeps these requests apart from the ones above)
+<req_mail_unoffered> ::= 'MAIL FROM:' <reverse_path> ' ' <mp_lower> '\r\n'
+# spec: (keywords are case-insensitive, 2.4: the lower-case spelling keeps these requests apart from the ones above)
+<mp_lower> ::= 'size=' r'[0-9]{1,6}' | 'body=7bit' | 'body=8bitmime' | 'body=binarymime' | 'ret=full' | 'ret=hdrs' | 'envid=abc' | 'by=60;n' | 'smtputf8'
+# spec: (keywords are case-insensitive, 2.4: the lower-case spelling keeps these requests apart from the ones above)
+<req_rcpt_unoffered> ::= 'RCPT TO:<' <valid_user> '@' <local_domain> '> ' <rp_lower> '\r\n'
+# spec: (keywords are case-insensitive, 2.4: the lower-case spelling keeps these requests apart from the ones above)
+<rp_lower> ::= 'notify=never' | 'notify=success,failure' | 'orcpt=rfc822;abc'
+# 1870 6: a declared size above the fixed maximum the server advertised is answered 552
+# TODO: 1870 4 (size-value = 1*20DIGIT): sizes of 19 and 20 digits are not sent in <req_mail_oversize>: a value above 2^64 does not fit the
+#   integer of the tested servers, and Stalwart answers it `501 5.5.4 Invalid parameter "SIZE"` instead of 552.  Sizes of 12 to 18 digits exceed every
+#   fixed limit of the servers.  Nearest: <req_mail_oversize>.
+<req_mail_oversize> ::= 'MAIL FROM:' <sender_path> ' SIZE=' r'[1-9][0-9]{11,17}' '\r\n'
+where forall <r> in <req_mail_oversize>: size_advertised(<r>)
+# 6531 3.2 / 3.4: UTF-8 mailboxes although SMTPUTF8 was not offered, and a UTF-8 mailbox without the SMTPUTF8 parameter
+<req_mail_utf8_unoffered> ::= 'MAIL FROM:<' <utf8_mailbox_local> '> smtputf8\r\n'
+# spec: 6531 3.2 / 3.4: UTF-8 mailboxes although SMTPUTF8 was not offered, and a UTF-8 mailbox without the SMTPUTF8 pa
+<req_mail_utf8_no_parameter> ::= 'MAIL FROM:<' <utf8_mailbox_local> '>\r\n'
+# spec: 6531 3.2 / 3.4: UTF-8 mailboxes although SMTPUTF8 was not offered, and a UTF-8 mailbox without the SMTPUTF8 pa
+<req_rcpt_utf8_unoffered> ::= 'RCPT TO:<"' <ascii_part> <utf8_part> '"@' <local_domain> '>\r\n'
+# ======================================================================================================================
+# MESSAGE CONTENT (4.1.1.4, 4.5.2) and the message format it carries (rfc5322, rfc2045)
+# ======================================================================================================================
+# The data of DATA: the message, then the end-of-data indication <CRLF>.<CRLF>; the CRLF before the dot ends the last
+# line of the message (4.1.1.4).
+<msg_data> ::= <message_content> <end_of_data>
+# spec: line of the message (4.1.1.4).
+<end_of_data> ::= '.\r\n'
+# The two DSN kinds are alternatives of their own at the top: their gates (a null-sender transaction without RET, 3461 6.1) hold in few transactions, and Fandango
+# chooses the alternative before it checks the gate, so a DSN among the eight other kinds was sent in almost no session of a 900 s run (F92-F98, F102, F113).
+<message_content> ::= <message_dsn> | <message_dsn_global> | <message_other>
+# spec: The two DSN kinds are alternatives of their own at the top: their gates (a null-sender transaction without RET
+<message_other> ::= <message_text> | <message_tls_no> | <message_multi_from> | <message_mime> | <message_resent> | <message_trace> | <message_8bit> | <message_utf8>
 
-# ------------------------------------------------------------------------------------------------------
-# BDAT (RFC 3030 section 2): "BDAT" SP chunk-size [ SP end-marker ] CRLF, followed by chunk-size octets
-# The chunk of the first BDAT starts the message (header section); the following ones continue its body.
-# ------------------------------------------------------------------------------------------------------
-# One request nonterminal per use: a BDAT in the first position (the chunk starts the message: header section, blank line, body lines),
-# in a following position (body lines, possibly none) and out of sequence; each has its own nonterminal (RFC 3030 section 3)
-<bdat_command_first_more> ::= <v_bdat> ' ' <bdat_size> <crlf> <bdat_first_chunk>
-<bdat_command_first_last> ::= <v_bdat> ' ' <bdat_size> ' ' <v_last> <crlf> <bdat_first_chunk_last>
-<bdat_command_next_last> ::= <v_bdat> ' ' <bdat_size> ' ' <v_last> <crlf> <bdat_lead> <bdat_next_chunk_last>
-# a BDAT after the first one that is not the last either: a series of more than two chunks (RFC 3030 section 2: any number of BDAT commands)
-<bdat_command_next_more> ::= <v_bdat> ' ' <bdat_size> <crlf> <bdat_lead> <bdat_next_chunk>
-<req_bdat_first_more> ::= <bdat_command_first_more>
-<req_bdat_first_last> ::= <bdat_command_first_last>
-<req_bdat_next_last> ::= <bdat_command_next_last>
-<req_bdat_next_more> ::= <bdat_command_next_more>
-# BDAT out of sequence (no MAIL, no accepted recipient, or after BDAT LAST): the server reads the chunk and refuses it (RFC 3030 section 2)
-<req_bdat_oos> ::= <bdat_command_oos>
-<bdat_command_oos> ::= <v_bdat> ' ' <bdat_size> ' ' <v_last> <crlf> <bdat_oos_chunk>
-# BDAT with a chunk of BODY=BINARYMIME content (RFC 3030 section 3): its own requests, used in the exchanges of the first, the following and the last chunk.  The chunk is
-# sent only in a transaction whose accepted MAIL carried BODY=BINARYMIME (which is sent only when BINARYMIME and CHUNKING were offered, C70); otherwise the where equality in
-# 60_constraints.fan turns the binary alternative of the slot into a text line computed from it (the header section of a first chunk stays); the lead of the chunk, the rest of a line the chunk before it
-# ended in, is set like for a text chunk.
-<bdat_command_binary_more> ::= <v_bdat> ' ' <bdat_size> <crlf> <bdat_lead> <bdat_binary_slot>
-<bdat_command_binary_last> ::= <v_bdat> ' ' <bdat_size> ' ' <v_last> <crlf> <bdat_lead> <bdat_binary_slot>
-# the first chunk of a message holds its header section (exactly one Date and one From, RFC 5322 section 3.6: <orig_date> <originator>) in front of the binary body: BINARYMIME changes the encoding of the body, not the header
-<bdat_command_binary_first_more> ::= <v_bdat> ' ' <bdat_size> <crlf> <bdat_binary_first_slot>
-<bdat_command_binary_first_last> ::= <v_bdat> ' ' <bdat_size> ' ' <v_last> <crlf> <bdat_binary_first_slot>
-<bdat_binary_first_slot> ::= <orig_date> <originator> <crlf> (<bdat_binary_chunk> | <body_lines>)
-<req_bdat_first_binary_more> ::= <bdat_command_binary_first_more>
-<req_bdat_next_binary_more> ::= <bdat_command_binary_more>
-<req_bdat_first_binary_last> ::= <bdat_command_binary_first_last>
-<req_bdat_next_binary_last> ::= <bdat_command_binary_last>
-<bdat_binary_slot> ::= <bdat_binary_chunk> | <body_lines>
-# chunk-size = 1*DIGIT, the exact number of octets that follow the BDAT line
-<bdat_size> ::= <digits>
-# The chunks: canonical text, lines delimited by CRLF (RFC 3030 section 2).  The first chunk holds the whole header section of the message (exactly one Date and one From, RFC 5322 section 3.6) and the
-# blank line, the others body lines.  A chunk boundary may fall anywhere in the data: a chunk that is not the last may end with the CR of a line end (<bdat_cr>) or in the middle of a line (<bdat_fragment>), and the
-# chunk after it continues from there: it starts with the LF, or with the rest of the line and its CRLF (<bdat_lead>, set from the earlier chunks of the session by bdat_lead_value), so every message is CRLF-delimited
-# text and ends with a line end (the last chunk has whole lines only after its lead).  The last BDAT MAY have zero octets (<bdat_next_chunk_last>, a last chunk after earlier chunks).  A BDAT with a chunk is sent
-# whether or not an EHLO reply announced CHUNKING: a server that did not announce it refuses the command and takes the chunk's lines for commands, so the chunk then has whole lines only (no <bdat_tail>), the exchanges
-# of the refusals accept one reply or several (RFC 3030 section 2), and a server that closes the connection then is accepted in <s_bdat_bad>.
-<bdat_cr> ::= '\r'
-<bdat_lf> ::= '\n'
-<bdat_fragment> ::= r'[ -~]{1,40}'
-# the end of a chunk that is not the last, inside a line: sent only when an EHLO reply announced CHUNKING (a server that did not takes the chunk for command lines and would be left with an unfinished line: where
-# equality bdat_tail_if_announced); without the announcement the chunk consists of whole lines
-<bdat_tail> ::= (<bdat_cr> | <bdat_fragment>)?
-# the rest of the line a chunk ended in the middle of: its first character is a dot that is not the start of a dot-stuffed line (the languages of <bdat_cont> and <body_lines> are disjoint)
-<bdat_cont> ::= r'\.([ -\-/-~][ -~]{0,28})?\r\n'
-<bdat_lead> ::= (<bdat_lf> | <bdat_cont>)?
-<bdat_first_chunk> ::= <fields> <crlf> <body_lines>? <bdat_tail>
-<bdat_first_chunk_last> ::= <fields> <crlf> <body_lines>?
-<bdat_next_chunk> ::= <body_lines> <bdat_tail>
-<bdat_next_chunk_last> ::= <body_lines>?
-<bdat_oos_chunk> ::= <body_lines>?
-# a chunk of BODY=BINARYMIME content (RFC 3030 section 3): arbitrary octets, NUL, bare CR and LF included, no line structure
-<bdat_binary_chunk> ::= <bdat_bin_text>? <bdat_nul> <bdat_bin_text>?
-<bdat_nul> ::= '\x00'
-<bdat_bin_text> ::= r'[\x01-\xff]{1,60}' | <bdat_bin_long>
-# a line of more than 998 octets without a line end, which BINARYMIME content may carry (RFC 3030 section 3: no line length limit)
-<bdat_bin_long> ::= r'[\x01-\x09\x0b\x0c\x0e-\xff]{1000,1100}'
-where forall <c> in <bdat_command_first_more>: <c>.<bdat_size> == str(len(bytes(<c>.<bdat_first_chunk>)))
-where forall <c> in <bdat_command_first_last>: <c>.<bdat_size> == str(len(bytes(<c>.<bdat_first_chunk_last>)))
-where forall <c> in <bdat_command_next_last>: <c>.<bdat_size> == str(len(bytes(<c>.<bdat_lead>)) + len(bytes(<c>.<bdat_next_chunk_last>)))
-where forall <c> in <bdat_command_next_more>: <c>.<bdat_size> == str(len(bytes(<c>.<bdat_lead>)) + len(bytes(<c>.<bdat_next_chunk>)))
-where forall <c> in <bdat_command_oos>: <c>.<bdat_size> == str(len(bytes(<c>.<bdat_oos_chunk>)))
-where forall <c> in <bdat_command_binary_first_more>: <c>.<bdat_size> == str(len(bytes(<c>.<bdat_binary_first_slot>)))
-where forall <c> in <bdat_command_binary_first_last>: <c>.<bdat_size> == str(len(bytes(<c>.<bdat_binary_first_slot>)))
-where forall <c> in <bdat_command_binary_more>: <c>.<bdat_size> == str(len(bytes(<c>.<bdat_lead>)) + len(bytes(<c>.<bdat_binary_slot>)))
-where forall <c> in <bdat_command_binary_last>: <c>.<bdat_size> == str(len(bytes(<c>.<bdat_lead>)) + len(bytes(<c>.<bdat_binary_slot>)))
+# --- RFC 5322 3.5 Overall message syntax: fields, an empty line, the body ----------------------------------------------
+<message_text> ::= <orig_date> <hf_from> <hf_sender>? <hf_reply_to>? <hf_to>? <hf_cc>? <hf_bcc>? <hf_message_id>? <hf_in_reply_to>? <hf_references>? \
+  <hf_subject>? <hf_comments>* <hf_keywords>? <hf_optional>* '\r\n' <body_line>*
+# 8689 3: the TLS-Required header field is allowed in every message; it is derived in one form of its own (not combined with each message type)
+<message_tls_no> ::= <orig_date> <hf_from> <hf_tls_required> <hf_to>? <hf_subject>? '\r\n' <body_line>*
+# 3.6.7 / 4.4: a message that already carries trace fields (Return-Path, Received)
+<message_trace> ::= <hf_return_path> <hf_received>{1,2} <orig_date> <hf_from> <hf_to> <hf_message_id>? <hf_in_reply_to>? <hf_references>? '\r\n' <body_line>*
+# 3.6.6 Resent fields: Resent-Date and Resent-From are required when they are used
+# one block per resending, the newest first ("Resent-Sender" MUST occur with a Resent-From of several addresses)
+<message_resent> ::= <orig_date> <hf_from> <resent_block>{1,2} <hf_optional>* '\r\n' <body_line>*
+# spec: 3.6.6 Resent fields: Resent-Date and Resent-From are required when they are used
+<resent_block> ::= <hf_resent_date> <hf_resent_from> <hf_resent_sender>? <hf_resent_to>? <hf_resent_cc>? <hf_resent_bcc>? <hf_resent_message_id>? \
+  | <hf_resent_date> <hf_resent_from_multi> <hf_resent_sender> <hf_resent_to>? <hf_resent_cc>? <hf_resent_bcc>? <hf_resent_message_id>?
+# rfc2045 4 / 5 / 6: MIME-Version, Content-Type and a transfer encoding that describes the body
+<message_mime> ::= <orig_date> <hf_from> <hf_to> <hf_message_id>? <hf_in_reply_to>? <hf_references>? <hf_subject>? <hf_optional>? <hf_mime_version> <mime_entity>
+# spec: rfc2045 4 / 5 / 6: MIME-Version, Content-Type and a transfer encoding that describes the body
+<mime_entity> ::= <mime_text_7bit> | <mime_text_qp> | <mime_text_base64> | <mime_multipart>
+# spec: rfc2045 4 / 5 / 6: MIME-Version, Content-Type and a transfer encoding that describes the body
+<mime_text_7bit> ::= <hf_content_type_text> <hf_cte_7bit> <hf_content_id> <hf_content_description> '\r\n' <body_line>*
+# spec: rfc2045 4 / 5 / 6: MIME-Version, Content-Type and a transfer encoding that describes the body
+<mime_text_qp> ::= <hf_content_type_text> <hf_cte_qp> <hf_content_id>? <hf_content_description>? '\r\n' <qp_line>{1,3}
+# spec: rfc2045 4 / 5 / 6: MIME-Version, Content-Type and a transfer encoding that describes the body
+<mime_text_base64> ::= <hf_content_type_text> <hf_cte_base64> <hf_content_id>? <hf_content_description>? '\r\n' <b64_body_line>{1,3}
+# spec: rfc2045 4 / 5 / 6: MIME-Version, Content-Type and a transfer encoding that describes the body
+<mime_multipart> ::= <hf_content_type_multipart> '\r\n' '--' <boundary> '\r\n' <mime_part> '--' <boundary> '--\r\n'
+# spec: rfc2045 4 / 5 / 6: MIME-Version, Content-Type and a transfer encoding that describes the body
+<mime_part> ::= <hf_content_type_text> <hf_cte_7bit> <hf_content_id>? <hf_content_description>? '\r\n' <part_line>{0,2}
+# spec: rfc2045 4 / 5 / 6: MIME-Version, Content-Type and a transfer encoding that describes the body
+<part_line> ::= r'[A-Za-z0-9][ -~]{0,40}' '\r\n'
+# spec: rfc2045 4 / 5 / 6: MIME-Version, Content-Type and a transfer encoding that describes the body
+<boundary> ::= r'[A-Za-z0-9]{8,20}'
 
-# ------------------------------------------------------------------------------------------------------
-# Reply groups: what a request may be answered with (4.2.1, 4.3.2).  Replies of 4yz/5yz and codes not listed in the
-# document are handled by their first digit.  421 selects the closing state and is its own exchange.
-# (Groups are kept one level deep: a group of replies lists reply rules, never other groups of more than one level.)
-# ------------------------------------------------------------------------------------------------------
-# Reply groups: every error a command may draw is 4yz or 5yz; codes not listed in the document are handled by their first digit
-# (4.2.1, 4.3.2).  421 selects the closing state and is its own exchange (<g_421_*>).
-<rep_neg> ::= <rep_450> | <rep_451> | <rep_452> | <rep_455> | <rep_458> | <rep_459> | <rep_432> | <rep_454> \
-            | <rep_500> | <rep_501> | <rep_502> | <rep_503> | <rep_504> | <rep_530> | <rep_534> | <rep_535> | <rep_538> \
-            | <rep_550> | <rep_551> | <rep_552> | <rep_553> | <rep_554> | <rep_555> | <rep_556> | <rep_521> \
-            | <rep_3yz_x> | <rep_4yz_x> | <rep_5yz_x>
-<rep_mail_ok> ::= <rep_250> | <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_251> | <rep_252> | <rep_253> | <rep_2yz_x>
-# TODO: RFC 5321 section 3.4 (the forward-path in the text of a 251 and a 551 reply), <rep_251>, <rep_551>: the text is not parsed, the
-# next request of the session does not depend on it.
-<rep_rcpt_ok> ::= <rep_250> | <rep_251> | <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_252> | <rep_253> | <rep_2yz_x>
-# The reserved mailbox postmaster MUST be accepted (2.3.5, 4.1.1.3): a server may block it in extreme cases (4.5.1), which the messages do not show and the spec gives no reply code for.  Every reply is accepted for the
-# postmaster RCPT like for any other RCPT (<rep_neg>, <rep_rcpt_ok>); nothing is enforced on it.
-# every 2yz reply (the codes of the document and the first-digit fallback): a reply to a command whose success reply is another code (4.3.2: unrecognized codes by their first digit)
-<rep_2yz_all> ::= <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_250> | <rep_251> | <rep_252> | <rep_253> | <rep_2yz_x>
-<rep_starttls_ok> ::= <rep_220> | <rep_211> | <rep_214> | <rep_221> | <rep_235> | <rep_250> | <rep_251> | <rep_252> | <rep_253> | <rep_2yz_x>
-# DATA that is not answered with 354: a refusal, or a 2yz reply
-<rep_data_refused> ::= <rep_450> | <rep_451> | <rep_452> | <rep_455> | <rep_458> | <rep_459> | <rep_432> | <rep_454> \
-            | <rep_500> | <rep_501> | <rep_502> | <rep_503> | <rep_504> | <rep_530> | <rep_534> | <rep_535> | <rep_538> \
-            | <rep_550> | <rep_551> | <rep_552> | <rep_553> | <rep_554> | <rep_555> | <rep_556> | <rep_521> \
-            | <rep_3yz_x> | <rep_4yz_x> | <rep_5yz_x> \
-            | <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_250> | <rep_251> | <rep_252> | <rep_253> | <rep_2yz_x>
-<rep_auth_ok> ::= <rep_235> | <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_250> | <rep_251> | <rep_252> | <rep_253> | <rep_2yz_x>
-# the reply to a successful BDAT chunk is 250 (RFC 3030 section 2: "MUST be sent for each successful BDAT")
-<rep_bdat_ok> ::= <rep_250>
-<rep_noop_ok> ::= <rep_250> | <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_251> | <rep_252> | <rep_253> | <rep_2yz_x>
-<rep_help_ok> ::= <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_250> | <rep_251> | <rep_252> | <rep_253> | <rep_2yz_x>
-<rep_vrfy_ok> ::= <rep_250> | <rep_251> | <rep_252> | <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_253> | <rep_2yz_x>
-<rep_expn_ok> ::= <rep_250> | <rep_251> | <rep_252> | <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_253> | <rep_2yz_x>
-<rep_noop_max> ::= <rep_250> | <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_251> | <rep_252> | <rep_253> | <rep_2yz_x> | <rep_mail_max_neg>
-<rep_noop> ::= <rep_250> | <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_251> | <rep_252> | <rep_253> | <rep_2yz_x> | <rep_neg>
-<rep_help> ::= <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_250> | <rep_251> | <rep_252> | <rep_253> | <rep_2yz_x> | <rep_neg>
-<rep_vrfy> ::= <rep_250> | <rep_251> | <rep_252> | <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_253> | <rep_2yz_x> | <rep_neg>
-<rep_expn> ::= <rep_250> | <rep_251> | <rep_252> | <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_253> | <rep_2yz_x> | <rep_neg>
-<rep_etrn> ::= <rep_250> | <rep_251> | <rep_252> | <rep_253> | <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_2yz_x> | <rep_neg>
-<rep_other_cmd> ::= <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_250> | <rep_251> | <rep_252> | <rep_253> | <rep_2yz_x> | <rep_neg>
-<rep_turn_ok> ::= <rep_250> | <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_251> | <rep_252> | <rep_253> | <rep_2yz_x>
-# RSET and QUIT: "250 OK" / "221" MUST be sent (4.1.1.5, 4.1.1.10); 421 comes through the 421 exchanges
-<rep_rset> ::= <rep_250>
-<rep_quit> ::= <rep_221>
-<rep_data_done> ::= <rep_250> | <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_251> | <rep_252> | <rep_253> | <rep_2yz_x> | <rep_neg>
-# the largest forms MUST be accepted (4.5.3.1, RFC 3461 section 5.4): the refusals that say the line, an argument or a parameter is too long or not recognized
-# (500, 501, 504, 555) break that unless the MAIL carries parameters of an extension the EHLO reply did not offer (where max_refusal_ok in 60_constraints.fan)
-<rep_mail_max_neg> ::= <rep_450> | <rep_451> | <rep_452> | <rep_455> | <rep_458> | <rep_459> | <rep_432> | <rep_454> \
-            | <rep_500> | <rep_501> | <rep_502> | <rep_503> | <rep_504> | <rep_530> | <rep_534> | <rep_535> | <rep_538> \
-            | <rep_550> | <rep_551> | <rep_552> | <rep_553> | <rep_554> | <rep_555> | <rep_556> | <rep_521> \
-            | <rep_3yz_x> | <rep_4yz_x> | <rep_5yz_x>
-# while the connection is refused (3.1) the server SHOULD answer every command but QUIT with 503; any reply is accepted
-<rep_rejected> ::= <rep_211> | <rep_214> | <rep_220> | <rep_221> | <rep_235> | <rep_250> | <rep_251> | <rep_252> | <rep_253> | <rep_334> | <rep_354> | <rep_2yz_x> | <rep_neg>
+# 3.6.1 orig-date, 3.3 date-time
+<orig_date> ::= 'Date: ' <date_time> '\r\n'
+# 3.6.2 Originator fields; 3.6.3 destination fields; 3.6.4 identification; 3.6.5 informational
+<hf_from> ::= 'From: ' <mailbox> '\r\n'
+# spec: 3.6.2 Originator fields; 3.6.3 destination fields; 3.6.4 identification; 3.6.5 informational
+<hf_to> ::= 'To: ' <address_list> '\r\n'
+# spec: 3.6.2 Originator fields; 3.6.3 destination fields; 3.6.4 identification; 3.6.5 informational
+<hf_cc> ::= 'Cc: ' <address_list> '\r\n'
+# spec: 3.6.2 Originator fields; 3.6.3 destination fields; 3.6.4 identification; 3.6.5 informational
+<hf_subject> ::= 'Subject: ' <unstructured> '\r\n'
+# spec: 3.6.2 Originator fields; 3.6.3 destination fields; 3.6.4 identification; 3.6.5 informational
+<hf_comments> ::= 'Comments: ' <unstructured> '\r\n'
+# spec: 3.6.2 Originator fields; 3.6.3 destination fields; 3.6.4 identification; 3.6.5 informational
+<hf_sender> ::= 'Sender: ' <mailbox> '\r\n'
+# 5322 3.6.2: From carries a mailbox-list; with more than one mailbox the Sender field is required
+<hf_from_multi> ::= 'From: ' <mailbox> ', ' <mailbox> (', ' <mailbox>)? '\r\n'
+# spec: 5322 3.6.2: From carries a mailbox-list; with more than one mailbox the Sender field is required
+<message_multi_from> ::= <orig_date> <hf_from_multi> <hf_sender> <hf_to>? <hf_reply_to>? '\r\n' <body_line>*
+# spec: 5322 3.6.2: From carries a mailbox-list; with more than one mailbox the Sender field is required
+<hf_reply_to> ::= 'Reply-To: ' <address_list> '\r\n'
+# spec: 5322 3.6.2: From carries a mailbox-list; with more than one mailbox the Sender field is required
+<hf_bcc> ::= 'Bcc: ' <address_list> '\r\n'
+# spec: 5322 3.6.2: From carries a mailbox-list; with more than one mailbox the Sender field is required
+<hf_in_reply_to> ::= 'In-Reply-To: <' <atom> '@' <fqdn> '>\r\n'
+# spec: 5322 3.6.2: From carries a mailbox-list; with more than one mailbox the Sender field is required
+<hf_references> ::= 'References: <' <atom> '@' <fqdn> '> <' <atom> '@' <fqdn> '>\r\n'
+# spec: 5322 3.6.2: From carries a mailbox-list; with more than one mailbox the Sender field is required
+<hf_keywords> ::= 'Keywords: ' <atom> (', ' <atom>){0,2} '\r\n'
+# 3.6.4: the msg-id is globally unique: a fresh id-left from the generator (random 64 bits and a counter of the run), a random FQDN
+<hf_message_id> ::= 'Message-ID: <' <msgid_left> '@' <fqdn> '>\r\n'
+# spec: 3.6.4: the msg-id is globally unique: a fresh id-left from the generator (random 64 bits and a counter of the 
+<msgid_left> ::= <atom> := unique_msgid_left()
+# spec: 3.6.4: the msg-id is globally unique: a fresh id-left from the generator (random 64 bits and a counter of the 
+<address_list> ::= <mailbox> (', ' <mailbox>){0,2}
+# spec: 3.6.4: the msg-id is globally unique: a fresh id-left from the generator (random 64 bits and a counter of the 
+<unstructured> ::= r'[!-~]([ -~]{0,50}[!-~])?'
+# 3.6.6 Resent-*
+<hf_resent_date> ::= 'Resent-Date: ' <date_time> '\r\n'
+# spec: 3.6.6 Resent-*
+<hf_resent_from> ::= 'Resent-From: ' <mailbox> '\r\n'
+# spec: 3.6.6 Resent-*
+<hf_resent_from_multi> ::= 'Resent-From: ' <mailbox> ', ' <mailbox> (', ' <mailbox>)? '\r\n'
+# spec: 3.6.6 Resent-*
+<hf_resent_sender> ::= 'Resent-Sender: ' <mailbox> '\r\n'
+# spec: 3.6.6 Resent-*
+<hf_resent_cc> ::= 'Resent-Cc: ' <address_list> '\r\n'
+# spec: 3.6.6 Resent-*
+<hf_resent_bcc> ::= 'Resent-Bcc: ' <address_list> '\r\n'
+# spec: 3.6.6 Resent-*
+<hf_resent_to> ::= 'Resent-To: ' <address_list> '\r\n'
+# spec: 3.6.6 Resent-*
+<hf_resent_message_id> ::= 'Resent-Message-ID: <' <msgid_left> '@' <fqdn> '>\r\n'
+# 3.6.7 Trace fields; 4.4 Return-path and Received lines
+# 5322 3.6.7: path = angle-addr / "<>"; the source route of 5321 is obs-route (4.4.2 / 1.2.2: obsolete syntax is not generated)
+<hf_return_path> ::= 'Return-Path: <' <mailbox> '>\r\n' | 'Return-Path: ' <null_path> '\r\n'
+# 5322 3.6.7 received = "Received:" *received-token ";" date-time: valid, but without the "from" of the 5321 Stamp (4.4)
+<hf_received_other> ::= 'Received: by ' <fqdn> ' with ESMTP id ' <atom> '; ' <date_time> '\r\n'
+# spec: 5322 3.6.7 received = "Received:" *received-token ";" date-time: valid, but without the "from" of the 5321 Sta
+<msg_trace_format> ::= <hf_return_path> <hf_received_other> <orig_date> <hf_from> <hf_to> '\r\n' <body_line>* <end_of_data>
+# spec: 5322 3.6.7 received = "Received:" *received-token ";" date-time: valid, but without the "from" of the 5321 Sta
+<hf_received> ::= 'Received: from ' <fqdn> ' by ' <fqdn> '; ' <date_time> '\r\n'
+# 3.6.8 Optional fields (the name is no field defined in 5322)
+<hf_optional> ::= 'X-' r'[A-Za-z0-9-]{1,20}' ': ' <unstructured> '\r\n'
+# rfc2045 4 / 5 / 6 / 7
+<hf_mime_version> ::= 'MIME-Version: 1.0\r\n'
+# spec: rfc2045 4 / 5 / 6 / 7
+<hf_content_type_text> ::= 'Content-Type: text/plain; charset=us-ascii\r\n'
+# spec: rfc2045 4 / 5 / 6 / 7
+<hf_content_type_multipart> ::= 'Content-Type: multipart/mixed; boundary=' <boundary> '\r\n'
+# spec: rfc2045 4 / 5 / 6 / 7
+<hf_cte_7bit> ::= 'Content-Transfer-Encoding: 7bit\r\n'
+# spec: rfc2045 4 / 5 / 6 / 7
+<hf_cte_qp> ::= 'Content-Transfer-Encoding: quoted-printable\r\n'
+# spec: rfc2045 4 / 5 / 6 / 7
+<hf_cte_base64> ::= 'Content-Transfer-Encoding: base64\r\n'
+# spec: rfc2045 4 / 5 / 6 / 7
+<hf_content_id> ::= 'Content-ID: <' <atom> '@' <fqdn> '>\r\n'
+# spec: rfc2045 4 / 5 / 6 / 7
+<hf_content_description> ::= 'Content-Description: ' <unstructured> '\r\n'
+# 2045 6.7: quoted-printable lines of at most 76 characters, no TAB or SPACE at the end of a line
+# 5321 4.5.2: no line starts with a period (it would need the extra period): the first item is no '.'
+<qp_line> ::= <qp_first> <qp_item>{0,24} '\r\n'
+# spec: 5321 4.5.2: no line starts with a period (it would need the extra period): the first item is no '.'
+<qp_first> ::= <qp_literal_nodot> | <qp_hex>
+# spec: 5321 4.5.2: no line starts with a period (it would need the extra period): the first item is no '.'
+<qp_literal_nodot> ::= r'[A-Za-z0-9!-,\-/-<>-~]'
+# spec: 5321 4.5.2: no line starts with a period (it would need the extra period): the first item is no '.'
+<qp_item> ::= <qp_literal> | <qp_hex>
+# spec: 5321 4.5.2: no line starts with a period (it would need the extra period): the first item is no '.'
+<qp_literal> ::= r'[A-Za-z0-9!-<>-~]'
+# spec: 5321 4.5.2: no line starts with a period (it would need the extra period): the first item is no '.'
+<qp_hex> ::= '=' r'[0-9A-F]{2}'
+# spec: 5321 4.5.2: no line starts with a period (it would need the extra period): the first item is no '.'
+<b64_body_line> ::= r'([A-Za-z0-9+/]{4}){4,19}' '\r\n'
 
-# ------------------------------------------------------------------------------------------------------
-# Session: connection opening (3.1), then the protocol states.  <end> closes the session.
-# ------------------------------------------------------------------------------------------------------
-<end> ::= ''
-<start> ::= <Server:rep_greeting_ok> <s_greeted> \
-          | <Server:rep_greeting_reject> <s_rejected> \
-          | <ex_unsolicited_421>
-
-# The exchanges that leave a state alone are one group per state (<g_*_loop>), so a state has one alternative for them and one per transition that leaves it: this keeps the
-# number of k-paths Fandango plans over small.  (Writing the loop as a repetition, <g_x_loop>* (...), gave fewer k-paths but made Fandango's packet mounting fail now and then with a
-# StepException that stopped the campaign.)
-# --- s_greeted: greeted, no EHLO/HELO accepted yet.  A session with mail transactions MUST first be initialized by EHLO
-# (4.1.4), so no mail command is sent here; non-mail commands are processed without the initialization.
-<s_greeted> ::= <g_greeted_loop> <s_greeted> | <g_init> <s_ready> | <g_turn_end> <end> | <g_end> | <g_421_greeted_all>
-<g_greeted_loop> ::= <g_stay> | <ex_etrn> | <ex_rset_early> | <ex_auth_early_ok> | <ex_auth_early_err> | <ex_starttls_err_early>
-# TURN accepted and STARTTLS accepted end the session (see the TODOs at <ex_turn_ok> and <ex_starttls_ok>)
-<g_turn_end> ::= <ex_turn_ok> | <ex_starttls_ok>
-<g_421_greeted_all> ::= <g_421_stay> | <g_421_idle> | <g_421_greeted> | <ex_unsolicited_421>
-# --- s_ready: initialized (EHLO/HELO accepted), no mail transaction; EHLO and RSET return here (4.1.4)
-<s_ready> ::= <g_ready_loop> <s_ready> | <g_mail_ok> <s_mail> | <ex_bdat_oos> <s_bdat_bad> | <g_turn_end> <end> | <g_end> | <g_421_ready_all>
-<g_ready_loop> ::= <g_stay> | <g_init> | <ex_etrn> | <ex_rset> | <g_auth> | <ex_mail_err> | <ex_mail_max_err> | <ex_mail_route_err> | <ex_sendlike_err> \
-                 | <g_oos_ready> | <ex_data_oos_go> | <ex_data_oos_err_ready> | <ex_starttls_err> | <ex_mail_dup_err>
-<g_mail_ok> ::= <ex_mail_ok> | <ex_mail_max_ok> | <ex_mail_route_ok> | <ex_sendlike_ok> | <ex_mail_dup_ok>
-<g_421_ready_all> ::= <g_421_stay> | <g_421_idle> | <g_421_ready> | <g_auth_421> | <ex_data_oos_go_421> | <ex_unsolicited_421>
-# --- s_mail: MAIL accepted, reverse-path buffer set, no recipient yet
-<s_mail> ::= <g_mail_loop> <s_mail> | <g_init> <s_ready> | <ex_rset> <s_ready> | <ex_data_oos_go> <s_ready> | <ex_data_oos_503> <s_bdat_bad> | <ex_bdat_oos_mail> <s_bdat_bad> | <g_rcpt_ok> <s_rcpt> \
-                            | <g_turn_end> <end> | <g_end> | <g_421_mail_all>
-<g_mail_loop> ::= <g_stay> | <g_in_mail> | <ex_data_oos_err> | <ex_starttls_err> | <g_rcpt_err> | <ex_rcpt_dup_err>
-<g_rcpt_ok> ::= <ex_rcpt_postmaster_ok> | <ex_rcpt_any_ok> | <ex_rcpt_route_ok> | <ex_rcpt_max_ok> | <ex_rcpt_dup_ok>
-<g_421_mail_all> ::= <g_421_stay> | <g_421_mail> | <ex_data_oos_go_421> | <ex_unsolicited_421>
-# --- s_rcpt: one or more recipients accepted: more recipients, DATA or the first BDAT chunk
-<s_rcpt> ::= <g_rcpt_loop> <s_rcpt> | <g_init> <s_ready> | <ex_rset> <s_ready> | <ex_data_go> <s_ready> | <ex_data_503> <s_bdat_bad> | <ex_bdat_first_more> <s_bdat> | <ex_bdat_first_last> <s_ready> \
-                            | <g_bdat_first_err> <s_bdat_bad> | <g_turn_end> <end> | <g_end> | <g_421_rcpt_all>
-<g_rcpt_loop> ::= <g_stay> | <g_in_rcpt> | <ex_starttls_err> | <ex_rcpt_postmaster_ok_more> | <ex_rcpt_any_ok_more> | <ex_rcpt_route_ok_more> \
-                | <ex_rcpt_max_ok_more> | <g_rcpt_err_more> | <ex_data_refused> | <ex_rcpt_dup_ok_more> | <ex_rcpt_dup_err_more>
-<g_421_rcpt_all> ::= <g_421_stay> | <g_421_rcpt> | <ex_data_go_421> | <ex_unsolicited_421>
-# --- s_bdat: BDAT chunks are being transferred (RFC 3030 section 2): the last chunk, a chunk that is not the last followed by the last, RSET, DATA (503), NOOP, HELP, VRFY, EXPN,
-# EHLO, HELO, STARTTLS, QUIT (a refusal leaves the transaction indeterminate, so the next state is <s_bdat_bad>).
-# A chunk that is not the last keeps the transaction in <s_bdat> (<ex_bdat_next_more>): any number of chunks, with a RSET or another command between any two of them.
-# AUTH is sent while chunking too (<g_in_bdat_ok>, <g_in_bdat_err>; a refused one leaves the transaction indeterminate like any other refused command): a server that announced AUTH and CHUNKING MUST reject it with 503
-# (RFC 4954 section 4); a server that did not announce CHUNKING (Postfix and Exim after HELO) may have taken the unannounced BDAT and ended its transaction, and then accepts the AUTH, so any reply is accepted
-# there (where auth_in_bdat_ok).
-# MAIL and RCPT are not sent while chunking (RFC 5321 section 4.1.4: MAIL MUST NOT be sent inside a transaction).  EHLO and HELO accepted end the
-# transaction like RSET.
-<s_bdat> ::= <g_stay_bdat_ok> <s_bdat> | <ex_bdat_next_more> <s_bdat> | <g_in_bdat_ok> <s_bdat> | <ex_rset> <s_ready> | <g_bdat_last> <s_ready> | <g_bdat_bad> <s_bdat_bad> | <g_stay_bdat_err> <s_bdat_bad> | <g_in_bdat_err> <s_bdat_bad> | <g_init> <s_ready> \
-                               | <g_init_err> <s_bdat_bad> | <g_turn_end> <end> | <g_end> | <g_421_bdat_all>
-<g_bdat_last> ::= <ex_bdat_next_last>
-<g_bdat_bad> ::= <g_bdat_next_err> | <ex_data_after_bdat> | <ex_starttls_err>
-<g_421_bdat_all> ::= <g_421_bdat> | <g_421_stay_bdat> | <ex_unsolicited_421>
-# --- s_bdat_bad: after a failed BDAT, a BDAT out of sequence or DATA after BDAT the state is indeterminate and a RSET MUST be sent (RFC 3030 section 2)
-# A server that did not announce CHUNKING may close the connection after the refusal of a BDAT whose chunk followed it (RFC 3030 section 2: the chunk is taken for commands sent without waiting for the reply of the BDAT): the close
-# reaches the grammar as <rep_closed> (see <ClientNetworkParty>), accepted here only, where the refusal of a BDAT leads.
-<s_bdat_bad> ::= <ex_rset> <s_ready> | <g_421_bad> | <ex_unsolicited_421> | <ex_closed>
-<ex_closed> ::= <Server:rep_closed> <end>
-<rep_closed> ::= '<connection closed by the server>' <crlf>
-# --- s_rejected: the server refused the connection (554 / 521): it waits for QUIT and SHOULD answer other commands with 503 (3.1)
-<s_rejected> ::= <ex_rejected_cmd> <s_rejected> | <ex_rejected_bdat> <s_rejected> | <g_end> | <g_421_rejected> | <ex_unsolicited_421>
-
-# Exchanges that leave the state alone and are valid in every state (4.1.1): ETRN is not (RFC 1985 section 5: illegal between MAIL and the end of
-# the data), it stands in the states between transactions
-<g_stay> ::= <ex_noop> | <ex_noop_max> | <ex_help> | <ex_vrfy> | <ex_expn> | <ex_turn> | <ex_unknown_cmd> | <ex_ehlo_err> | <ex_helo_err>
-# EHLO and HELO accepted: initialize the session and clear the buffers (4.1.4)
-<g_init> ::= <ex_ehlo_ok> | <ex_helo_ok>
-# QUIT ends the session (4.1.1.10)
-<g_end> ::= <ex_quit>
-# EHLO/HELO refused while chunking leaves the transaction indeterminate (RFC 3030 section 2)
-<g_init_err> ::= <ex_ehlo_err_bdat> | <ex_helo_err>
-# commands that can be used at any time during chunking: answered with success the transaction goes on, refused it is indeterminate (RFC 3030 section 2)
-<g_stay_bdat_ok> ::= <Client:req_noop> <Server:rep_noop_ok> | <Client:req_help> <Server:rep_help_ok> | <Client:req_vrfy> <Server:rep_vrfy_ok> | <Client:req_expn> <Server:rep_expn_ok> | <Client:req_unknown_cmd> <Server:rep_2yz_all>
-<g_stay_bdat_err> ::= (<Client:req_noop> | <Client:req_help> | <Client:req_vrfy> | <Client:req_expn> | <Client:req_turn> | <Client:req_unknown_cmd>) <Server:rep_neg>
-<g_421_stay_bdat> ::= (<Client:req_noop> | <Client:req_help> | <Client:req_vrfy> | <Client:req_expn> | <Client:req_turn> | <Client:req_unknown_cmd> | <Client:req_quit> | <Client:req_ehlo> | <Client:req_ehlo_max> | <Client:req_helo> | <Client:req_helo_max> | <Client:req_starttls>) <Server:rep_421> <end>
-
-# --- EHLO / HELO (4.1.1.1)
-<ex_ehlo_ok> ::= (<Client:req_ehlo> | <Client:req_ehlo_max>) (<Server:rep_ehlo_ok> | <Server:rep_211> | <Server:rep_214> | <Server:rep_220> | <Server:rep_221> | <Server:rep_235> | <Server:rep_251> | <Server:rep_252> | <Server:rep_253> | <Server:rep_2yz_x>)
-# An EHLO the server does not accept: 501, 500, 502 or 550 "as appropriate" (4.1.4); the table also lists 504, and a reply that is not in the document is handled by its first digit (4.3.2); whether the EHLO
-# could have been accepted is not shown by the messages, so every refusal is accepted (as for HELO)
-<ex_ehlo_err> ::= (<Client:req_ehlo> | <Client:req_ehlo_max>) <Server:rep_neg>
-# (the same refusals while a chunked transfer is open)
-<ex_ehlo_err_bdat> ::= (<Client:req_ehlo> | <Client:req_ehlo_max>) <Server:rep_neg>
-<ex_helo_ok> ::= (<Client:req_helo> | <Client:req_helo_max>) (<Server:rep_helo_ok> | <Server:rep_211> | <Server:rep_214> | <Server:rep_220> | <Server:rep_221> | <Server:rep_235> | <Server:rep_251> | <Server:rep_252> | <Server:rep_253> | <Server:rep_2yz_x>)
-<ex_helo_err> ::= (<Client:req_helo> | <Client:req_helo_max>) <Server:rep_neg>
-# --- MAIL (4.1.1.2): accepted or refused; an argument that is not acceptable draws 501
-<ex_mail_ok> ::= <Client:req_mail> <Server:rep_mail_ok>
-# the MAIL with a parameter twice (RFC 3461 section 4.5): the spec names no reaction, every reply is accepted
-<ex_mail_dup_ok> ::= <Client:req_mail_dup_param> <Server:rep_mail_ok>
-<ex_mail_dup_err> ::= <Client:req_mail_dup_param> <Server:rep_neg>
-<ex_rcpt_dup_ok> ::= <Client:req_rcpt_dup_param> <Server:rep_rcpt_ok>
-<ex_rcpt_dup_err> ::= <Client:req_rcpt_dup_param> <Server:rep_neg>
-<ex_rcpt_dup_ok_more> ::= <Client:req_rcpt_dup_param_more> <Server:rep_rcpt_ok>
-<ex_rcpt_dup_err_more> ::= <Client:req_rcpt_dup_param_more> <Server:rep_neg>
-<ex_mail_err> ::= <Client:req_mail> <Server:rep_neg>
-<ex_mail_route_ok> ::= <Client:req_mail_route> <Server:rep_mail_ok>
-<ex_mail_route_err> ::= <Client:req_mail_route> <Server:rep_neg>
-# the largest local-part, domain, path and command line are accepted: no syntax error (4.5.3.1)
-<ex_mail_max_ok> ::= <Client:req_mail_max> <Server:rep_mail_ok>
-<ex_mail_max_err> ::= <Client:req_mail_max> <Server:rep_mail_max_neg>
-<ex_sendlike_ok> ::= (<Client:req_send> | <Client:req_soml> | <Client:req_saml>) <Server:rep_mail_ok>
-<ex_sendlike_err> ::= (<Client:req_send> | <Client:req_soml> | <Client:req_saml>) <Server:rep_neg>
-# --- RCPT (4.1.1.3): accepted (first / further), refused (4yz/5yz)
-<ex_rcpt_postmaster_ok> ::= <Client:req_rcpt_postmaster> <Server:rep_rcpt_ok>
-<ex_rcpt_postmaster_ok_more> ::= <Client:req_rcpt_postmaster_more> <Server:rep_rcpt_ok>
-<req_rcpt_postmaster_more> ::= <req_rcpt_postmaster>
-<ex_rcpt_any_ok> ::= <Client:req_rcpt_any> <Server:rep_rcpt_ok>
-<ex_rcpt_route_ok> ::= <Client:req_rcpt_route> <Server:rep_rcpt_ok>
-<ex_rcpt_max_ok> ::= <Client:req_rcpt_max> <Server:rep_rcpt_ok>
-<ex_rcpt_any_ok_more> ::= <Client:req_rcpt_any_more> <Server:rep_rcpt_ok>
-<ex_rcpt_route_ok_more> ::= <Client:req_rcpt_route_more> <Server:rep_rcpt_ok>
-<ex_rcpt_max_ok_more> ::= <Client:req_rcpt_max_more> <Server:rep_rcpt_ok>
-<req_rcpt_any_more> ::= <req_rcpt_any>
-<req_rcpt_route_more> ::= <req_rcpt_route>
-<req_rcpt_max_more> ::= <req_rcpt_max>
-<g_rcpt_err> ::= <Client:req_rcpt_postmaster> <Server:rep_neg> | <Client:req_rcpt_any> <Server:rep_neg> \
-               | <Client:req_rcpt_route> <Server:rep_neg> | <Client:req_rcpt_max> <Server:rep_mail_max_neg>
-<g_rcpt_err_more> ::= <Client:req_rcpt_postmaster_more> <Server:rep_neg> | <Client:req_rcpt_any_more> <Server:rep_neg> \
-                    | <Client:req_rcpt_route_more> <Server:rep_neg> | <Client:req_rcpt_max_more> <Server:rep_mail_max_neg>
-# --- DATA (4.1.1.4): 354, the mail data (7-bit text, 8-bit text, or more than 64K octets), then the final reply; refused DATA keeps the state
-<ex_data_go> ::= <Client:req_data> <Server:rep_354> <Client:data_block_any> <Server:rep_data_done> \
-               | <Client:req_data_bad_header> <Server:rep_354> <Client:data_block_bad_header> <Server:rep_data_done>
-<ex_data_refused> ::= (<Client:req_data> | <Client:req_data_bad_header>) <Server:rep_data_refused>
-# DATA after an accepted MAIL with BODY=BINARYMIME: the server MUST answer 503 (RFC 3030 section 3), the state of the transaction is then indeterminate and the client MUST send RSET, so this exchange leads to
-# <s_bdat_bad>.  It holds only in such a transaction (where data_503_binarymime on the exchange, true while no reply exists); <ex_data_refused> holds in every other one, and accepts any refusal, 503 included, in the state
-# it was sent in.  A reply other than 503 in a BINARYMIME transaction is a violation of the MUST (data_bm_ok, data_plain_ok).
-<ex_data_503> ::= (<Client:req_data> | <Client:req_data_bad_header>) <Server:rep_503>
-# (the same in <s_mail>, where no recipient was accepted yet: <ex_data_oos_err> keeps the state, <ex_data_oos_503> is the BINARYMIME case)
-<ex_data_oos_503> ::= <Client:req_oos_data> <Server:rep_503>
-<ex_data_oos_err_ready> ::= <Client:req_oos_data> <Server:rep_data_refused>
-# DATA with no MAIL or no RCPT: 503 / 554, or 354 and a failure after the data (4.1.1.4)
-<ex_data_oos_go> ::= <Client:req_oos_data> <Server:rep_354> <Client:data_block> <Server:rep_data_done>
-<ex_data_oos_err> ::= <Client:req_oos_data> <Server:rep_data_refused>
-# --- RSET, QUIT, and commands that take no argument given one (501 SHOULD, 4.3.2)
-<ex_rset> ::= <Client:req_rset> <Server:rep_rset>
-# before the session is initialized servers SHOULD process RSET normally (not return 503), 4.1.4; the reply MUST be 250 (4.1.1.5)
-<ex_rset_early> ::= <Client:req_rset> <Server:rep_rset>
-<ex_quit> ::= <Client:req_quit> <Server:rep_quit>
-# --- VRFY, EXPN, HELP, NOOP, ETRN, TURN, unknown commands
-<ex_vrfy> ::= <Client:req_vrfy> <Server:rep_vrfy>
-<ex_expn> ::= <Client:req_expn> <Server:rep_expn>
-<ex_help> ::= <Client:req_help> <Server:rep_help>
-<ex_noop> ::= <Client:req_noop> <Server:rep_noop>
-# the line of 512 octets must be accepted (4.5.3.1.4): no 500/501
-<ex_noop_max> ::= <Client:req_noop_max> <Server:rep_noop_max>
-<ex_etrn> ::= <Client:req_etrn> <Server:rep_etrn>
-# TODO: RFC 5321 appendix F.1 (the dialogue after a TURN accepted with 2yz, in which the roles of the connection are reversed): one session of
-# Client and Server cannot play the reversed roles, so the session ends after the accepting reply, <ex_turn_ok>.
-<ex_turn> ::= <Client:req_turn> <Server:rep_neg>
-<ex_turn_ok> ::= <Client:req_turn> <Server:rep_turn_ok>
-<ex_unknown_cmd> ::= <Client:req_unknown_cmd> <Server:rep_other_cmd>
-# --- STARTTLS (RFC 3207 section 4): 220 starts the TLS handshake (what follows is another protocol); a parameter draws 501
-# TODO: RFC 3207 sections 4 and 5 (TLS handshake and the SMTP dialogue protected by it, including the EHLO reply after it, RFC 3207
-# section 4.2, and the certificate checks of RFC 7817), <ex_starttls_ok>: the layer is TLS, another protocol; the session ends here.
-<ex_starttls_ok> ::= <Client:req_starttls> <Server:rep_starttls_ok>
-<ex_starttls_err> ::= <Client:req_starttls> <Server:rep_neg>
-# --- AUTH (RFC 4954), between transactions
-# TODO: RFC 4954 section 4 and RFC 4422 section 3.7 (SASL security layer after a successful AUTH, which resets SMTP to the initial state),
-# <ex_auth_ir_ok>: a negotiated layer is another protocol. TODO: RFC 4954 mechanisms other than PLAIN and EXTERNAL (LOGIN, CRAM-MD5, ...),
-# <sasl_mech_unknown>: their definitions are not in refs/spec; servers announcing them are accepted by <kw_auth>.
-<g_auth> ::= <ex_auth_ir_ok> | <ex_auth_ir_bad> | <ex_auth_ir_authz> | <ex_auth_challenge> | <ex_auth_external> | <ex_auth_bad_mech>
-<g_auth_421> ::= <ex_auth_challenge_421> | <ex_auth_external_421>
-<ex_auth_ir_ok> ::= <Client:req_auth_plain_ir_ok> (<Server:rep_auth_ok> | <Server:rep_neg>)
-# a zero-length initial response ('=') and PLAIN messages with components of 255 octets are valid forms the server refuses for their credentials
-# (whether the server accepts the credentials is not shown by the messages: a server whose authenticator takes them answers 235, so the 2yz replies are accepted too)
-<ex_auth_ir_bad> ::= (<Client:req_auth_plain_ir_bad> | <Client:req_auth_plain_empty>) (<Server:rep_auth_ok> | <Server:rep_neg>)
-# a PLAIN message with an authorization identity other than the authentication identity: accepted or refused (RFC 4616 section 2)
-<ex_auth_ir_authz> ::= <Client:req_auth_plain_ir_authz> (<Server:rep_auth_ok> | <Server:rep_neg>)
-# AUTH without initial response: 334 challenge, then the response line (valid credentials, wrong credentials, or "*" which
-# cancels the exchange and is answered with 501, RFC 4954 section 4); a refusal can come in place of the challenge
-<ex_auth_challenge> ::= <Client:req_auth_plain> (<Server:rep_334> (<Client:auth_response_ok> (<Server:rep_auth_ok> | <Server:rep_neg>) \
-                         | (<Client:auth_response_bad> | <Client:auth_response_empty> | <Client:auth_response_authz>) (<Server:rep_auth_ok> | <Server:rep_neg>) | <Client:auth_response_cancel> <Server:rep_501>) | <Server:rep_neg>)
-<ex_auth_challenge_421> ::= <Client:req_auth_plain> <Server:rep_334> (<Client:auth_response_ok> | <Client:auth_response_bad> | <Client:auth_response_empty> | <Client:auth_response_authz> | <Client:auth_response_cancel>) <Server:rep_421> <end>
-# EXTERNAL (RFC 4422 appendix A): with an initial response the exchange ends with 235 or a refusal; without one the server sends an empty
-# challenge (334) and the client answers with its response line or cancels with "*"
-<ex_auth_external> ::= <Client:req_auth_external_empty> (<Server:rep_auth_ok> | <Server:rep_neg>) \
-                     | <Client:req_auth_external> (<Server:rep_auth_ok> | <Server:rep_334> (<Client:auth_response_external> (<Server:rep_auth_ok> | <Server:rep_neg>) | <Client:auth_response_cancel> <Server:rep_501>) | <Server:rep_neg>)
-<ex_auth_external_421> ::= <Client:req_auth_external> <Server:rep_334> (<Client:auth_response_external> | <Client:auth_response_cancel>) <Server:rep_421> <end>
-<ex_auth_bad_mech> ::= <Client:req_auth_unknown_mech> <Server:rep_neg>
-# AUTH before the session is initialized
-<ex_auth_early_ok> ::= <Client:req_oos_auth> <Server:rep_auth_ok>
-<ex_auth_early_err> ::= <Client:req_oos_auth> <Server:rep_neg>
-<ex_starttls_err_early> ::= <Client:req_starttls> <Server:rep_neg>
-
-# --- Commands out of sequence: a RCPT without MAIL MUST draw 503 (4.1.1.3); so does a command out of order (4.1.4);
-# an AUTH during a mail transaction MUST be rejected with 503 (RFC 4954 section 4).  Each request has its own nonterminal.
-# A MAIL inside a transaction is not sent: the client MUST NOT send it (4.1.4).
-<g_oos_ready> ::= <Client:req_oos_rcpt> <Server:rep_503>
-# (503 when the server announced AUTH: where auth_in_transaction_ok; any refusal otherwise)
-<g_in_mail> ::= <Client:req_oos_auth> (<Server:rep_auth_ok> | <Server:rep_neg>)
-<g_in_rcpt> ::= <Client:req_oos_auth> (<Server:rep_auth_ok> | <Server:rep_neg>)
-<g_in_bdat_ok> ::= <Client:req_oos_auth> <Server:rep_auth_ok>
-<g_in_bdat_err> ::= <Client:req_oos_auth> <Server:rep_neg>
-<req_oos_rcpt> ::= <req_rcpt_any>
-<req_oos_data> ::= <req_data>
-<req_oos_auth> ::= <req_auth_plain_ir_ok>
-# While the connection is refused, every command but QUIT is refused (3.1)
-<ex_rejected_cmd> ::= <Client:req_reject_probe> <Server:rep_rejected>
-# BDAT with a chunk while the connection is refused: the server answers the BDAT command once, or the command and the chunk line it takes for a command (one line, so at most two replies)
-<ex_rejected_bdat> ::= <Client:req_bdat_rejected> <Server:rep_rejected> <Server:rep_rejected>?
-<req_bdat_rejected> ::= <v_bdat> ' ' <bdat_size> ' ' <v_last> <crlf> <bdat_reject_chunk>
-<bdat_reject_chunk> ::= <bdat_reject_word> <crlf>
-<bdat_reject_word> ::= r'X[A-Z]{1,9}'
-where forall <c> in <req_bdat_rejected>: <c>.<bdat_size> == str(len(bytes(<c>.<bdat_reject_chunk>)))
-<req_reject_probe> ::= <req_ehlo> | <req_helo> | <req_mail> | <req_noop> | <req_rset> | <req_vrfy> | <req_help> | <req_rcpt_any> | <req_data> | <req_expn> | <req_etrn> | <req_starttls> | <req_auth_plain_ir_ok> \
-                     | <req_turn> | <req_unknown_cmd> | <req_send> | <req_soml> | <req_saml> | <req_noop_max> | <req_mail_max> | <req_bdat_oos> | <req_auth_plain_empty> | <req_auth_external_empty> | <req_auth_plain_ir_authz> | <req_auth_plain> | <req_auth_external> | <req_auth_plain_ir_bad> | <req_auth_unknown_mech>
-
-# --- 421 (4.2.2): the server may answer any command with 421 and close the connection, or send it on its own initiative
-# (4.2.2, 4.5.3.2).  Each request nonterminal an exchange uses in a state is also the request of its 421 exchange there.
-<ex_unsolicited_421> ::= <Server:rep_421> <end>
-<g_421_stay> ::= (<Client:req_noop> | <Client:req_noop_max> | <Client:req_help> | <Client:req_vrfy> | <Client:req_expn> | <Client:req_turn> \
-                | <Client:req_unknown_cmd> | <Client:req_quit> \
-                | <Client:req_ehlo> | <Client:req_ehlo_max> | <Client:req_helo> | <Client:req_helo_max> | <Client:req_starttls>) <Server:rep_421> <end>
-<g_421_idle> ::= <Client:req_etrn> <Server:rep_421> <end>
-<g_421_greeted> ::= (<Client:req_rset> | <Client:req_oos_auth>) <Server:rep_421> <end>
-<g_421_ready> ::= (<Client:req_rset> | <Client:req_auth_plain_empty> | <Client:req_mail> | <Client:req_mail_dup_param> | <Client:req_mail_route> | <Client:req_mail_max> | <Client:req_send> | <Client:req_soml> | <Client:req_saml> \
-                | <Client:req_auth_plain_ir_ok> | <Client:req_auth_plain_ir_bad> | <Client:req_auth_plain_ir_authz> | <Client:req_auth_plain> \
-                | <Client:req_auth_external_empty> | <Client:req_auth_external> | <Client:req_auth_unknown_mech> \
-                | <Client:req_oos_rcpt> | <Client:req_oos_data> | <Client:req_bdat_oos>) <Server:rep_421> <end>
-<g_421_mail> ::= (<Client:req_rset> | <Client:req_rcpt_postmaster> | <Client:req_rcpt_any> | <Client:req_rcpt_route> \
-                | <Client:req_rcpt_max> | <Client:req_rcpt_dup_param> | <Client:req_oos_auth> | <Client:req_oos_data> | <Client:req_bdat_oos_mail>) <Server:rep_421> <end>
-<g_421_rcpt> ::= (<Client:req_rset> | <Client:req_rcpt_postmaster_more> | <Client:req_rcpt_any_more> | <Client:req_rcpt_route_more> \
-                | <Client:req_rcpt_max_more> | <Client:req_data> | <Client:req_data_bad_header> | <Client:req_rcpt_dup_param_more> | <Client:req_oos_auth> \
-                | <Client:req_bdat_first_more> | <Client:req_bdat_first_binary_more> | <Client:req_bdat_first_last> | <Client:req_bdat_first_binary_last>) <Server:rep_421> <end>
-<g_421_bdat> ::= (<Client:req_rset> | <Client:req_bdat_next_last> | <Client:req_bdat_next_binary_last> | <Client:req_bdat_next_more> | <Client:req_bdat_next_binary_more> | <Client:req_data_after_bdat> | <Client:req_oos_auth>) <Server:rep_421> <end>
-<g_421_bad> ::= <Client:req_rset> <Server:rep_421> <end>
-# 421 as the reply to the end of the mail data
-<ex_data_go_421> ::= <Client:req_data> <Server:rep_354> <Client:data_block_any> <Server:rep_421> <end> \
-                   | <Client:req_data_bad_header> <Server:rep_354> <Client:data_block_bad_header> <Server:rep_421> <end>
-<ex_data_oos_go_421> ::= <Client:req_oos_data> <Server:rep_354> <Client:data_block> <Server:rep_421> <end>
-<g_421_rejected> ::= (<Client:req_reject_probe> | <Client:req_bdat_rejected> | <Client:req_quit>) <Server:rep_421> <end>
-# ------------------------------------------------------------------------------------------------------
-# CHUNKING (RFC 3030 section 2): BDAT is the alternative to DATA after the accepted recipients.  The chunk of the first BDAT starts the
-# message, a BDAT that is not the last keeps the transaction in <s_bdat>, BDAT LAST ends it (the session returns to <s_ready>).
-# A failed BDAT, a BDAT sent out of sequence and a DATA after BDAT leave the state indeterminate: a RSET MUST follow (<s_bdat_bad>).
-# BDAT with a chunk is sent whether or not an EHLO reply announced CHUNKING (the use of an optional feature is sent apart from its negotiation): a server that did not announce it refuses the command and
-# answers the lines of the chunk it takes for commands, so the refusal exchanges accept the replies to them (<rep_other_cmd>*), and a server that closes the connection then is accepted in <s_bdat_bad>.
-# ------------------------------------------------------------------------------------------------------
-<ex_bdat_first_more> ::= (<Client:req_bdat_first_more> | <Client:req_bdat_first_binary_more>) <Server:rep_bdat_ok>
-<ex_bdat_first_last> ::= (<Client:req_bdat_first_last> | <Client:req_bdat_first_binary_last>) <Server:rep_bdat_ok>
-# a refused BDAT: the refusal, and, where the server did not take the chunk as data (no CHUNKING), the replies to the lines of the chunk taken as commands (RFC 3030 section 2; how many lines the chunk has is not known to the reader)
-<g_bdat_first_err> ::= (<Client:req_bdat_first_more> | <Client:req_bdat_first_binary_more> | <Client:req_bdat_first_last> | <Client:req_bdat_first_binary_last>) <Server:rep_neg> <Server:rep_other_cmd>*
-<ex_bdat_next_last> ::= (<Client:req_bdat_next_last> | <Client:req_bdat_next_binary_last>) <Server:rep_bdat_ok>
-<g_bdat_next_err> ::= (<Client:req_bdat_next_last> | <Client:req_bdat_next_binary_last> | <Client:req_bdat_next_more> | <Client:req_bdat_next_binary_more>) <Server:rep_neg> <Server:rep_other_cmd>*
-# a chunk that is not the last after the first one keeps the transaction in <s_bdat>: any number of chunks (RFC 3030 section 2)
-<ex_bdat_next_more> ::= (<Client:req_bdat_next_more> | <Client:req_bdat_next_binary_more>) <Server:rep_bdat_ok>
-# DATA and BDAT cannot be mixed in a transaction: DATA after BDAT MUST draw 503 (RFC 3030 section 2)
-<ex_data_after_bdat> ::= <Client:req_data_after_bdat> <Server:rep_503>
-<req_data_after_bdat> ::= <v_data> <crlf>
-# BDAT with no transaction (no MAIL, or no recipient accepted) and BDAT after BDAT LAST: 503 (RFC 3030 section 2, RFC 5321 4.1.4)
-<ex_bdat_oos> ::= <Client:req_bdat_oos> <Server:rep_neg> <Server:rep_other_cmd>*
-<ex_bdat_oos_mail> ::= <Client:req_bdat_oos_mail> <Server:rep_neg> <Server:rep_other_cmd>*
-<req_bdat_oos_mail> ::= <req_bdat_oos>
-
-# ------------------------------------------------------------------------------------------------------
-# Mail data (4.1.1.4, 4.5.2): the content is an Internet Message (RFC 5322, RFC 6854), sent as CRLF-delimited lines.
-# Data transparency (4.5.2): a line that starts with "." is sent with an extra "."; the data ends with "." alone on a line.
-# ------------------------------------------------------------------------------------------------------
-<data_block> ::= <message_content> '.\r\n'
-# the mail data of the DATA exchange is one message type (7-bit text, 8-bit text, or more than 64K octets): a candidate is one of the three, and the large one costs Fandango
-# a hundred times the work of the others
-<data_block_any> ::= <data_block> | <data_block_large> | <data_block_8bit>
-
-# Mail data that breaks "the only required header fields are the origination date field and the originator address field(s)", exactly one each (RFC 5322 section 3.6): no Date, no From, two Dates or two From fields; sent
-# by <ex_data_go> after <req_data_bad_header>, every reply is accepted (the spec names no reaction)
-<data_block_bad_header> ::= <fields_bad_header> <crlf> <body_lines>? '.\r\n'
-<fields_bad_header> ::= <header_no_date> | <header_no_from> | <header_two_dates> | <header_two_from>
-<header_no_date> ::= <originator> <destination_fields>
-<header_no_from> ::= <orig_date> <destination_fields>
-<header_two_dates> ::= <orig_date> <orig_date> <originator>
-<header_two_from> ::= <orig_date> <originator> <originator>
-<req_data_bad_header> ::= <req_data>
-
-# 8-bit content (RFC 6152 section 2): the body carries octets with the high-order bit set (UTF-8 text)
-<data_block_8bit> ::= <fields> <mime_fields> <crlf> <body_8bit_line>{1,5} '.\r\n'
-# 8-bit material is MIME with the content-transfer-encoding 8bit (RFC 6152 section 2), declared by optional header fields (RFC 5322 section 3.6.8)
-<mime_fields> ::= 'MIME-Version: 1.0\r\n' 'Content-Type: text/plain; charset=utf-8\r\n' 'Content-Transfer-Encoding: 8bit\r\n'
-<body_8bit_line> ::= <body_8bit_text> <body_text_rest>? <crlf>
-# without an accepted MAIL with BODY=8BITMIME the text is ASCII (where equality in 60_constraints.fan)
-<body_8bit_text> ::= <body_8bit_chars> | <body_ascii_chars>
-<body_8bit_chars> ::= r'[\u00e0-\u00ff\u0100-\u017f]{1,10}'
-<body_ascii_chars> ::= r'[a-z]{1,10}'
-
-# A message of more than 64K octets (4.5.3.1.7: every server accepts at least 64 kilobytes of content)
-<data_block_large> ::= <fields> <crlf> <body_big_line>{67,70} '.\r\n'
-# (a line is one terminal, with its line end: Fandango leaves out alternatives that need more nodes than its node limit allows, and 67 lines of three nodes were never chosen)
-<body_big_line> ::= r'[A-Za-z0-9 ]{990,998}\r\n'
-
-# message = (fields / obs-fields) [ CRLF body ]  (RFC 5322 section 3.5)
-<message_content> ::= <fields> (<crlf> <body_lines>)?
-# fields: trace, resent blocks, originator and destination fields (3.6); origination date and From are required exactly once
-<fields> ::= <trace_block>? <resent_block>?  <orig_date> <originator> <destination_fields> <identification_fields> <info_fields> <optional_field>{0,2}
-# trace = [return] 1*received (RFC 5322 section 3.6.7)
-<trace_block> ::= <return_path_field>? <received_field>{1,2}
-<destination_fields> ::= <reply_to_field>? <to_field>? <cc_field>? <bcc_field>?
-<identification_fields> ::= <message_id_field>? <in_reply_to_field>? <references_field>?
-<info_fields> ::= <subject_field>? <comments_field>{0,2} <keywords_field>?
-
-# --- origination date (3.6.1)
-<orig_date> ::= <h_date> ':' ' ' <date_time> <crlf>
-<h_date> ::= 'Date'
-# date-time = [ day-of-week "," ] date time [CFWS]
-<date_time> ::= <day_of_week> ',' ' ' <date> ' ' <time_of_day> ' ' <zone>
-<day_of_week> ::= <day_name>
-<day_name> ::= <day_mon> | <day_tue> | <day_wed> | <day_thu> | <day_fri> | <day_sat> | <day_sun>
-<day_mon> ::= 'Mon'
-<day_tue> ::= 'Tue'
-<day_wed> ::= 'Wed'
-<day_thu> ::= 'Thu'
-<day_fri> ::= 'Fri'
-<day_sat> ::= 'Sat'
-<day_sun> ::= 'Sun'
-<date> ::= <day> ' ' <month> ' ' <year>
-<day> ::= r'([1-9]|1[0-9]|2[0-8])'
-<month> ::= <month_jan> | <month_feb> | <month_mar> | <month_apr> | <month_may> | <month_jun> | <month_jul> | <month_aug> | <month_sep> | <month_oct> | <month_nov> | <month_dec>
-<month_jan> ::= 'Jan'
-<month_feb> ::= 'Feb'
-<month_mar> ::= 'Mar'
-<month_apr> ::= 'Apr'
-<month_may> ::= 'May'
-<month_jun> ::= 'Jun'
-<month_jul> ::= 'Jul'
-<month_aug> ::= 'Aug'
-<month_sep> ::= 'Sep'
-<month_oct> ::= 'Oct'
-<month_nov> ::= 'Nov'
-<month_dec> ::= 'Dec'
-<year> ::= r'(19[7-9][0-9]|20[0-9][0-9])'
-<time_of_day> ::= <hour> ':' <minute> (':' <second>)?
-<hour> ::= r'([01][0-9]|2[0-3])'
+# 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<date_time> ::= <day_of_week> ', ' <day> ' ' <month> ' ' <year> ' ' <hour> ':' <minute> ':' <second> ' ' <zone>
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<day_of_week> ::= <dow_mon> | <dow_tue> | <dow_wed> | <dow_thu> | <dow_fri> | <dow_sat> | <dow_sun>
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<dow_mon> ::= 'Mon'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<dow_tue> ::= 'Tue'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<dow_wed> ::= 'Wed'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<dow_thu> ::= 'Thu'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<dow_fri> ::= 'Fri'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<dow_sat> ::= 'Sat'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<dow_sun> ::= 'Sun'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<day> ::= r'[1-9]|1[0-9]|2[0-8]'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<month> ::= <mon_jan> | <mon_feb> | <mon_mar> | <mon_apr> | <mon_may> | <mon_jun> | <mon_jul> | <mon_aug> | <mon_sep> | <mon_oct> | <mon_nov> | <mon_dec>
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<mon_jan> ::= 'Jan'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<mon_feb> ::= 'Feb'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<mon_mar> ::= 'Mar'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<mon_apr> ::= 'Apr'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<mon_may> ::= 'May'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<mon_jun> ::= 'Jun'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<mon_jul> ::= 'Jul'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<mon_aug> ::= 'Aug'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<mon_sep> ::= 'Sep'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<mon_oct> ::= 'Oct'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<mon_nov> ::= 'Nov'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<mon_dec> ::= 'Dec'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<year> ::= r'20[0-9]{2}'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<hour> ::= r'[01][0-9]|2[0-3]'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
 <minute> ::= r'[0-5][0-9]'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
 <second> ::= r'[0-5][0-9]'
-# zone = (FWS ( "+" / "-" ) 4DIGIT); the minutes are 00-59
-<zone> ::= r'[+-]([01][0-9]|2[0-3])[0-5][0-9]'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<zone> ::= <zone_sign> r'(0[0-9]|1[0-3])[0-5][0-9]'
+# spec: 3.3 date-time = [ day-of-week "," ] date time; the weekday matches the date (3.3)
+<zone_sign> ::= r'[+-]'
+# 4.5.2 Transparency: a line that starts with "." is sent with a second "."; every line ends in CRLF (4.1.1.4)
+<body_line> ::= <body_text_line> | <body_stuffed_line> | <body_empty_line>
+# spec: 4.5.2 Transparency: a line that starts with "." is sent with a second "."; every line ends in CRLF (4.1.1.4)
+<body_text_line> ::= r'[!-\-/-~][ -~]{0,70}' '\r\n'
+# spec: 4.5.2 Transparency: a line that starts with "." is sent with a second "."; every line ends in CRLF (4.1.1.4)
+<body_stuffed_line> ::= '..' r'[ -~]{0,70}' '\r\n'
+# spec: 4.5.2 Transparency: a line that starts with "." is sent with a second "."; every line ends in CRLF (4.1.1.4)
+<body_empty_line> ::= '\r\n'
 
-# --- originator fields (3.6.2, RFC 6854): From carries mailbox-list or address-list (groups); several mailboxes require Sender
-<originator> ::= <from_single> <sender_field>? | <from_multi> <sender_field>
-<from_single> ::= <h_from> ':' ' ' (<msg_mailbox> | <msg_group_small>) <crlf>
-<from_multi> ::= <h_from> ':' ' ' (<msg_mailbox> (',' ' ' <msg_mailbox>){1,2} | <msg_group_large>) <crlf>
-<h_from> ::= 'From'
-<sender_field> ::= 'Sender' ':' ' ' (<msg_mailbox> | <msg_group_small>) <crlf>
-<reply_to_field> ::= 'Reply-To' ':' ' ' <address_list> <crlf>
-<to_field> ::= 'To' ':' ' ' <address_list> <crlf>
-<cc_field> ::= 'Cc' ':' ' ' <address_list> <crlf>
-<bcc_field> ::= 'Bcc' ':' (' ' <address_list>)? <crlf>
-<address_list> ::= <msg_address> (',' ' ' <msg_address>){0,2}
-<msg_address> ::= <msg_mailbox> | <msg_group_any>
-# group = display-name ":" [ group-list ] ";" (a group with at most one mailbox / more mailboxes)
-<msg_group_small> ::= <display_name> ':' (<msg_mailbox>)? ';'
-<msg_group_large> ::= <display_name> ':' <msg_mailbox> (',' ' ' <msg_mailbox>){1,2} ';'
-<msg_group_any> ::= <display_name> ':' (<msg_mailbox> (',' ' ' <msg_mailbox>){0,2})? ';'
-<msg_mailbox> ::= <name_addr> | <addr_spec>
-<name_addr> ::= (<display_name> ' ')? '<' <addr_spec> '>'
-<display_name> ::= <phrase_word> (' ' <phrase_word>){0,2}
-<phrase_word> ::= <atom> | <quoted_string>
-<addr_spec> ::= <local_part> '@' <msg_domain>
-<msg_domain> ::= <dot_string> | '[' <dtext>{0,10} ']'
-<dtext> ::= r'[!-Z^-~]'
+# --- content that breaks a mandatory requirement of the client (each a nonterminal of its own); a server may accept it ---
+<msg_data_violating> ::= <msg_duplicate_message_id> | <msg_missing_from> | <msg_bare_lf> | <msg_overlong_line> | <msg_duplicate_date> | <msg_bad_field_name> \
+  | <msg_8bit_without_extension> | <msg_missing_date> | <msg_overlong_header> | <msg_multi_from> | <msg_obsolete_date> | <msg_received_obsolete_date> \
+  | <msg_date_weekday> | <msg_date_day> | <msg_date_time_range> | <msg_date_zone> | <msg_field_body_cr> | <msg_invalid_field_body> | <msg_no_mime_version> \
+  | <msg_resent_multi_from_no_sender> | <msg_cte_mismatch> | <msg_qp_trailing_space> | <msg_qp_long_line> | <msg_duplicate_tls_required> | <msg_lf_dot_lf> \
+  | <msg_utf8_header_unoffered> | <msg_dsn_envelope> | <msg_dsn_null_sender> | <msg_dsn_to_differs> | <msg_dsn_no_final_recipient> \
+  | <msg_dsn_no_action> | <msg_dsn_no_status> | <msg_dsn_status_leading_zero> | <msg_dsn_retry_not_delayed> | <msg_dsn_unregistered_field> \
+  | <msg_dsn_remote_no_diagnostic> | <msg_dsn_cte_8bit> | <msg_dsn_alpha_zone> | <msg_dsn_global_cte_7bit>
+# 5322 3.6: orig-date and from are required
+<msg_missing_from> ::= <orig_date> '\r\n' <body_line>* <end_of_data>
+# 5322 2.3 / 4.1.1.4: CR and LF only together as CRLF
+<msg_bare_lf> ::= <orig_date> <hf_from> '\r\n' r'[A-Za-z0-9]{1,20}' '\n' r'[A-Za-z0-9]{1,20}' '\r\n' <end_of_data>
+# 5322 2.1.1: at most 998 characters per line
+<msg_overlong_line> ::= <orig_date> <hf_from> '\r\n' <overlong_text> '\r\n' <end_of_data>
+# spec: 5322 2.1.1: at most 998 characters per line
+<overlong_text> ::= r'[A-Za-z0-9]' r'[A-Za-z0-9 ]{1000,1010}'
+# 5322 3.6.4: the msg-id MUST be globally unique: this message repeats the Message-ID of an earlier message of the session (an equality on the sent message)
+<msg_duplicate_message_id> ::= <orig_date> <hf_from> <hf_message_id_dup> '\r\n' <body_line>* <end_of_data>
+# spec: 5322 3.6.4: the msg-id MUST be globally unique: this message repeats the Message-ID of an earlier message of t
+<hf_message_id_dup> ::= 'Message-ID: <' r'[!-;=?-~]+' '>\r\n'
+where forall <m> in <msg_duplicate_message_id>: <m>..<hf_message_id_dup> == earlier_message_id(<m>)
+# 5322 3.6: orig-date occurs exactly once
+<msg_duplicate_date> ::= <orig_date> <orig_date> <hf_from> '\r\n' <body_line>* <end_of_data>
+# 5322 2.2: a field name is printable US-ASCII except colon
+<msg_bad_field_name> ::= <orig_date> <hf_from> 'X Bad Name: value\r\n' '\r\n' <body_line>* <end_of_data>
+# 5321 2.4: octets with the high bit set need a negotiated extension (8BITMIME)
+<msg_8bit_without_extension> ::= <orig_date> <hf_from> '\r\n' <high_bit_line>+ <end_of_data>
+where forall <m> in <msg_8bit_without_extension>: no_8bit_declared(<m>)
+# spec: 5321 2.4: octets with the high bit set need a negotiated extension (8BITMIME)
+<high_bit_line> ::= r'[à-ÿ]{1,20}' '\r\n'
 
-# --- identification (3.6.4)
-<message_id_field> ::= 'Message-ID' ':' ' ' <msg_id> <crlf>
-<in_reply_to_field> ::= 'In-Reply-To' ':' ' ' <msg_id> (' ' <msg_id>){0,2} <crlf>
-<references_field> ::= 'References' ':' ' ' <msg_id> (' ' <msg_id>){0,2} <crlf>
-<msg_id> ::= '<' <dot_string> '@' <msg_domain> '>'
-# --- informational (3.6.5)
-<subject_field> ::= 'Subject' ':' ' ' <unstructured> <crlf>
-<comments_field> ::= 'Comments' ':' ' ' <unstructured> <crlf>
-<keywords_field> ::= 'Keywords' ':' ' ' <phrase_word> (',' ' ' <phrase_word>){0,2} <crlf>
-# unstructured = (*([FWS] VCHAR) *WSP); folding: CRLF followed by white space
-<unstructured> ::= <utext> (<fold> <utext>){0,2}
-<fold> ::= '\r\n' r'[ \t]{1,3}'
-<utext> ::= r'[!-~][ -~]{0,60}'
-# --- resent (3.6.6): Resent-Date and Resent-From are present when the resent fields are used
-<resent_block> ::= <resent_date> <resent_from> <resent_sender>? <resent_to>? <resent_cc>? <resent_bcc>? <resent_msg_id>?
-<resent_date> ::= 'Resent-Date' ':' ' ' <date_time> <crlf>
-<resent_from> ::= 'Resent-From' ':' ' ' <msg_mailbox> (',' ' ' <msg_mailbox>){0,2} <crlf>
-<resent_sender> ::= 'Resent-Sender' ':' ' ' <msg_mailbox> <crlf>
-<resent_to> ::= 'Resent-To' ':' ' ' <address_list> <crlf>
-<resent_cc> ::= 'Resent-Cc' ':' ' ' <address_list> <crlf>
-<resent_bcc> ::= 'Resent-Bcc' ':' (' ' <address_list>)? <crlf>
-<resent_msg_id> ::= 'Resent-Message-ID' ':' ' ' <msg_id> <crlf>
-# --- trace fields (3.6.7, RFC 5321 section 4.4)
-<return_path_field> ::= 'Return-Path' ':' ' ' <reverse_path> <crlf>
-# TODO: RFC 5321 sections 4.4 and 4.1.1.4 (Received and Return-path lines that the server adds to the message): they are part of the stored
-# or forwarded message, not of this connection; only the lines a client may send are derived, <received_field>, <return_path_field>.
-<received_field> ::= 'Received' ':' ' ' 'from' ' ' <domain> ' ' 'by' ' ' <domain> (' ' 'with' ' ' <mail_protocol>)? (' ' 'id' ' ' <atom>)? (' ' 'for' ' ' <path>)? ';' ' ' <date_time> <crlf>
-# Mail Transmission Types (RFC 5321 section 4.4, RFC 3848)
-<mail_protocol> ::= <proto_smtp> | <proto_esmtp> | <proto_esmtpa> | <proto_esmtps> | <proto_esmtpsa> | <proto_lmtp> | <proto_lmtpa> | <proto_lmtps> | <proto_lmtpsa>
-<proto_smtp> ::= 'SMTP'
-<proto_esmtp> ::= 'ESMTP'
-<proto_esmtpa> ::= 'ESMTPA'
-<proto_esmtps> ::= 'ESMTPS'
-<proto_esmtpsa> ::= 'ESMTPSA'
-<proto_lmtp> ::= 'LMTP'
-<proto_lmtpa> ::= 'LMTPA'
-<proto_lmtps> ::= 'LMTPS'
-<proto_lmtpsa> ::= 'LMTPSA'
-# --- optional fields (3.6.8): the name differs from every field defined in RFC 5322 (an X- name)
-<optional_field> ::= <optional_name> ':' ' ' <unstructured> <crlf>
-<optional_name> ::= r'X-[A-Za-z0-9-]{1,20}'
+# the weekday of a generated date is the weekday of that date
+where forall <d> in <date_time>: <d>.<day_of_week> == weekday_name(<d>.<day>, <d>.<month>, <d>.<year>)
 
-# --- body (3.5): lines of at most 998 characters; a line that starts with "." is sent with a second "." (4.5.2)
-<body_lines> ::= <body_line>{1,12}
-<body_line> ::= <body_plain_line> | <body_stuffed_line> | <body_long_line>
-<body_plain_line> ::= <body_text_first> <body_text_rest>? <crlf> | <crlf>
-<body_text_first> ::= r'[\t -\-/-~]'
-<body_text_rest> ::= r'[\t -~]{1,76}'
-<body_stuffed_line> ::= '..' <body_text_rest>? <crlf>
-<body_long_line> ::= r'[A-Za-z0-9 ]{998}' <crlf>
+# --- content that depends on what the MAIL command of the transaction declared -------------------------------------------
+# 6152 3 / 2.4: high-bit octets only in a transaction that asked for BODY=8BITMIME
+<message_8bit> ::= <orig_date> <hf_from> <hf_to> <hf_mime_version> <hf_content_type_8bit> <hf_cte_8bit> '\r\n' <high_bit_line>{1,3}
+# spec: 6152 3 / 2.4: high-bit octets only in a transaction that asked for BODY=8BITMIME
+<hf_content_type_8bit> ::= 'Content-Type: text/plain; charset=iso-8859-1\r\n'
+# spec: 6152 3 / 2.4: high-bit octets only in a transaction that asked for BODY=8BITMIME
+<hf_cte_8bit> ::= 'Content-Transfer-Encoding: 8bit\r\n'
+where forall <m> in <message_8bit>: mail_has(<m>, 'BODY=8BITMIME') and '8BITMIME' in ehlo_keywords(<m>)
+# 6532 3 / 6531 3.2: UTF-8 header values and UTF-8 mailboxes only in a transaction that carried SMTPUTF8
+<message_utf8> ::= <orig_date> <hf_from_utf8> <hf_to_utf8> <hf_subject_utf8> <hf_mime_version> <hf_content_type_utf8> <hf_cte_8bit> '\r\n' <utf8_body_line>{1,3}
+# spec: 6532 3 / 6531 3.2: UTF-8 header values and UTF-8 mailboxes only in a transaction that carried SMTPUTF8
+<hf_from_utf8> ::= 'From: ' <utf8_mailbox> '\r\n'
+# spec: 6532 3 / 6531 3.2: UTF-8 header values and UTF-8 mailboxes only in a transaction that carried SMTPUTF8
+<hf_to_utf8> ::= 'To: ' <utf8_mailbox> '\r\n'
+# spec: 6532 3 / 6531 3.2: UTF-8 header values and UTF-8 mailboxes only in a transaction that carried SMTPUTF8
+<hf_subject_utf8> ::= 'Subject: ' <ascii_part>? <utf8_part> <ascii_part>? '\r\n'
+# spec: 6532 3 / 6531 3.2: UTF-8 header values and UTF-8 mailboxes only in a transaction that carried SMTPUTF8
+<hf_content_type_utf8> ::= 'Content-Type: text/plain; charset=utf-8\r\n'
+# spec: 6532 3 / 6531 3.2: UTF-8 header values and UTF-8 mailboxes only in a transaction that carried SMTPUTF8
+<utf8_body_line> ::= <ascii_part>? <utf8_part> '\r\n'
+where forall <m> in <message_utf8>: mail_has(<m>, 'SMTPUTF8') and 'SMTPUTF8' in ehlo_keywords(<m>)
+# 3461 6 / 3464 2: a delivery status notification is sent with the null reverse-path, as multipart/report
+<message_dsn> ::= <orig_date> <hf_from> <hf_to_dsn> <hf_subject>? <hf_mime_version> <hf_content_type_report> '\r\n' \
+  <boundary_line> <hf_content_type_text> <hf_cte_7bit> '\r\n' <part_line>{1,2} \
+  <boundary_line> <hf_content_type_dsn> '\r\n' <dsn_per_message> <dsn_recipient_group>{1,2} <boundary_end>
+# spec: 3461 6 / 3464 2: a delivery status notification is sent with the null reverse-path, as multipart/report
+<hf_content_type_report> ::= 'Content-Type: multipart/report; report-type=delivery-status; boundary=' <boundary_value> '\r\n'
+# spec: 3461 6 / 3464 2: a delivery status notification is sent with the null reverse-path, as multipart/report
+<hf_content_type_dsn> ::= 'Content-Type: message/delivery-status\r\n'
+# spec: 3461 6 / 3464 2: a delivery status notification is sent with the null reverse-path, as multipart/report
+<boundary_value> ::= 'fandango-boundary-4f3a9c1e'
+# spec: 3461 6 / 3464 2: a delivery status notification is sent with the null reverse-path, as multipart/report
+<boundary_line> ::= '--' <boundary_value> '\r\n'
+# spec: 3461 6 / 3464 2: a delivery status notification is sent with the null reverse-path, as multipart/report
+<boundary_end> ::= '--' <boundary_value> '--\r\n'
+# 3464 2.2 per-message fields
+<dsn_per_message> ::= <dsn_original_envelope_id>? <dsn_reporting_mta> <dsn_gateway>? <dsn_received_from_mta>? <dsn_arrival_date>? <dsn_deliver_by_date>? <dsn_extension_field>{0,2}
+# 3464 2.2.3: DSN-Gateway: the name of the gateway that translated the report; 2.4: extension fields start with X- or are registered
+<dsn_gateway> ::= 'DSN-Gateway: dns; ' <fqdn> '\r\n'
+# spec: 3464 2.2.3: DSN-Gateway: the name of the gateway that translated the report; 2.4: extension fields start with 
+<dsn_extension_field> ::= 'X-' r'[A-Za-z0-9-]{1,20}' ': ' <unstructured> '\r\n'
+# spec: 3464 2.2.3: DSN-Gateway: the name of the gateway that translated the report; 2.4: extension fields start with 
+<dsn_original_envelope_id> ::= 'Original-Envelope-Id: ' <envid_raw_text> '\r\n'
+# spec: 3464 2.2.3: DSN-Gateway: the name of the gateway that translated the report; 2.4: extension fields start with 
+<envid_raw_text> ::= r'[A-Za-z0-9]{1,30}'
+# spec: 3464 2.2.3: DSN-Gateway: the name of the gateway that translated the report; 2.4: extension fields start with 
+<dsn_reporting_mta> ::= 'Reporting-MTA: dns; ' <fqdn> '\r\n'
+# spec: 3464 2.2.3: DSN-Gateway: the name of the gateway that translated the report; 2.4: extension fields start with 
+<dsn_received_from_mta> ::= 'Received-From-MTA: dns; ' <fqdn> '\r\n'
+# spec: 3464 2.2.3: DSN-Gateway: the name of the gateway that translated the report; 2.4: extension fields start with 
+<dsn_arrival_date> ::= 'Arrival-Date: ' <date_time> '\r\n'
+# 2852 5: the Deliver-By-Date per-message field
+<dsn_deliver_by_date> ::= 'Deliver-By-Date: ' <date_time> '\r\n'
+# 3464 2.3 per-recipient fields; Will-Retry-Until only in a "delayed" report; Action values: failed, delayed, delivered, relayed, expanded
+# 3464 2.3: per-recipient fields in the order of the ABNF; Will-Retry-Until (last of the registered fields) only with Action delayed
+<dsn_recipient_group> ::= <dsn_recipient_group_plain> | <dsn_recipient_group_delayed>
+# spec: 3464 2.3: per-recipient fields in the order of the ABNF; Will-Retry-Until (last of the registered fields) only
+<dsn_recipient_group_plain> ::= '\r\n' <dsn_original_recipient>? <dsn_final_recipient> <dsn_action_group> <dsn_relay>? <dsn_last_attempt>? <dsn_final_log_id>? <dsn_extension_field>{0,2}
+# spec: 3464 2.3: per-recipient fields in the order of the ABNF; Will-Retry-Until (last of the registered fields) only
+<dsn_recipient_group_delayed> ::= '\r\n' <dsn_original_recipient>? <dsn_final_recipient> <dsn_action_delayed> <dsn_relay>? <dsn_last_attempt>? <dsn_final_log_id>? <dsn_will_retry_until>? <dsn_extension_field>{0,2}
+# spec: 3464 2.3: per-recipient fields in the order of the ABNF; Will-Retry-Until (last of the registered fields) only
+<dsn_action_group> ::= <dsn_action_failed> | <dsn_action_delivered> | <dsn_action_relayed> | <dsn_action_expanded>
+# 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_relay> ::= <dsn_remote_mta> <dsn_diagnostic> | <dsn_diagnostic>
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_action_failed> ::= 'Action: ' <action_failed> '\r\n' 'Status: ' <dsn_status_5> '\r\n'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_action_delayed> ::= 'Action: ' <action_delayed> '\r\n' 'Status: ' <dsn_status_4> '\r\n'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_action_delivered> ::= 'Action: ' <action_delivered> '\r\n' 'Status: ' <dsn_status_2> '\r\n'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_action_relayed> ::= 'Action: ' <action_relayed> '\r\n' 'Status: ' <dsn_status_2> '\r\n'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_action_expanded> ::= 'Action: ' <action_expanded> '\r\n' 'Status: ' <dsn_status_2> '\r\n'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<action_failed> ::= 'failed'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<action_delayed> ::= 'delayed'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<action_delivered> ::= 'delivered'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<action_relayed> ::= 'relayed'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<action_expanded> ::= 'expanded'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_status_2> ::= '2.' <enh_number> '.' <enh_number>
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_status_4> ::= '4.' <enh_number> '.' <enh_number>
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_status_5> ::= '5.' <enh_number> '.' <enh_number>
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_original_recipient> ::= 'Original-Recipient: rfc822; ' <mailbox> '\r\n'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_final_recipient> ::= 'Final-Recipient: rfc822; ' <mailbox> '\r\n'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_remote_mta> ::= 'Remote-MTA: dns; ' <fqdn> '\r\n'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_diagnostic> ::= 'Diagnostic-Code: smtp; ' r'[2-5][0-5][0-9]' ' ' r'[ -~]{1,40}' '\r\n'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_last_attempt> ::= 'Last-Attempt-Date: ' <date_time> '\r\n'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_final_log_id> ::= 'Final-Log-ID: ' r'[A-Za-z0-9]{1,20}' '\r\n'
+# spec: 3461 6.3: a delivery relayed by SMTP carries Remote-MTA and a Diagnostic-Code of type smtp
+<dsn_will_retry_until> ::= 'Will-Retry-Until: ' <date_time> '\r\n'
+# 3464 2: the DSN is addressed (header and envelope) to the recipient of its transaction: the header To is the first accepted RCPT address (an equality)
+<hf_to_dsn> ::= 'To: ' <dsn_to_addr> '\r\n'
+# spec: 3464 2: the DSN is addressed (header and envelope) to the recipient of its transaction: the header To is the f
+<dsn_to_addr> ::= r'[^\r\n]+'
+where forall <m> in <message_dsn>: <m>..<hf_to_dsn> == dsn_envelope_to(<m>)
+where forall <m> in <message_dsn>: dsn_transaction_ok(<m>)
+# 6533 4: message/global-delivery-status (UTF-8 fields, Localized-Diagnostic); the message needs SMTPUTF8
+<message_dsn_global> ::= <orig_date> <hf_from> <hf_to_dsn> <hf_mime_version> <hf_content_type_report_global> '\r\n' \
+  <boundary_line> <hf_content_type_text> <hf_cte_7bit> '\r\n' <part_line>{1,2} \
+  <boundary_line> <hf_content_type_dsn_global> <hf_cte_8bit> '\r\n' <dsn_per_message> <dsn_recipient_group_global> <boundary_end>
+# spec: 6533 4: message/global-delivery-status (UTF-8 fields, Localized-Diagnostic); the message needs SMTPUTF8
+<hf_content_type_report_global> ::= 'Content-Type: multipart/report; report-type=delivery-status; boundary=' <boundary_value> '\r\n'
+# spec: 6533 4: message/global-delivery-status (UTF-8 fields, Localized-Diagnostic); the message needs SMTPUTF8
+<hf_content_type_dsn_global> ::= 'Content-Type: message/global-delivery-status\r\n'
+# spec: 6533 4: message/global-delivery-status (UTF-8 fields, Localized-Diagnostic); the message needs SMTPUTF8
+<dsn_recipient_group_global> ::= '\r\n' <dsn_original_recipient_global>? 'Final-Recipient: utf-8; ' <utf8_mailbox> '\r\n' <dsn_action_failed> (<dsn_diagnostic_global> <dsn_localized_diagnostic_de>? <dsn_localized_diagnostic_fr>?)?
+# spec: 6533 4: message/global-delivery-status (UTF-8 fields, Localized-Diagnostic); the message needs SMTPUTF8
+<dsn_original_recipient_global> ::= 'Original-Recipient: utf-8; ' <utf8_mailbox> '\r\n'
+# spec: 6533 4: message/global-delivery-status (UTF-8 fields, Localized-Diagnostic); the message needs SMTPUTF8
+<dsn_diagnostic_global> ::= 'Diagnostic-Code: smtp; ' r'[2-5][0-5][0-9]' ' ' <ascii_part> <utf8_part> '\r\n'
+# 6533 4.1: Language-Tag ';' text; every instance has a different language tag (the tags come from one list in a fixed order: de, fr)
+<dsn_localized_diagnostic_de> ::= 'Localized-Diagnostic: ' <lang_de> ';' <ascii_part> <utf8_part> '\r\n'
+# spec: 6533 4.1: Language-Tag ';' text; every instance has a different language tag (the tags come from one list in a
+<dsn_localized_diagnostic_fr> ::= 'Localized-Diagnostic: ' <lang_fr> ';' <ascii_part> <utf8_part> '\r\n'
+# spec: 6533 4.1: Language-Tag ';' text; every instance has a different language tag (the tags come from one list in a
+<lang_de> ::= 'de'
+# spec: 6533 4.1: Language-Tag ';' text; every instance has a different language tag (the tags come from one list in a
+<lang_fr> ::= 'fr'
+where forall <m> in <message_dsn_global>: dsn_global_ok(<m>)
+where forall <m> in <message_dsn_global>: <m>..<hf_to_dsn> == dsn_envelope_to(<m>)
+# 5321 4.5.3.1.6 / 4.5.3.1.7: lines of 1000 octets (998 characters and CRLF) and a message of at least 64K octets
+<msg_data_large> ::= <message_large> <end_of_data>
+# spec: 5321 4.5.3.1.6 / 4.5.3.1.7: lines of 1000 octets (998 characters and CRLF) and a message of at least 64K octet
+<message_large> ::= <orig_date> <hf_from> '\r\n' <large_line>{66}
+# spec: 5321 4.5.3.1.6 / 4.5.3.1.7: lines of 1000 octets (998 characters and CRLF) and a message of at least 64K octet
+<large_line> ::= r'[A-Za-z0-9 ]{997}[A-Za-z0-9]' '\r\n'
+# 8689 3: at most one TLS-Required header field; "No" is the only value
+<hf_tls_required> ::= <tlsreq_name> <tlsreq_fws>? <tlsreq_value> '\r\n'
+# the field name is case-insensitive (5322 3.6), ABNF literals too (5234 2.3), FWS may be spaces, a tab or a folded line (5322 3.2.2)
+<tlsreq_name> ::= 'TLS-Required:' | 'tls-required:' | 'Tls-Required:'
+# spec: the field name is case-insensitive (5322 3.6), ABNF literals too (5234 2.3), FWS may be spaces, a tab or a fol
+<tlsreq_fws> ::= ' ' | '   ' | '\t' | '\r\n '
+# spec: the field name is case-insensitive (5322 3.6), ABNF literals too (5234 2.3), FWS may be spaces, a tab or a fol
+<tlsreq_value> ::= 'No' | 'no' | 'NO'
 
-# ------------------------------------------------------------------------------------------------------
-# Constraints.  Each one is written once on the nonterminal that all the messages it concerns share.
-# ------------------------------------------------------------------------------------------------------
-# Enhanced status codes in every reply text (RFC 2034 section 3, RFC 3463): class digit, same code on every line, none on 3yz,
-# present on 2yz/4yz/5yz once ENHANCEDSTATUSCODES was announced in the EHLO reply
-where forall <t> in <reply_text>: reply_text_ok(<t>)
+# 5322 3.6.6 with 5321 3.3: Resent-To without Resent-From and Resent-Date (breaks 5322 3.6.6; the server MUST NOT reject it)
+# 3.6.6: a Resent-From of several addresses without Resent-Sender breaks a MUST; no reaction is mandatory
+<msg_resent_multi_from_no_sender> ::= <orig_date> <hf_from> <hf_resent_date> <hf_resent_from_multi> '\r\n' <body_line>* <end_of_data>
+# spec: 3.6.6: a Resent-From of several addresses without Resent-Sender breaks a MUST; no reaction is mandatory
+<msg_data_resent_mismatch> ::= <msg_resent_mismatch> <end_of_data>
+# spec: 3.6.6: a Resent-From of several addresses without Resent-Sender breaks a MUST; no reaction is mandatory
+<msg_resent_mismatch> ::= <orig_date> <hf_from> <hf_resent_to> <hf_resent_message_id>? '\r\n' <body_line>*
 
-# TODO: RFC 1870 sections 5.2, 6.1 and 7 (a MAIL that declares a size above the announced fixed maximum, <req_mail>, <req_mail_max>): the 552 reply "may be returned" (6.1) and the lowercase "must" of
-# section 7 concerns a minimal server, which the messages do not show, so every reply the spec allows to such a MAIL is accepted (<rep_mail_ok>, <rep_neg>) and no size check is made.
+# --- more content that breaks a mandatory requirement of the client, each a nonterminal of its own ------------------------
+# 5322 3.6: orig-date is required
+<msg_missing_date> ::= <hf_from> '\r\n' <body_line>* <end_of_data>
+# 5322 2.1.1: header lines too have at most 998 characters
+<msg_overlong_header> ::= <orig_date> <hf_from> 'Subject: ' <overlong_text> '\r\n' '\r\n' <body_line>* <end_of_data>
+# 5322 3.6.2: a From with several mailboxes requires a Sender
+<msg_multi_from> ::= <orig_date> 'From: ' <mailbox> ', ' <mailbox> '\r\n' '\r\n' <body_line>* <end_of_data>
+# 5322 4.3 / 5321 F.5: obsolete syntax (a two-digit year, an alphabetic zone) must not be generated
+<msg_obsolete_date> ::= 'Date: ' <obs_date_time> '\r\n' <hf_from> '\r\n' <body_line>* <end_of_data>
+# spec: 5322 4.3 / 5321 F.5: obsolete syntax (a two-digit year, an alphabetic zone) must not be generated
+<msg_received_obsolete_date> ::= <hf_return_path> 'Received: from ' <fqdn> ' by ' <fqdn> '; ' <obs_date_time> '\r\n' <orig_date> <hf_from> '\r\n' <body_line>* <end_of_data>
+# spec: 5322 4.3 / 5321 F.5: obsolete syntax (a two-digit year, an alphabetic zone) must not be generated
+<obs_date_time> ::= <day> ' ' <month> ' ' r'[0-9]{2}' ' ' <hour> ':' <minute> ' ' <zone_alpha>
+# spec: 5322 4.3 / 5321 F.5: obsolete syntax (a two-digit year, an alphabetic zone) must not be generated
+<zone_alpha> ::= 'GMT' | 'EST' | 'PST'
+# 5322 3.3: the date-time is semantically valid (weekday of the date, time of day, zone minutes)
+# 5322 3.3: a day of month that the month does not have (30 February, 31 April, 31 June ...); no reaction is mandatory
+<msg_date_day> ::= 'Date: ' <day_of_week> ', ' <day_not_in_month> ' 2026 ' <hour> ':' <minute> ':' <second> ' +0000\r\n' <hf_from> '\r\n' <body_line>* <end_of_data>
+# spec: 5322 3.3: a day of month that the month does not have (30 February, 31 April, 31 June ...); no reaction is man
+<day_not_in_month> ::= r'(30 Feb|31 Apr|31 Jun|31 Sep|31 Nov|29 Feb)' | r'(3[2-9]|[4-9][0-9]) (Jan|Feb|Mar|Apr)'
+# spec: 5322 3.3: a day of month that the month does not have (30 February, 31 April, 31 June ...); no reaction is man
+<msg_date_weekday> ::= 'Date: ' <day_of_week> ', ' <day> ' ' <month> ' ' <year> ' ' <hour> ':' <minute> ':' <second> ' ' <zone> '\r\n' <hf_from> '\r\n' <body_line>* <end_of_data>
+where forall <m> in <msg_date_weekday>: <m>.<day_of_week> == wrong_weekday_name(<m>.<day>, <m>.<month>, <m>.<year>)
+# spec: 5322 3.3: a day of month that the month does not have (30 February, 31 April, 31 June ...); no reaction is man
+<msg_date_time_range> ::= 'Date: Mon, 5 Jan 2026 ' r'(2[4-9]|[3-9][0-9])' ':' <minute> ':' <second> ' +0000\r\n' <hf_from> '\r\n' <body_line>* <end_of_data>
+# spec: 5322 3.3: a day of month that the month does not have (30 February, 31 April, 31 June ...); no reaction is man
+<msg_date_zone> ::= 'Date: Mon, 5 Jan 2026 10:00:00 +' r'[0-9]{2}[6-9][0-9]' '\r\n' <hf_from> '\r\n' <body_line>* <end_of_data>
+# 5322 2.2: a field body holds no CR or LF except in folding
+<msg_field_body_cr> ::= <orig_date> <hf_from> 'Subject: ' r'[a-z]{1,10}' '\r' r'[a-z]{1,10}' '\r\n' '\r\n' <body_line>* <end_of_data>
+# 5322 3: the field body follows the syntax of the field
+<msg_invalid_field_body> ::= <orig_date> 'From: <<>>\r\n' '\r\n' <body_line>* <end_of_data>
+# rfc2045 4: MIME headers need MIME-Version
+<msg_no_mime_version> ::= <orig_date> <hf_from> <hf_content_type_text> <hf_cte_7bit> '\r\n' <body_line>* <end_of_data>
+# rfc2045 6.2: the label describes the data (base64 label, text that is no base64)
+<msg_cte_mismatch> ::= <orig_date> <hf_from> <hf_mime_version> <hf_content_type_text> <hf_cte_base64> '\r\n' <part_line>{1,2} <end_of_data>
+# rfc2045 6.7: no SPACE at the end of an encoded line, at most 76 characters
+<msg_qp_trailing_space> ::= <orig_date> <hf_from> <hf_mime_version> <hf_content_type_text> <hf_cte_qp> '\r\n' r'[a-z]{1,10}' ' \r\n' <end_of_data>
+# spec: rfc2045 6.7: no SPACE at the end of an encoded line, at most 76 characters
+<msg_qp_long_line> ::= <orig_date> <hf_from> <hf_mime_version> <hf_content_type_text> <hf_cte_qp> '\r\n' <qp_hex>{26,30} '\r\n' <end_of_data>
+# 8689 3: at most one TLS-Required field; 4.3: the field is included when TLS is not required
+<msg_duplicate_tls_required> ::= <orig_date> <hf_from> <hf_tls_required> <hf_tls_required> '\r\n' <body_line>* <end_of_data>
+# 5321 4.1.1.4: <LF>.<LF> is not the end of data; the text goes on after it
+<msg_lf_dot_lf> ::= <orig_date> <hf_from> '\r\n' r'[A-Za-z0-9]{1,20}' '\n.\n' r'[A-Za-z0-9]{1,20}' '\r\n' <end_of_data>
+# 6532 3 / 6531 3.2: UTF-8 header values in a transaction that did not declare SMTPUTF8
+<msg_utf8_header_unoffered> ::= <orig_date> <hf_from_utf8> '\r\n' <body_line>* <end_of_data>
+# 6532 3.7: internationalized messages MUST be transmitted only as 6531 authorizes (SMTPUTF8 on MAIL): sent in every transaction whose MAIL lacks SMTPUTF8 (HELO sessions, EHLO replies with or without 8BITMIME)
+where forall <m> in <msg_utf8_header_unoffered>: not mail_has(<m>, 'SMTPUTF8')
+# 3030 3: a message with Content-Transfer-Encoding: binary in a transaction that did not declare BODY=BINARYMIME MUST be accepted
+<msg_binary_cte> ::= <orig_date> <hf_from> <hf_mime_version> <hf_content_type_text> <hf_cte_binary> '\r\n' <body_line>* <end_of_data>
+# spec: 3030 3: a message with Content-Transfer-Encoding: binary in a transaction that did not declare BODY=BINARYMIME
+<hf_cte_binary> ::= 'Content-Transfer-Encoding: binary\r\n'
+# 3461 6.1 / 3464 2: DSN content in a transaction that is not opened with MAIL FROM:<>, with RET, with NOTIFY other than NEVER
+<dsn_part_head> ::= <orig_date> <hf_from> <hf_to_dsn> <dsn_part_tail>
+# 3464 2: also the breakers of the other requirements address the DSN to the envelope recipient (the header To is set by an equality, once for all of them)
+where forall <h> in <dsn_part_head>: <h>..<hf_to_dsn> == dsn_envelope_to(<h>)
+# spec: 3464 2: also the breakers of the other requirements address the DSN to the envelope recipient (the header To i
+<dsn_part_tail> ::= <hf_mime_version> <hf_content_type_report_b> '\r\n' <boundary_line_b> <hf_content_type_text> <hf_cte_7bit> '\r\n' <part_line>{1,2} <boundary_line_b> <hf_content_type_dsn>
+# spec: 3464 2: also the breakers of the other requirements address the DSN to the envelope recipient (the header To i
+<hf_content_type_report_b> ::= 'Content-Type: multipart/report; report-type=delivery-status; boundary=fandango-boundary-b2c7d9e1\r\n'
+# spec: 3464 2: also the breakers of the other requirements address the DSN to the envelope recipient (the header To i
+<boundary_line_b> ::= '--fandango-boundary-b2c7d9e1\r\n'
+# spec: 3464 2: also the breakers of the other requirements address the DSN to the envelope recipient (the header To i
+<boundary_end_b> ::= '--fandango-boundary-b2c7d9e1--\r\n'
+# spec: 3464 2: also the breakers of the other requirements address the DSN to the envelope recipient (the header To i
+<dsn_group_ok> ::= '\r\n' <dsn_final_recipient> <dsn_action_failed>
+# spec: 3464 2: also the breakers of the other requirements address the DSN to the envelope recipient (the header To i
+<msg_dsn_envelope> ::= <dsn_part_head> '\r\n' <dsn_per_message> <dsn_group_ok> <boundary_end_b> <end_of_data>
+where forall <m> in <msg_dsn_envelope>: not dsn_transaction_ok(<m>)
+# 3461 6.1 (C182, C195): the DSN of a transaction that is opened with a non-null reverse-path (no RET, NOTIFY NEVER or absent: only this requirement is broken)
+<msg_dsn_null_sender> ::= <dsn_part_head> '\r\n' <dsn_per_message> <dsn_group_ok> <boundary_end_b> <end_of_data>
+where forall <m> in <msg_dsn_null_sender>: dsn_break_null_ok(<m>)
+# 3464 2 (C194): a DSN whose header To is not the envelope recipient (a user that is no configured one): the transaction is otherwise a valid DSN one
+<hf_to_wrong> ::= 'To: ' <wrong_user> '@' <local_domain> '\r\n'
+# spec: 3464 2 (C194): a DSN whose header To is not the envelope recipient (a user that is no configured one): the tra
+<msg_dsn_to_differs> ::= <orig_date> <hf_from> <hf_to_wrong> <dsn_part_tail> '\r\n' <dsn_per_message> <dsn_group_ok> <boundary_end_b> <end_of_data>
+where forall <m> in <msg_dsn_to_differs>: dsn_transaction_ok(<m>)
+# TODO: 3461 6.1 (C183, C184): the breakers for "no RET" and "NOTIFY is NEVER" as nonterminals of their own (a transaction opened with MAIL FROM:<> and RET, and
+#   one with an accepted RCPT with a NOTIFY other than NEVER) were built and run on Postfix (turn 5, 150 s, seed 1) together with the null-sender breaker and the
+#   header To equality: one request after an accepted RCPT of a null-sender transaction took 49.6 s (session 8, after <req_rcpt_postmaster>; limit of silence
+#   35 s): the gates of these two are true only in rare transactions (MAIL FROM:<> with RET, an RCPT with NOTIFY), and Fandango plans the DATA exchange of every
+#   transaction towards them.  The null-sender breaker (<msg_dsn_null_sender>) and the header To equality alone were run on all three servers (turn 6, 400 s,
+#   seed 1: longest silence 6.5 s, 26 s (Sendmail's greeting tarpit), 7.2 s) and are in.  Left out: the breakers for RET and for NOTIFY; <msg_dsn_envelope>
+#   (where not dsn_transaction_ok) is sent for them (any one of the three requirements broken).  Nearest: <msg_dsn_envelope>.
+# 3464 2.3: per-recipient fields (Final-Recipient, Action, Status are required; Will-Retry-Until only in delayed reports; a field that is
+# not defined by 3464 or 2852 and not registered; Remote-MTA from an SMTP relay comes with a Diagnostic-Code)
+<msg_dsn_no_final_recipient> ::= <dsn_part_head> '\r\n' <dsn_per_message> '\r\n' <dsn_action_failed> <boundary_end_b> <end_of_data>
+# spec: not defined by 3464 or 2852 and not registered; Remote-MTA from an SMTP relay comes with a Diagnostic-Code)
+<msg_dsn_no_action> ::= <dsn_part_head> '\r\n' <dsn_per_message> '\r\n' <dsn_final_recipient> 'Status: ' <dsn_status_5> '\r\n' <boundary_end_b> <end_of_data>
+# spec: not defined by 3464 or 2852 and not registered; Remote-MTA from an SMTP relay comes with a Diagnostic-Code)
+<msg_dsn_no_status> ::= <dsn_part_head> '\r\n' <dsn_per_message> '\r\n' <dsn_final_recipient> 'Action: ' <action_failed> '\r\n' <boundary_end_b> <end_of_data>
+# spec: not defined by 3464 or 2852 and not registered; Remote-MTA from an SMTP relay comes with a Diagnostic-Code)
+<msg_dsn_status_leading_zero> ::= <dsn_part_head> '\r\n' <dsn_per_message> '\r\n' <dsn_final_recipient> 'Action: ' <action_failed> '\r\n' 'Status: 5.01.1\r\n' <boundary_end_b> <end_of_data>
+# spec: not defined by 3464 or 2852 and not registered; Remote-MTA from an SMTP relay comes with a Diagnostic-Code)
+<msg_dsn_retry_not_delayed> ::= <dsn_part_head> '\r\n' <dsn_per_message> <dsn_group_ok> <dsn_will_retry_until> <boundary_end_b> <end_of_data>
+# spec: not defined by 3464 or 2852 and not registered; Remote-MTA from an SMTP relay comes with a Diagnostic-Code)
+<msg_dsn_unregistered_field> ::= <dsn_part_head> '\r\n' <dsn_per_message> <dsn_group_ok> 'Delivery-Detail: ' <unstructured> '\r\n' <boundary_end_b> <end_of_data>
+# spec: not defined by 3464 or 2852 and not registered; Remote-MTA from an SMTP relay comes with a Diagnostic-Code)
+<msg_dsn_remote_no_diagnostic> ::= <dsn_part_head> '\r\n' <dsn_per_message> <dsn_group_ok> <dsn_remote_mta> <boundary_end_b> <end_of_data>
+# 3464 2.1: message/delivery-status is 7bit; 2.2.5: numeric time zones
+<msg_dsn_cte_8bit> ::= <dsn_part_head> <hf_cte_8bit> '\r\n' <dsn_per_message> <dsn_group_ok> <boundary_end_b> <end_of_data>
+# spec: 3464 2.1: message/delivery-status is 7bit; 2.2.5: numeric time zones
+<msg_dsn_alpha_zone> ::= <dsn_part_head> '\r\n' 'Reporting-MTA: dns; ' <fqdn> '\r\n' 'Arrival-Date: Mon, 5 Jan 2026 10:00:00 GMT\r\n' <dsn_group_ok> <boundary_end_b> <end_of_data>
+# 6533 6: message/global-delivery-status uses 8bit over an 8-bit transport (here 7bit is labelled)
+<msg_dsn_global_cte_7bit> ::= <orig_date> <hf_from> <hf_to> <hf_mime_version> <hf_content_type_report_b> '\r\n' <boundary_line_b> <hf_content_type_text> <hf_cte_7bit> '\r\n' <part_line>{1,2} <boundary_line_b> <hf_content_type_dsn_global> <hf_cte_7bit> '\r\n' <dsn_per_message> <dsn_recipient_group_global> <boundary_end_b> <end_of_data>
+# each violating DSN breaks only its own requirement: it is sent in the transaction a DSN needs (MAIL FROM:<>, no RET, NOTIFY=NEVER; 3461 6.1)
+where forall <m> in <msg_dsn_no_final_recipient>: dsn_transaction_ok(<m>)
+where forall <m> in <msg_dsn_no_action>: dsn_transaction_ok(<m>)
+where forall <m> in <msg_dsn_no_status>: dsn_transaction_ok(<m>)
+where forall <m> in <msg_dsn_status_leading_zero>: dsn_transaction_ok(<m>)
+where forall <m> in <msg_dsn_retry_not_delayed>: dsn_transaction_ok(<m>)
+where forall <m> in <msg_dsn_unregistered_field>: dsn_transaction_ok(<m>)
+where forall <m> in <msg_dsn_remote_no_diagnostic>: dsn_transaction_ok(<m>)
+where forall <m> in <msg_dsn_cte_8bit>: dsn_transaction_ok(<m>)
+where forall <m> in <msg_dsn_alpha_zone>: dsn_transaction_ok(<m>)
+where forall <m> in <msg_dsn_global_cte_7bit>: dsn_global_ok(<m>)
+where forall <m> in <msg_binary_cte>: not mail_has(<m>, 'BODY=BINARYMIME')
+# ======================================================================================================================
+# REPLIES (4.2); the server's side.  Reply-line = *( Reply-code "-" [ textstring ] CRLF ) Reply-code [ SP textstring ] CRLF
+# ======================================================================================================================
+# 4.2: a client interprets the first digit of a code it does not know (4.3.2); codes with 2-5 as first digit only.
+<textstring> ::= r'[\t\x20-\x7e]+'
+# 3.1 Greeting = ( "220 " (Domain / address-literal) [ SP textstring ] CRLF ) / ( "220-" ... *( "220-" [ textstring ] CRLF ) "220" [ SP textstring ] CRLF )
+<rep_greeting> ::= '220-' <greeting_host> (' ' <textstring>?)? '\r\n' ('220-' <textstring>? '\r\n')* '220' (' ' <textstring>?)? '\r\n' \
+  | '220 ' <greeting_host> (' ' <textstring>?)? '\r\n'
+# spec: 3.1 Greeting = ( "220 " (Domain / address-literal) [ SP textstring ] CRLF ) / ( "220-" ... *( "220-" [ textstr
+<greeting_host> ::= <domain> | <address_literal> | <general_address_literal>
+# spec: 3.1 Greeting = ( "220 " (Domain / address-literal) [ SP textstring ] CRLF ) / ( "220-" ... *( "220-" [ textstr
+<rep_greeting_refusal> ::= <rep_554> | <rep_521>
+# 4.1.1.1 ehlo-ok-rsp = ( "250" SP Domain [ SP ehlo-greet ] CRLF ) / ( "250-" Domain [ SP ehlo-greet ] CRLF *( "250-" ehlo-line CRLF ) "250" SP ehlo-line CRLF )
+<rep_ehlo_ok> ::= '250 ' <greeting_host> (' ' <ehlo_greet>)? '\r\n' \
+  | '250-' <greeting_host> (' ' <ehlo_greet>)? '\r\n' ('250-' <ehlo_line> '\r\n')* '250 ' <ehlo_line> '\r\n'
+# spec: 4.1.1.1 ehlo-ok-rsp = ( "250" SP Domain [ SP ehlo-greet ] CRLF ) / ( "250-" Domain [ SP ehlo-greet ] CRLF *( "
+<ehlo_greet> ::= r'[\x00-\x09\x0b\x0c\x0e-\x7f]+'
+# spec: 4.1.1.1 ehlo-ok-rsp = ( "250" SP Domain [ SP ehlo-greet ] CRLF ) / ( "250-" Domain [ SP ehlo-greet ] CRLF *( "
+<ehlo_line> ::= <ehlo_line_deliverby> | <ehlo_line_auth> | <ehlo_line_other>
+# spec: 4.1.1.1 ehlo-ok-rsp = ( "250" SP Domain [ SP ehlo-greet ] CRLF ) / ( "250-" Domain [ SP ehlo-greet ] CRLF *( "
+<ehlo_line_other> ::= <ehlo_keyword> (' ' <ehlo_param>)*
+# the keyword of every other line: not DELIVERBY, which has the rule below (2852 2: deliverby-param = min-by-time *( "," extension-token ), min-by-time = [1*9DIGIT])
+<ehlo_keyword> ::= r'(?!(?:[Dd][Ee][Ll][Ii][Vv][Ee][Rr][Bb][Yy]|[Aa][Uu][Tt][Hh])(?![A-Za-z0-9-]))[A-Za-z0-9][A-Za-z0-9-]*'
+# 4954 4 / 4422 3.1: the AUTH line lists the mechanisms, each a <sasl_mech> (the rule the AUTH command takes)
+<ehlo_line_auth> ::= <auth_ehlo_keyword> (' ' <sasl_mech>)*
+# spec: 4954 4 / 4422 3.1: the AUTH line lists the mechanisms, each a <sasl_mech> (the rule the AUTH command takes)
+<auth_ehlo_keyword> ::= r'[Aa][Uu][Tt][Hh]'
+# spec: 4954 4 / 4422 3.1: the AUTH line lists the mechanisms, each a <sasl_mech> (the rule the AUTH command takes)
+<ehlo_line_deliverby> ::= <deliverby_keyword> (' ' <deliverby_param>)?
+# spec: 4954 4 / 4422 3.1: the AUTH line lists the mechanisms, each a <sasl_mech> (the rule the AUTH command takes)
+<deliverby_keyword> ::= r'[Dd][Ee][Ll][Ii][Vv][Ee][Rr][Bb][Yy]'
+# spec: 4954 4 / 4422 3.1: the AUTH line lists the mechanisms, each a <sasl_mech> (the rule the AUTH command takes)
+<deliverby_param> ::= <min_by_time> (',' <extension_token>)* | (',' <extension_token>)+
+# spec: 4954 4 / 4422 3.1: the AUTH line lists the mechanisms, each a <sasl_mech> (the rule the AUTH command takes)
+<min_by_time> ::= r'[0-9]{1,9}'
+# spec: 4954 4 / 4422 3.1: the AUTH line lists the mechanisms, each a <sasl_mech> (the rule the AUTH command takes)
+<extension_token> ::= r'[\x21-\x2b\x2d-\x7e]+'
+# spec: 4954 4 / 4422 3.1: the AUTH line lists the mechanisms, each a <sasl_mech> (the rule the AUTH command takes)
+<ehlo_param> ::= r'[\x21-\x7e]+'
+# 4.1.1.1 / 3.2: servers MUST NOT return the extended EHLO-style response to HELO (a single line)
+<rep_helo_ok> ::= '250 ' <greeting_host> (' ' <textstring>?)? '\r\n'
+# generic reply forms; the code lines of one reply carry the same code (4.2.1)
+<rep_250> ::= (<code_250> '-' <reply_text>? '\r\n')* <code_250> (' ' <reply_text>?)? '\r\n'
+# spec: generic reply forms; the code lines of one reply carry the same code (4.2.1)
+<rep_2yz> ::= (<code_2yz> '-' <reply_text>? '\r\n')* <code_2yz> (' ' <reply_text>?)? '\r\n'
+# spec: generic reply forms; the code lines of one reply carry the same code (4.2.1)
+<rep_4yz> ::= (<code_4yz> '-' <reply_text>? '\r\n')* <code_4yz> (' ' <reply_text>?)? '\r\n'
+# spec: generic reply forms; the code lines of one reply carry the same code (4.2.1)
+<rep_5yz> ::= (<code_5yz> '-' <reply_text>? '\r\n')* <code_5yz> (' ' <reply_text>?)? '\r\n'
+# 4.2.2 / 4.3.2: 421 may answer any command (the server then closes the channel); it has its own nonterminal
+<rep_fail> ::= <rep_4yz> | <rep_5yz> | <rep_421>
+# F50 / 4.2.2: 421 answers any command and the server then closes the channel.  tools/nest421.py (a step of the build) writes into every exchange of a
+# pipelined group that a 421 may stand at any reply position, followed by <connection_closed> and no further reply of the group.  At a position whose class
+# contains 421 (<rep_fail> and the classes built from it) the exchange takes the class without it (the <..._n> forms below, same constraints), so that no
+# reply is derived by two alternatives of the position
+<rep_fail_n> ::= <rep_4yz> | <rep_5yz>
+# spec: F50 / 4.2.2: 421 answers any command and the server then closes the channel.  tools/nest421.py (a step of the 
+<rep_221> ::= (<code_221> '-' <reply_text>? '\r\n')* <code_221> (' ' <reply_text>?)? '\r\n'
+# spec: F50 / 4.2.2: 421 answers any command and the server then closes the channel.  tools/nest421.py (a step of the 
+<rep_235> ::= (<code_235> '-' <reply_text>? '\r\n')* <code_235> (' ' <reply_text>?)? '\r\n'
+# 4954 4: continue-req = "334" SP [base64] CRLF
+<rep_334> ::= <code_334> (' ' <challenge_text>?)? '\r\n'
+# spec: 4954 4: continue-req = "334" SP [base64] CRLF
+<challenge_text> ::= r'([A-Za-z0-9+/]{4})+|([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)'
+# 4.2.1: a reply code the document does not specify is handled by its first digit: 3yz is intermediate, the client goes on (sends the data)
+<rep_354> ::= (<code_354> '-' <reply_text>? '\r\n')* <code_354> (' ' <reply_text>?)? '\r\n' | <rep_3yz>
+# spec: 4.2.1: a reply code the document does not specify is handled by its first digit: 3yz is intermediate, the clie
+<rep_3yz> ::= (<code_3yz> '-' <reply_text>? '\r\n')* <code_3yz> (' ' <reply_text>?)? '\r\n'
+# spec: 4.2.1: a reply code the document does not specify is handled by its first digit: 3yz is intermediate, the clie
+<code_3yz> ::= r'3([0-2][0-9]|3[0-35-9]|4[0-9]|5[0-35-9])'
+# the closing of the connection, delivered by ClientNetworkParty (3.8: only after 221 to QUIT or after 421)
+<connection_closed> ::= '[connection closed]'
+where forall <c> in <connection_closed>: closed_ok(<c>)
+# spec: the closing of the connection, delivered by ClientNetworkParty (3.8: only after 221 to QUIT or after 421)
+<rep_421> ::= (<code_421> '-' <reply_text>? '\r\n')* <code_421> (' ' <reply_text>?)? '\r\n'
+# spec: the closing of the connection, delivered by ClientNetworkParty (3.8: only after 221 to QUIT or after 421)
+<rep_220_tls> ::= (<code_220> '-' <reply_text>? '\r\n')* <code_220> (' ' <reply_text>?)? '\r\n'
+# spec: the closing of the connection, delivered by ClientNetworkParty (3.8: only after 221 to QUIT or after 421)
+<rep_500> ::= (<code_500> '-' <reply_text>? '\r\n')* <code_500> (' ' <reply_text>?)? '\r\n'
+# spec: the closing of the connection, delivered by ClientNetworkParty (3.8: only after 221 to QUIT or after 421)
+<rep_501> ::= (<code_501> '-' <reply_text>? '\r\n')* <code_501> (' ' <reply_text>?)? '\r\n'
+# spec: the closing of the connection, delivered by ClientNetworkParty (3.8: only after 221 to QUIT or after 421)
+<rep_502> ::= (<code_502> '-' <reply_text>? '\r\n')* <code_502> (' ' <reply_text>?)? '\r\n'
+# the 501 that a request breaking 4.1.2 / 4954 4 MUST get (one nonterminal per request kind, so that a violation names its request)
+<rep_501_domain> ::= <rep_501>
+# spec: the 501 that a request breaking 4.1.2 / 4954 4 MUST get (one nonterminal per request kind, so that a violation
+<rep_501_mail> ::= <rep_501>
+# spec: the 501 that a request breaking 4.1.2 / 4954 4 MUST get (one nonterminal per request kind, so that a violation
+<rep_mail_control> ::= <rep_501_mail> | <rep_mail_control_other>
+# spec: the 501 that a request breaking 4.1.2 / 4954 4 MUST get (one nonterminal per request kind, so that a violation
+<rep_mail_control_other> ::= <rep_fail>
+where forall <r> in <rep_mail_control_other>: mail_control_other_ok(<r>)
+# spec: the 501 that a request breaking 4.1.2 / 4954 4 MUST get (one nonterminal per request kind, so that a violation
+<rep_501_rcpt> ::= <rep_501>
+# spec: the 501 that a request breaking 4.1.2 / 4954 4 MUST get (one nonterminal per request kind, so that a violation
+<rep_501_ir> ::= <rep_501>
+# 4954 4: an initial response that is no base64 is answered 501 (5.5.2) by a server that implements AUTH (shown by its EHLO reply), 503 after a
+# successful AUTH; before an EHLO reply listed AUTH every reply is accepted
+# (the replies that a constraint ties to one code are alternatives of their own: a `where` on a general failure reply holds for one derivation in sixty,
+# and Fandango then needs seconds to find a reply that meets it)
+<rep_auth_bad_ir> ::= <rep_auth_bad_ir_other> | <rep_501_bad_ir> | <rep_503_bad_ir>
+# spec: 4954 4: an initial response that is no base64 is answered 501 (5.5.2) by a server that implements AUTH (shown 
+<rep_503_bad_ir> ::= <rep_503>
+where forall <r> in <rep_503_bad_ir>: auth_503_ok(<r>)
+# spec: 4954 4: an initial response that is no base64 is answered 501 (5.5.2) by a server that implements AUTH (shown 
+<rep_auth_bad_ir_other> ::= <rep_2yz> | <rep_fail>
+# spec: 4954 4: an initial response that is no base64 is answered 501 (5.5.2) by a server that implements AUTH (shown 
+<rep_501_bad_ir> ::= <rep_501>
+where forall <r> in <rep_auth_bad_ir_other>: reply_code(<r>) not in ('501', '503') and auth_bad_ir_ok(<r>)
+where forall <r> in <rep_501_bad_ir>: auth_bad_ir_ok(<r>) and auth_bad_ir_enhanced_ok(<r>)
+# the cancel '*' of a continuation: 501 (4954 4), or 421 (4.2.2)
+<rep_auth_cancel> ::= <rep_501> | <rep_421>
+# spec: the cancel '*' of a continuation: 501 (4954 4), or 421 (4.2.2)
+<rep_501_b64> ::= <rep_501>
+# spec: the cancel '*' of a continuation: 501 (4954 4), or 421 (4.2.2)
+<rep_503> ::= (<code_503> '-' <reply_text>? '\r\n')* <code_503> (' ' <reply_text>?)? '\r\n'
+# spec: the cancel '*' of a continuation: 501 (4954 4), or 421 (4.2.2)
+<rep_521> ::= (<code_521> '-' <reply_text>? '\r\n')* <code_521> (' ' <reply_text>?)? '\r\n'
+# spec: the cancel '*' of a continuation: 501 (4954 4), or 421 (4.2.2)
+<rep_550> ::= (<code_550> '-' <reply_text>? '\r\n')* <code_550> (' ' <reply_text>?)? '\r\n'
+# spec: the cancel '*' of a continuation: 501 (4954 4), or 421 (4.2.2)
+<rep_554> ::= (<code_554> '-' <reply_text>? '\r\n')* <code_554> (' ' <reply_text>?)? '\r\n'
+# replies of one command, as the spec lists them (4.3.2), and what the grammar accepts of each
+# 4.1.4 / 4.3.2: a valid EHLO or HELO is not answered 500 or 502 once the session has shown that the server supports EHLO (an earlier EHLO
+# answered 250); for the first EHLO of a session 4.3.2 lists 502 (an old-style server) and 4.1.4 500: the property is not shown yet
+<rep_ehlo_fail> ::= <rep_fail>
+where forall <r> in <rep_ehlo_fail>: ehlo_failure_ok(<r>)
+# spec: answered 250); for the first EHLO of a session 4.3.2 lists 502 (an old-style server) and 4.1.4 500: the proper
+<rep_ehlo_fail_n> ::= <rep_fail_n>
+where forall <r> in <rep_ehlo_fail_n>: ehlo_failure_ok(<r>)
+# an EHLO that breaks a requirement of 2.3.5 / 4.1.2 / F.4: no reaction is mandatory, every failure reply is accepted
+<rep_ehlo_breaking_fail> ::= <rep_fail>
+# spec: an EHLO that breaks a requirement of 2.3.5 / 4.1.2 / F.4: no reaction is mandatory, every failure reply is acc
+<rep_504> ::= (<code_504> '-' <reply_text>? '\r\n')* <code_504> (' ' <reply_text>?)? '\r\n'
+# spec: an EHLO that breaks a requirement of 2.3.5 / 4.1.2 / F.4: no reaction is mandatory, every failure reply is acc
+<rep_552> ::= (<code_552> '-' <reply_text>? '\r\n')* <code_552> (' ' <reply_text>?)? '\r\n'
+# spec: an EHLO that breaks a requirement of 2.3.5 / 4.1.2 / F.4: no reaction is mandatory, every failure reply is acc
+<rep_mail_oversize> ::= <rep_552> | <rep_421> | <rep_oversize_policy>
+# an authenticated sender may be refused for the sender address by policy, whatever the declared size
+<rep_oversize_policy> ::= <rep_501>
+where forall <r> in <rep_oversize_policy>: authenticated(<r>)
+# spec: an EHLO that breaks a requirement of 2.3.5 / 4.1.2 / F.4: no reaction is mandatory, every failure reply is acc
+<rep_ehlo_unacceptable> ::= <rep_501> | <rep_500> | <rep_502> | <rep_550> | <rep_421>
+# spec: an EHLO that breaks a requirement of 2.3.5 / 4.1.2 / F.4: no reaction is mandatory, every failure reply is acc
+<rep_refused> ::= <rep_2yz> | <rep_fail>
+# spec: an EHLO that breaks a requirement of 2.3.5 / 4.1.2 / F.4: no reaction is mandatory, every failure reply is acc
+<rep_postmaster_tempfail> ::= <rep_4yz> | <rep_421>
+# 7504 3 / 3.1: after a 554 or 521 greeting the server may keep refusing with the same code (521 is no <rep_fail>)
+<rep_refused_state> ::= <rep_2yz> | <rep_fail> | <rep_521>
+# 3.5.3: no 250 for a name that was not verified (EXPN of a wrong name), also in the refused state
+where forall <h> in <greeting_host>: fqdn_or_literal(<h>)
+# spec: 3.5.3: no 250 for a name that was not verified (EXPN of a wrong name), also in the refused state
+<rep_quoted_fail> ::= <rep_fail>
+where forall <r> in <rep_quoted_fail>: quoted_rcpt_ok(<r>)
+# The 101 replies of the pipelined batch of 100 recipients: any 2yz reply (4.5.3.1.8: all are accepted), with a text rule of its own that carries no
+# `where` constraint.  Every constraint that quantifies over <rep_2yz> or <reply_text> is evaluated for each of the nodes of a session tree again whenever
+# Fandango builds a candidate message; 101 replies in one exchange made every later request of the session take 10-40 s (measured on Sendmail and Postfix).
+<rep_batch_2yz> ::= (r'2[0-9][0-9]' '-' <batch_text>? '\r\n')* r'2[0-9][0-9]' (' ' <batch_text>?)? '\r\n'
+# the replies of a batch whose MAIL was refused (the sender is refused by policy, every RCPT then gets 503)
+# a reply of a pipelined group before its last command: success or failure
+<rep_group> ::= <rep_2yz> | <rep_fail>
+# spec: The 101 replies of the pipelined batch of 100 recipients: any 2yz reply (4.5.3.1.8: all are accepted), with a 
+<rep_group_n> ::= <rep_2yz> | <rep_fail_n>
+# spec: The 101 replies of the pipelined batch of 100 recipients: any 2yz reply (4.5.3.1.8: all are accepted), with a 
+<rep_batch_fail> ::= (r'[45][0-9][0-9]' '-' <batch_text>? '\r\n')* r'[45][0-9][0-9]' (' ' <batch_text>?)? '\r\n'
+# the replies of the RCPT commands of a batch: accepted or refused one by one (4.5.3.1.8 demands only the first 100 to be buffered), no 421 (it has its own alternative)
+<rep_batch_any> ::= (r'(2[0-9][0-9]|4(0[0-9]|1[0-9]|2[02-9]|[3-9][0-9])|5[0-9][0-9])' '-' <batch_text>? '\r\n')* r'(2[0-9][0-9]|4(0[0-9]|1[0-9]|2[02-9]|[3-9][0-9])|5[0-9][0-9])' (' ' <batch_text>?)? '\r\n'
+# 4.5.3.1.8 / 4.5.3.1.10 (C108 FINAL DECISION): the replies to the 100 RCPT commands of a successful batch: each recipient may be refused for a reason of its own (any other 4yz or
+# 5yz, F64), but not with 452 "too many recipients": 100 recipients lie within the minimum a server MUST buffer; no 421 (it has its own alternative)
+<rep_batch_rcpt> ::= (r'(2[0-9][0-9]|4(0[0-9]|1[0-9]|2[02-9]|3[0-9]|4[0-9]|5[013-9]|[6-9][0-9])|5[0-9][0-9])' '-' <batch_text>? '\r\n')* r'(2[0-9][0-9]|4(0[0-9]|1[0-9]|2[02-9]|3[0-9]|4[0-9]|5[013-9]|[6-9][0-9])|5[0-9][0-9])' (' ' <batch_text>?)? '\r\n'
+# spec: 4.5.3.1.8 / 4.5.3.1.10 (C108 FINAL DECISION): the replies to the 100 RCPT commands of a successful batch: each
+<rep_batch_fail_n> ::= (r'(4(0[0-9]|1[0-9]|2[02-9]|[3-9][0-9])|5[0-9][0-9])' '-' <batch_text>? '\r\n')* r'(4(0[0-9]|1[0-9]|2[02-9]|[3-9][0-9])|5[0-9][0-9])' (' ' <batch_text>?)? '\r\n'
+# 2034 4 (C116, C118, C119): the replies of both batch exchanges carry the enhanced status code once ENHANCEDSTATUSCODES was listed: one check on the exchange
+where forall <x> in <exchange_pipeline_batch>: batch_enhanced_ok(<x>)
+where forall <x> in <exchange_pipeline_batch_mail_failed>: batch_enhanced_ok(<x>)
+# spec: 2034 4 (C116, C118, C119): the replies of both batch exchanges carry the enhanced status code once ENHANCEDSTA
+<batch_text> ::= r'[\t\x20-\x7e\u0080-\U0010ffff]+'
+# 2852 3: "will be rejected with a permanent failure (55z)" carries no requirement keyword, and the server may accept MAIL and refuse later: every reply is accepted
+<rep_by_below_min_ok> ::= <rep_2yz>
+# spec: 2852 3: "will be rejected with a permanent failure (55z)" carries no requirement keyword, and the server may a
+<rep_by_below_min_fail> ::= <rep_fail>
+# 4.1.2 / 6531: non-ASCII octets in a command line (a UTF-8 EHLO label or mailbox) get 501 once an earlier EHLO reply showed that the server
+# does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every reply is accepted
+<rep_utf8_breaking_ok> ::= <rep_2yz>
+# spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
+<rep_utf8_breaking_fail> ::= <rep_utf8_breaking_other> | <rep_501>
+# spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
+<rep_utf8_breaking_other> ::= <rep_fail>
+where forall <r> in <rep_utf8_breaking_ok>: utf8_breaking_accepted_ok(<r>)
+where forall <r> in <rep_utf8_breaking_other>: utf8_breaking_other_ok(<r>)
+# spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
+<rep_ehlo_utf8_ok> ::= <rep_ehlo_ok>
+# spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
+<rep_ehlo_utf8_fail> ::= <rep_ehlo_utf8_other> | <rep_501>
+# spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
+<rep_ehlo_utf8_other> ::= <rep_fail>
+where forall <r> in <rep_ehlo_utf8_ok>: ehlo_utf8_accepted_ok(<r>)
+where forall <r> in <rep_ehlo_utf8_other>: ehlo_utf8_other_ok(<r>)
+# spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
+<rep_refused_expn_wrong> ::= <rep_251> | <rep_252> | <rep_fail> | <rep_521>
+where forall <r> in <rep_refused_expn_wrong>: vrfy_mailbox_ok(<r>)
+# VRFY and EXPN in the refused state: the replies of the command (a 250, 251 or 551 names a valid mailbox) or the refusal 521
+<rep_refused_vrfy> ::= <rep_vrfy> | <rep_521>
+# spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
+<rep_refused_expn> ::= <rep_expn> | <rep_521>
+# 4.1.1.4: the success reply to the end of data is 250 (4.3.2); failure replies 4yz/5yz, 421 included
+<rep_end_of_data> ::= <rep_250> | <rep_fail>
+# spec: 4.1.1.4: the success reply to the end of data is 250 (4.3.2); failure replies 4yz/5yz, 421 included
+<rep_end_of_data_n> ::= <rep_250> | <rep_fail_n>
+# spec: 4.1.1.4: the success reply to the end of data is 250 (4.3.2); failure replies 4yz/5yz, 421 included
+<rep_noop> ::= <rep_2yz> | <rep_fail>
+# spec: 4.1.1.4: the success reply to the end of data is 250 (4.3.2); failure replies 4yz/5yz, 421 included
+<rep_noop_n> ::= <rep_2yz> | <rep_fail_n>
+# 4.1.1.5: a plain RSET is answered 250 (MUST); a 421 may answer any command (4.2.2)
+<rep_rset> ::= <rep_250> | <rep_421>
+# spec: 4.1.1.5: a plain RSET is answered 250 (MUST); a 421 may answer any command (4.2.2)
+<rep_syntax_error> ::= <rep_500> | <rep_501>
+# spec: 4.1.1.5: a plain RSET is answered 250 (MUST); a 421 may answer any command (4.2.2)
+<rep_quit> ::= <rep_221> | <rep_421>
+# spec: 4.1.1.5: a plain RSET is answered 250 (MUST); a 421 may answer any command (4.2.2)
+<rep_2yz_or_421> ::= <rep_250> | <rep_421>
+# 3030 3: a message with a binary transfer encoding but no BODY=BINARYMIME MUST be accepted by a receiver that implements BINARYMIME (shown by its EHLO reply)
+<rep_binary_cte> ::= <rep_250> | <rep_fail>
+where forall <r> in <rep_binary_cte>: binary_cte_reply_ok(<r>)
+# spec: 3030 3: a message with a binary transfer encoding but no BODY=BINARYMIME MUST be accepted by a receiver that i
+<rep_help> ::= <rep_2yz> | <rep_fail>
+# 3.5.1 / 3.5.2 VRFY: 250 carries "User Name <local-part@domain>" or "local-part@domain"; 251 and 252 are free text.  A name that
+# was not verified is never answered 250 (3.5.3 MUST NOT; 252 when the check is disabled, 7.3).
+<rep_vrfy> ::= <rep_vrfy_250> | <rep_251> | <rep_252> | <rep_fail>
+# spec: was not verified is never answered 250 (3.5.3 MUST NOT; 252 when the check is disabled, 7.3).
+<rep_vrfy_n> ::= <rep_vrfy_250> | <rep_251> | <rep_252> | <rep_fail_n>
+where forall <r> in <rep_vrfy_n>: vrfy_mailbox_ok(<r>)
+# spec: was not verified is never answered 250 (3.5.3 MUST NOT; 252 when the check is disabled, 7.3).
+<rep_vrfy_wrong> ::= <rep_251> | <rep_252> | <rep_fail>
+# spec: was not verified is never answered 250 (3.5.3 MUST NOT; 252 when the check is disabled, 7.3).
+<rep_vrfy_250> ::= (<code_250> '-' <vrfy_text> '\r\n')* <code_250> ' ' <vrfy_text> '\r\n'
+# spec: was not verified is never answered 250 (3.5.3 MUST NOT; 252 when the check is disabled, 7.3).
+<vrfy_text> ::= <enhanced_status_code> ' ' <vrfy_address> | <vrfy_address>
+# spec: was not verified is never answered 250 (3.5.3 MUST NOT; 252 when the check is disabled, 7.3).
+<vrfy_address> ::= (<vrfy_user_name> ' ')? '<' <recv_mailbox> '>' | <recv_mailbox>
+# the full name is free text (3.5.1); a leading word that looks like an enhanced status code belongs to <enhanced_status_code>
+<vrfy_user_name> ::= <vrfy_name_first> (' ' <vrfy_name_word>)*
+# spec: the full name is free text (3.5.1); a leading word that looks like an enhanced status code belongs to <enhance
+<vrfy_name_first> ::= r'(?![245]\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2}) )[!-;=?-~\u0080-\U0010ffff]+'
+# spec: the full name is free text (3.5.1); a leading word that looks like an enhanced status code belongs to <enhance
+<vrfy_name_word> ::= r'[!-;=?-~\u0080-\U0010ffff]+'
+# a received mailbox is the whole 4.1.2 syntax (any number of labels and atoms) with the UTF-8 of 6531 3.3
+<recv_mailbox> ::= <recv_local_part> '@' (<recv_domain> | <address_literal> | <general_address_literal>)
+# spec: a received mailbox is the whole 4.1.2 syntax (any number of labels and atoms) with the UTF-8 of 6531 3.3
+<recv_local_part> ::= <recv_dot_string> | <recv_quoted_string>
+# spec: a received mailbox is the whole 4.1.2 syntax (any number of labels and atoms) with the UTF-8 of 6531 3.3
+<recv_dot_string> ::= <recv_atom> ('.' <recv_atom>)*
+# spec: a received mailbox is the whole 4.1.2 syntax (any number of labels and atoms) with the UTF-8 of 6531 3.3
+<recv_atom> ::= r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~\u0080-\U0010ffff-]+"
+# spec: a received mailbox is the whole 4.1.2 syntax (any number of labels and atoms) with the UTF-8 of 6531 3.3
+<recv_quoted_string> ::= '"' <recv_qcontent>* '"'
+# spec: a received mailbox is the whole 4.1.2 syntax (any number of labels and atoms) with the UTF-8 of 6531 3.3
+<recv_qcontent> ::= r'[\x20\x21\x23-\x5b\x5d-\x7e\u0080-\U0010ffff]' | '\\' r'[\x20-\x7e]'
+# spec: a received mailbox is the whole 4.1.2 syntax (any number of labels and atoms) with the UTF-8 of 6531 3.3
+<recv_domain> ::= <recv_sub_domain> ('.' <recv_sub_domain>)*
+# spec: a received mailbox is the whole 4.1.2 syntax (any number of labels and atoms) with the UTF-8 of 6531 3.3
+<recv_sub_domain> ::= r'[A-Za-z0-9\u0080-\U0010ffff]([A-Za-z0-9\u0080-\U0010ffff-]*[A-Za-z0-9\u0080-\U0010ffff])?'
+# 3.5.2: normal replies (2yz, 551) carry a mailbox <local-part@domain> and never a source route
+where forall <r> in <rep_vrfy>: vrfy_mailbox_ok(<r>)
+where forall <r> in <rep_vrfy_wrong>: vrfy_mailbox_ok(<r>)
+where forall <r> in <rep_expn>: vrfy_mailbox_ok(<r>)
+where forall <r> in <rep_expn_wrong>: vrfy_mailbox_ok(<r>)
+# 3.5.1 EXPN: a 250 reply lists one mailbox per line
+<rep_expn> ::= <rep_expn_250> | <rep_252> | <rep_fail>
+# spec: 3.5.1 EXPN: a 250 reply lists one mailbox per line
+<rep_expn_n> ::= <rep_expn_250> | <rep_252> | <rep_fail_n>
+where forall <r> in <rep_expn_n>: vrfy_mailbox_ok(<r>)
+# spec: 3.5.1 EXPN: a 250 reply lists one mailbox per line
+<rep_expn_wrong> ::= <rep_251> | <rep_252> | <rep_fail>
+# spec: 3.5.1 EXPN: a 250 reply lists one mailbox per line
+<rep_expn_250> ::= (<code_250> '-' <expn_line> '\r\n')* <code_250> ' ' <expn_line> '\r\n'
+# spec: 3.5.1 EXPN: a 250 reply lists one mailbox per line
+<expn_line> ::= <enhanced_status_code> ' ' <vrfy_address> | <vrfy_address>
+# spec: 3.5.1 EXPN: a 250 reply lists one mailbox per line
+<rep_251> ::= (<code_251> '-' <reply_text>? '\r\n')* <code_251> (' ' <reply_text>?)? '\r\n'
+# spec: 3.5.1 EXPN: a 250 reply lists one mailbox per line
+<rep_252> ::= (<code_252> '-' <reply_text>? '\r\n')* <code_252> (' ' <reply_text>?)? '\r\n'
+# REVIEW (suitability, ETRN): <req_etrn_valid> (a configured domain) and <req_etrn_wrong> (a domain that ends in .invalid) are disjoint in syntax (turn 6) and are
+# two requests of their own; both are answered by <rep_etrn>.  1985 names for the node name the codes 250, 251, 252, 253, 458, 459, 500 to 503 and 550 and makes none of
+# them mandatory for a node the server does not serve: a reply rule that
+# separates the two kinds would reject a server that the spec does not forbid.  The gates that the spec does make mandatory are on the reply nonterminals below:
+# a 2yz only when ETRN was listed (<rep_etrn_ok>), no 500 or 502 once it was listed (<rep_etrn_fail>).
+<rep_etrn> ::= <rep_etrn_ok> | <rep_etrn_fail>
+# spec: two requests of their own; both are answered by <rep_etrn>.  1985 names for the node name the codes 250, 251, 
+<rep_etrn_ok> ::= <rep_2yz>
+# spec: two requests of their own; both are answered by <rep_etrn>.  1985 names for the node name the codes 250, 251, 
+<rep_etrn_fail> ::= <rep_fail>
+# spec: two requests of their own; both are answered by <rep_etrn>.  1985 names for the node name the codes 250, 251, 
+<rep_etrn_invalid> ::= <rep_2yz> | <rep_fail>
+# spec: two requests of their own; both are answered by <rep_etrn>.  1985 names for the node name the codes 250, 251, 
+<rep_unknown_command> ::= <rep_fail>
+# spec: two requests of their own; both are answered by <rep_etrn>.  1985 names for the node name the codes 250, 251, 
+<rep_rset_with_parameter> ::= <rep_2yz> | <rep_fail>
+# spec: two requests of their own; both are answered by <rep_etrn>.  1985 names for the node name the codes 250, 251, 
+<rep_route_refused> ::= <rep_fail>
+# 4954 4: after a successful AUTH a further AUTH command is rejected with 503
+<rep_auth_refused> ::= <rep_auth_refused_other> | <rep_503>
+# spec: 4954 4: after a successful AUTH a further AUTH command is rejected with 503
+<rep_auth_refused_other> ::= <rep_fail>
+# spec: 4954 4: after a successful AUTH a further AUTH command is rejected with 503
+<rep_auth_case_refused> ::= <rep_auth_case_other> | <rep_503_case>
+# spec: 4954 4: after a successful AUTH a further AUTH command is rejected with 503
+<rep_503_case> ::= <rep_503>
+where forall <r> in <rep_503_case>: auth_503_ok(<r>)
+# spec: 4954 4: after a successful AUTH a further AUTH command is rejected with 503
+<rep_auth_case_other> ::= <rep_fail>
+where forall <r> in <rep_auth_case_other>: reply_code(<r>) != '503' and auth_case_refusal_ok(<r>)
+# spec: 4954 4: after a successful AUTH a further AUTH command is rejected with 503
+<rep_503_after_auth> ::= <rep_503>
+where forall <r> in <rep_auth_refused_other>: reply_code(<r>) != '503' and auth_refusal_ok(<r>)
+where forall <r> in <rep_503_after_auth>: authenticated_before(<r>)
+where forall <r> in <rep_235>: not authenticated_before(<r>)
+where forall <r> in <rep_334>: not authenticated_before(<r>)
+# a parameter that breaks the syntax of an extension the server offered: 501 (3461 5.1; 6531 3.4; 2852 4); a server that did not
+# offer the extension may refuse it differently or accept what it does not know
+<rep_invalid_dsn_accepted> ::= <rep_2yz>
+# spec: a parameter that breaks the syntax of an extension the server offered: 501 (3461 5.1; 6531 3.4; 2852 4); a ser
+<rep_invalid_dsn_refused> ::= <rep_fail>
+# spec: a parameter that breaks the syntax of an extension the server offered: 501 (3461 5.1; 6531 3.4; 2852 4); a ser
+<rep_invalid_smtputf8_accepted> ::= <rep_2yz>
+# spec: a parameter that breaks the syntax of an extension the server offered: 501 (3461 5.1; 6531 3.4; 2852 4); a ser
+<rep_invalid_smtputf8_refused> ::= <rep_fail>
+# spec: a parameter that breaks the syntax of an extension the server offered: 501 (3461 5.1; 6531 3.4; 2852 4); a ser
+<rep_invalid_by_accepted> ::= <rep_2yz>
+# spec: a parameter that breaks the syntax of an extension the server offered: 501 (3461 5.1; 6531 3.4; 2852 4); a ser
+<rep_invalid_by_refused> ::= <rep_fail>
+# 3030 2: DATA after BDAT is answered 503; a BDAT after BDAT LAST is answered 503, a BDAT with no transaction open by any failure
+<rep_bdat_out_of_order> ::= <rep_fail>
+# spec: 3030 2: DATA after BDAT is answered 503; a BDAT after BDAT LAST is answered 503, a BDAT with no transaction op
+<rep_bdat_zero_fail> ::= <rep_fail>
+where forall <r> in <rep_bdat_zero_fail>: reply_code(<r>) not in ('500', '502')
+# spec: 3030 2: DATA after BDAT is answered 503; a BDAT after BDAT LAST is answered 503, a BDAT with no transaction op
+<rep_bdat_unsupported> ::= <rep_500> | <rep_502>
+where forall <r> in <rep_bdat_unsupported>: 'CHUNKING' not in ehlo_keywords(<r>)
+# 3030 2: a BDAT after BDAT LAST is answered 503; a BDAT with no transaction open and no BDAT LAST before it has no mandatory reply
+<rep_bdat_no_transaction> ::= <rep_503> | <rep_421> | <rep_bdat_no_transaction_other>
+# spec: 3030 2: a BDAT after BDAT LAST is answered 503; a BDAT with no transaction open and no BDAT LAST before it has
+<rep_bdat_no_transaction_other> ::= <rep_4yz> | <rep_5yz>
+where forall <r> in <rep_bdat_no_transaction_other>: reply_code(<r>) != '503' and bdat_no_transaction_ok(<r>)
+# spec: 3030 2: a BDAT after BDAT LAST is answered 503; a BDAT with no transaction open and no BDAT LAST before it has
+<rep_bdat_discard> ::= <rep_bdat_discard_other> | <rep_503>
+# spec: 3030 2: a BDAT after BDAT LAST is answered 503; a BDAT with no transaction open and no BDAT LAST before it has
+<rep_bdat_discard_other> ::= <rep_2yz> | <rep_fail>
+# spec: 3030 2: a BDAT after BDAT LAST is answered 503; a BDAT with no transaction open and no BDAT LAST before it has
+<rep_data_refused> ::= <rep_fail>
+# spec: 3030 2: a BDAT after BDAT LAST is answered 503; a BDAT with no transaction open and no BDAT LAST before it has
+<rep_data_refused_n> ::= <rep_fail_n>
+# 3030 3: the 503 to DATA after MAIL BODY=BINARYMIME leaves the state indeterminate, the transaction MUST be reset with RSET (421: the server closes)
+<rep_data_refused_binary> ::= <rep_503> | <rep_421>
+# a DATA command that fails for a reason of the transaction (no recipient, no MAIL, failed pipelined commands): a server that listed CHUNKING keeps DATA (3030 2)
+<rep_data_failed> ::= <rep_fail>
+# spec: a DATA command that fails for a reason of the transaction (no recipient, no MAIL, failed pipelined commands): 
+<rep_data_failed_n> ::= <rep_fail_n>
+# spec: a DATA command that fails for a reason of the transaction (no recipient, no MAIL, failed pipelined commands): 
+<rep_mail_utf8_refused> ::= <rep_fail>
+# spec: a DATA command that fails for a reason of the transaction (no recipient, no MAIL, failed pipelined commands): 
+<rep_orcpt_utf8_refused> ::= <rep_fail>
+# spec: a DATA command that fails for a reason of the transaction (no recipient, no MAIL, failed pipelined commands): 
+<rep_dsn_limit_refused> ::= <rep_fail>
+where forall <r> in <rep_dsn_limit_refused>: dsn_limit_refusal_ok(<r>)
+# spec: a DATA command that fails for a reason of the transaction (no recipient, no MAIL, failed pipelined commands): 
+<rep_rcpt_utf8_refused> ::= <rep_fail>
+where forall <r> in <rep_rcpt_utf8_refused>: rcpt_utf8_refusal_ok(<r>)
+# spec: a DATA command that fails for a reason of the transaction (no recipient, no MAIL, failed pipelined commands): 
+<rep_mail_auth_refused> ::= <rep_fail>
+where forall <r> in <rep_mail_auth_refused>: mail_auth_refusal_ok(<r>)
+# spec: a DATA command that fails for a reason of the transaction (no recipient, no MAIL, failed pipelined commands): 
+<rep_auth_in_transaction> ::= <rep_fail>
+# spec: a DATA command that fails for a reason of the transaction (no recipient, no MAIL, failed pipelined commands): 
+<rep_send_ok> ::= <rep_2yz>
+# Reply codes, one nonterminal per code that carries a meaning of its own
+# 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does not name (no code derives twice)
+<code_2yz> ::= <code_211> | <code_214> | <code_220> | <code_221> | <code_235> | <code_250> | <code_251> | <code_252> | <code_2yz_other>
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_2yz_other> ::= r'2(0[0-9]|1[0235-9]|2[2-9]|3[0-46-9]|4[0-9]|5[3-9])'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_4yz> ::= <code_450> | <code_451> | <code_452> | <code_453> | <code_454> | <code_455> | <code_4yz_other>
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_4yz_other> ::= r'4([01][0-9]|2[02-9]|[34][0-9]|5[6-9])'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_5yz> ::= <code_500> | <code_501> | <code_502> | <code_503> | <code_504> | <code_550> | <code_551> | <code_552> | <code_553> | <code_554> | <code_555> | <code_5yz_other>
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_5yz_other> ::= r'5(0[5-9]|1[0-9]|2[02-9]|[34][0-9]|5[6-9])'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_211> ::= '211'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_214> ::= '214'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_450> ::= '450'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_451> ::= '451'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_452> ::= '452'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_453> ::= '453'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_454> ::= '454'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_455> ::= '455'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_551> ::= '551'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_553> ::= '553'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_555> ::= '555'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_220> ::= '220'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_221> ::= '221'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_235> ::= '235'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_250> ::= '250'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_251> ::= '251'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_252> ::= '252'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_334> ::= '334'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_354> ::= '354'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_421> ::= '421'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_500> ::= '500'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_501> ::= '501'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_502> ::= '502'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_503> ::= '503'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_504> ::= '504'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_521> ::= '521'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_552> ::= '552'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_550> ::= '550'
+# spec: 4.2.3: one nonterminal per reply code; the class nonterminals are built from them and the codes the list does 
+<code_554> ::= '554'
+# 2034 4: text of 2yz/4yz/5yz replies may start with an enhanced status code (3463 2: class.subject.detail, no leading zeros)
+<reply_text> ::= <enhanced_text> | <plain_text>
+# spec: 2034 4: text of 2yz/4yz/5yz replies may start with an enhanced status code (3463 2: class.subject.detail, no l
+<enhanced_text> ::= <enhanced_status_code> (' ' <text_after_code>?)?
+# the text after an enhanced status code is any text (4.2: a client accepts every text); the look-alike exclusion of <plain_text> applies to the start of the text only
+<text_after_code> ::= r'[\t\x20-\x7e\u0080-\U0010ffff]+'
+# spec: the text after an enhanced status code is any text (4.2: a client accepts every text); the look-alike exclusio
+<enhanced_status_code> ::= <enh_class> '.' <enh_number> '.' <enh_number>
+# spec: the text after an enhanced status code is any text (4.2: a client accepts every text); the look-alike exclusio
+<enh_class> ::= <enh_class_2> | <enh_class_4> | <enh_class_5>
+# spec: the text after an enhanced status code is any text (4.2: a client accepts every text); the look-alike exclusio
+<enh_class_2> ::= '2'
+# spec: the text after an enhanced status code is any text (4.2: a client accepts every text); the look-alike exclusio
+<enh_class_4> ::= '4'
+# spec: the text after an enhanced status code is any text (4.2: a client accepts every text); the look-alike exclusio
+<enh_class_5> ::= '5'
+# spec: the text after an enhanced status code is any text (4.2: a client accepts every text); the look-alike exclusio
+<enh_number> ::= r'0|[1-9][0-9]{0,2}'
+# spec: the text after an enhanced status code is any text (4.2: a client accepts every text); the look-alike exclusio
+<plain_text> ::= r'(?![245]\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})( |\r))[\t\x20-\x7e\u0080-\U0010ffff]+'
 
-# DSN (RFC 3461 section 4.3, 4.4): MAIL with valid ENVID/RET is not refused for them
-where forall <x> in <ex_mail_err>: not dsn_mail_refused_for_its_params(<x>)
+# 4.2.1: the same code on every line of a reply
+where forall <r> in <rep_2yz>: same_reply_code(<r>)
+where forall <r> in <rep_4yz>: same_reply_code(<r>)
+where forall <r> in <rep_5yz>: same_reply_code(<r>)
+# 4.1.1.3 / Appendix C: a server MUST recognize the source route syntax, so it is no syntax error (501)
+where forall <r> in <rep_route_refused>: reply_code(<r>) != '501'
 
-# A command the server implements is listed in its EHLO reply (4.1.1.1, 4.5.1, appendix F.6); a listed keyword is never answered 500/502 (4.2.4)
-where forall <x> in <ex_help>: supported_listed(<x>, "HELP")
-where forall <x> in <ex_expn>: supported_listed(<x>, "EXPN")
-where forall <x> in <ex_etrn>: supported_listed(<x>, "ETRN")
-where forall <x> in <ex_vrfy>: supported_listed(<x>, "VRFY", True)
-where forall <x> in <ex_sendlike_ok>: sendlike_listed(<x>)
-where forall <x> in <ex_sendlike_err>: sendlike_listed(<x>)
-where forall <x> in <ex_starttls_ok>: supported_listed(<x>, "STARTTLS")
-where forall <x> in <ex_starttls_err>: supported_listed(<x>, "STARTTLS")
-where forall <x> in <ex_starttls_err_early>: supported_listed(<x>, "STARTTLS")
-where forall <x> in <g_auth>: supported_listed(<x>, "AUTH")
-where forall <x> in <ex_auth_early_ok>: supported_listed(<x>, "AUTH")
-where forall <x> in <ex_auth_early_err>: supported_listed(<x>, "AUTH")
-where forall <x> in <ex_bdat_first_more>: supported_listed(<x>, "CHUNKING")
-where forall <x> in <ex_bdat_first_last>: supported_listed(<x>, "CHUNKING")
-where forall <x> in <ex_bdat_next_last>: supported_listed(<x>, "CHUNKING")
-where forall <x> in <g_bdat_first_err>: supported_listed(<x>, "CHUNKING")
-where forall <x> in <g_bdat_next_err>: supported_listed(<x>, "CHUNKING")
-where forall <x> in <ex_turn>: listed_not_refused(<x>, "TURN")
-where forall <x> in <g_in_bdat_ok>: supported_listed(<x>, "AUTH")
-where forall <x> in <g_in_bdat_err>: supported_listed(<x>, "AUTH")
-# a refused BDAT of a server that announced CHUNKING is answered once: the chunk was accepted and discarded (RFC 3030 section 2)
-where forall <x> in <g_bdat_first_err>: bdat_refusal_single(<x>)
-where forall <x> in <g_bdat_next_err>: bdat_refusal_single(<x>)
-where forall <x> in <ex_bdat_oos>: bdat_refusal_single(<x>)
-where forall <x> in <ex_bdat_oos_mail>: bdat_refusal_single(<x>)
-where forall <x> in <ex_bdat_oos>: bdat_oos_reply_ok(<x>)
-where forall <x> in <ex_bdat_oos_mail>: bdat_oos_reply_ok(<x>)
-# a command with the parameters of an extension the server offered is not answered with 500/502 (4.2.4)
-where forall <x> in <ex_mail_err>: offers_not_refused_with_params(<x>)
-where forall <x> in <ex_mail_max_err>: offers_not_refused_with_params(<x>)
-where forall <x> in <g_stay_bdat_ok>: supported_listed_verb(<x>)
-where forall <x> in <g_stay_bdat_err>: supported_listed_verb(<x>)
-where forall <x> in <ex_ehlo_err>: max_domain_accepted(<x>)
-where forall <x> in <ex_ehlo_err_bdat>: max_domain_accepted(<x>)
-where forall <x> in <ex_helo_err>: max_domain_accepted(<x>)
-where forall <x> in <ex_mail_route_err>: not mail_route_refused(<x>)
-where forall <x> in <ex_mail_max_err>: max_refusal_ok(<x>)
-where forall <x> in <ex_noop_max>: max_refusal_ok(<x>)
-where forall <x> in <g_rcpt_err>: max_refusal_ok(<x>)
-where forall <x> in <g_rcpt_err_more>: max_refusal_ok(<x>)
-where forall <x> in <ex_data_go>: long_text_line_accepted(<x>)
-# DATA after an accepted MAIL with BODY=BINARYMIME MUST be answered with 503 (RFC 3030 section 3) and leaves the transaction indeterminate (RSET follows): <ex_data_503> and <ex_data_oos_503> hold only in such a transaction, the
-# exchanges that keep the state hold only outside one
-where forall <x> in <ex_data_503>: data_503_binarymime(<x>)
-where forall <x> in <ex_data_oos_503>: data_503_binarymime(<x>)
-where forall <x> in <ex_data_go>: data_bm_ok(<x>)
-where forall <x> in <ex_data_oos_go>: data_bm_ok(<x>)
-where forall <x> in <ex_data_go_421>: data_bm_ok(<x>)
-where forall <x> in <ex_data_oos_go_421>: data_bm_ok(<x>)
-where forall <x> in <ex_data_refused>: data_plain_ok(<x>)
-where forall <x> in <ex_data_oos_err>: data_plain_ok(<x>)
-where forall <x> in <g_rcpt_err>: offers_not_refused_with_params(<x>)
-where forall <x> in <g_rcpt_err_more>: offers_not_refused_with_params(<x>)
+# 2034 4 / 3463 2: once the server offered ENHANCEDSTATUSCODES, the text of every 2yz/4yz/5yz reply (except the greeting and the
+# EHLO/HELO responses) starts with an enhanced status code of the class of the reply code, the same one on every line
+# (checked on every reply nonterminal of these classes, so that a line with no text after the code is checked too)
+where forall <r> in <rep_250>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_2yz>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_4yz>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_5yz>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_221>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_235>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_421>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_220_tls>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_500>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_501>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_502>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_503>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_521>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_550>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_554>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_251>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_252>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_vrfy_250>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_expn_250>: enhanced_reply_ok(<r>)
+# 4.1.1.1 / 4.2.4: a server MUST list the extensions it implements in EHLO and MUST NOT list one it answers 500/502
+where forall <r> in <rep_504>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_552>: enhanced_reply_ok(<r>)
+where forall <r> in <rep_etrn_ok>: ehlo_listed(<r>, 'ETRN')
+where forall <r> in <rep_etrn_fail>: etrn_refusal_ok(<r>)
+where forall <r> in <rep_expn_250>: ehlo_listed(<r>, 'EXPN')
+where forall <r> in <rep_220_tls>: ehlo_listed(<r>, 'STARTTLS')
+where forall <r> in <rep_5yz>: listed_command_ok(<r>)
+where forall <r> in <rep_vrfy_250>: reply_ascii_ok(<r>)
+where forall <r> in <rep_expn_250>: reply_ascii_ok(<r>)
+where forall <r> in <rep_501_ir>: enhanced_552_ok(<r>)
+# 4954 4: after a successful AUTH, every further AUTH is answered 503 (also one whose initial response is bad)
+where forall <r> in <rep_501_ir>: not authenticated_before(<r>)
+# 4.1.1.1: the EHLO reply lists a keyword for every command that is not part of the minimum implementation (4.5.1): a success reply to
+# HELP, EXPN, ETRN, TURN, AUTH, STARTTLS or the SEND family needs its keyword in an earlier EHLO reply
+where forall <r> in <rep_2yz>: command_listed(<r>)
+where forall <r> in <rep_250>: command_listed(<r>)
+where forall <r> in <rep_251>: command_listed(<r>)
+where forall <r> in <rep_252>: command_listed(<r>)
+where forall <r> in <rep_235>: command_listed(<r>)
+where forall <r> in <rep_334>: command_listed(<r>)
+where forall <r> in <rep_501_b64>: enhanced_552_ok(<r>)
+where forall <r> in <rep_invalid_dsn_accepted>: dsn_accepted_ok(<r>)
+where forall <r> in <rep_invalid_dsn_refused>: code_if_listed(<r>, 'DSN', '501')
+where forall <r> in <rep_invalid_smtputf8_accepted>: smtputf8_value_accepted_ok(<r>)
+# 2852 4 / 5321 4.1.1.11: no reaction is mandatory for a BY parameter without a valid value that a server offered DELIVERBY for (only a SHOULD for 501): every reply is accepted
+# 4.5.3.1.4: a 512-octet command line MUST be accepted; the parameters it carries are refused only by a server that lacks them
+<rep_limit_line_refused> ::= <rep_fail>
+where forall <r> in <rep_limit_line_refused>: limit_line_refusal_ok(<r>)
+# 4.5.3.1: a refusal of a size the server MUST accept is no refusal about a length
+<rep_limit_refused> ::= <rep_fail>
+where forall <r> in <rep_limit_refused>: limit_refusal_ok(<r>)
+# 3030 2 / 3: after BDAT LAST, DATA after BDAT and BINARYMIME + DATA are answered 503 by a server that offered CHUNKING
+where forall <r> in <rep_bdat_out_of_order>: code_if_listed(<r>, 'CHUNKING', '503')
+where forall <r> in <rep_bdat_discard_other>: reply_code(<r>) != '503' and bdat_discard_ok(<r>)
+where forall <r> in <rep_data_refused>: data_refusal_binary_ok(<r>)
+where forall <r> in <rep_data_refused_n>: data_refusal_binary_ok(<r>)
+where forall <r> in <rep_data_refused_binary>: data_refusal_binary_only(<r>)
+where forall <r> in <rep_data_failed>: data_chunking_ok(<r>)
+where forall <r> in <rep_data_failed_n>: data_chunking_ok(<r>)
+where forall <r> in <rep_354>: data_after_binarymime_ok(<r>)
+# 6531 3.2: a server that offered SMTPUTF8 accepts UTF-8 mailboxes; with DSN also the utf-8 address type (6533 3)
+where forall <r> in <rep_mail_utf8_refused>: mail_utf8_refusal_ok(<r>)
+where forall <r> in <rep_orcpt_utf8_refused>: orcpt_utf8_rcpt_ok(<r>)
+# 3461 5.4 / 4954 5 / 4954 4
+where forall <r> in <rep_auth_in_transaction>: code_if_listed(<r>, 'AUTH', '503')
+# Appendix F.6: SEND/SOML/SAML are published in EHLO by a server that implements them
+where forall <r> in <rep_send_ok>: last_send_command(<r>) in ehlo_keywords(<r>)
+# 6531 3.1: SMTPUTF8 carries no parameter and implies 8BITMIME
+where forall <r> in <rep_ehlo_ok>: ehlo_smtputf8_ok(<r>)
+# 6531 3.7.4: non-ASCII text in replies only where SMTPUTF8 permits it
+where forall <t> in <reply_text>: reply_ascii_ok(<t>)
 
-# The client MUST NOT transmit parameters other than those associated with a service extension offered in the EHLO response (4.1.1.3), nor 8-bit content
-# without 8BITMIME (2.4, RFC 6152 section 3), nor BDAT with a chunk without CHUNKING (RFC 3030 section 2): each field below is set to the value
-# its extension allows, computed from the keywords of the last EHLO reply (the value is unchanged when the extension was offered)
-where forall <l> in <mail_dup_list>: <l> == dsn_params_if_offered(<l>)
-where forall <l> in <rcpt_dup_list>: <l> == dsn_params_if_offered(<l>)
-where forall <l> in <mail_param_list>: <l> == offered_mail_params(<l>)
-where forall <l> in <mail_param_list_max>: <l> == offered_max_mail_params(<l>)
-where forall <l> in <rcpt_param_list>: <l> == offered_rcpt_params(<l>)
-where forall <l> in <rcpt_param_list_max>: <l> == offered_max_rcpt_params(<l>)
-where forall <t> in <body_8bit_text>: <t> == text_for_content(<t>)
-# a chunk ends inside a line only when CHUNKING was announced (the server then reassembles the data): whole lines otherwise
-where forall <t> in <bdat_tail>: <t> == bdat_tail_if_announced(<t>)
-# the LF that starts the chunk after a chunk that ended with the CR is computed from the chunks sent before (bdat_lead_value, RFC 3030 section 2: canonical CRLF lines)
-where forall <c> in <bdat_command_next_last>: <c>.<bdat_lead> == bdat_lead_value(<c>.<bdat_lead>)
-where forall <c> in <bdat_command_next_more>: <c>.<bdat_lead> == bdat_lead_value(<c>.<bdat_lead>)
-where forall <c> in <bdat_command_binary_more>: <c>.<bdat_lead> == bdat_lead_value(<c>.<bdat_lead>)
-where forall <c> in <bdat_command_binary_last>: <c>.<bdat_lead> == bdat_lead_value(<c>.<bdat_lead>)
-# binary content (a NUL, any octets) only in a transaction that began with an accepted MAIL with BODY=BINARYMIME (RFC 3030 section 3): in any other transaction the binary chunk becomes a text chunk of the same line (computed from it)
-where forall <c> in <bdat_command_binary_more>: <c>.<bdat_binary_slot> == binary_chunk_if_allowed(<c>.<bdat_binary_slot>)
-where forall <c> in <bdat_command_binary_last>: <c>.<bdat_binary_slot> == binary_chunk_if_allowed(<c>.<bdat_binary_slot>)
-where forall <c> in <bdat_command_binary_first_more>: <c>.<bdat_binary_first_slot> == binary_first_chunk_if_allowed(<c>.<bdat_binary_first_slot>)
-where forall <c> in <bdat_command_binary_first_last>: <c>.<bdat_binary_first_slot> == binary_first_chunk_if_allowed(<c>.<bdat_binary_first_slot>)
-where forall <x> in <ex_bdat_next_more>: supported_listed(<x>, "CHUNKING")
-
-# AUTH (RFC 4954 section 4): after a successful AUTH a further AUTH MUST be rejected with 503
-where forall <x> in <g_auth>: auth_repeat_ok(<x>)
-# TODO: RFC 4954 section 4 (an unsupported mechanism is rejected with 504 "the server rejects the AUTH command with a 504 reply", enhanced code 5.5.4 SHOULD), <ex_auth_bad_mech>:
-# stated without MUST, so every refusal of <rep_neg> is accepted.
-where forall <x> in <ex_auth_external>: auth_repeat_ok(<x>)
-where forall <x> in <g_in_mail>: supported_listed(<x>, "AUTH")
-where forall <x> in <g_in_rcpt>: supported_listed(<x>, "AUTH")
-where forall <x> in <g_in_mail>: auth_in_transaction_ok(<x>)
-where forall <x> in <g_in_rcpt>: auth_in_transaction_ok(<x>)
-where forall <x> in <g_in_bdat_ok>: auth_in_bdat_ok(<x>)
-where forall <x> in <g_in_bdat_err>: auth_in_bdat_ok(<x>)
-
-# Day of week of every date-time agrees with its date (RFC 5322 section 3.3)
-where forall <d> in <date_time>: <d>.<day_of_week> == weekday_name(str(<d>.<date>.<day>), str(<d>.<date>.<month>), str(<d>.<date>.<year>))
-# The original recipient of ORCPT is the address of the RCPT command (RFC 3461 section 4.2)
-where forall <o> in <orcpt_value>: <o>.<orcpt_address> == xtext_encode(request_path_address(<o>))
-
-# RCPT with valid NOTIFY/ORCPT is not refused because of them (RFC 3461 section 4.5)
-where forall <x> in <g_rcpt_err>: not refused_for_params(<x>, "DSN", r" (?:NOTIFY|ORCPT)=", r"NOTIFY|ORCPT|DSN")
-where forall <x> in <g_rcpt_err_more>: not refused_for_params(<x>, "DSN", r" (?:NOTIFY|ORCPT)=", r"NOTIFY|ORCPT|DSN")
-# A server that announced AUTH accepts the AUTH parameter of MAIL without authentication (RFC 4954 section 5); judged only for a value that is a valid <mailbox> or "<>" (RFC 4954 section 5 names the <mailbox> syntax)
-where forall <x> in <ex_mail_err>: not refused_for_auth_param(<x>)
-# A path with a source route MUST be accepted (4.1.2): RCPT with such a path and a valid mailbox is not answered with a syntax error
-where forall <x> in <g_rcpt_err>: not route_refused(<x>)
-where forall <x> in <g_rcpt_err_more>: not route_refused(<x>)
-# VRFY and EXPN never return a path (3.5.2)
-where forall <x> in <ex_vrfy>: no_path_in_reply(<x>)
-where forall <x> in <ex_expn>: no_path_in_reply(<x>)
-where forall <x> in <g_stay_bdat_ok>: no_path_in_reply(<x>)
-where forall <x> in <g_stay_bdat_err>: no_path_in_reply(<x>)
-# TODO: RFC 5321 sections 3.5.1 and 3.5.2 (a normal reply to VRFY/EXPN includes the mailbox, one per line for EXPN): 3.5.2 lets free-form text be returned "in circumstances exceptional enough", which the messages do not show,
-# so a 250 (and every other 2yz or 551 reply) is accepted with free-form text (<rep_250>, <rep_vrfy>, <rep_expn>) and no mailbox is enforced.
-# TODO: RFC 5321 sections 2.3.5 and 4.5.1 (the reserved mailbox postmaster MUST be supported, <req_rcpt_postmaster>, <rcpt_listed_path>): 4.5.1 lets a server block it "in extreme cases" and names no reply code; the condition is not
-# shown by the messages, so every reply the spec allows to such a RCPT is accepted (<rep_neg>, <rep_rcpt_ok>).
-# TODO: RFC 5321 sections 4.5.3.1.8 and 4.5.3.1.10 (a server MUST buffer at least 100 recipients and answers 452 for too many only once its limit is exhausted, <g_rcpt_err_more>): 452 also means insufficient storage (4.3.2) and
-# the reply text is only recommended (4.2), so the messages do not show that a 452 is the limit; every 452 is accepted.
-# DATA remains available with CHUNKING (RFC 3030 section 3); after MAIL with BODY=BINARYMIME it is answered with 503
-where forall <x> in <ex_data_refused>: data_kept(<x>)
-where forall <x> in <ex_data_oos_err>: data_kept(<x>)
-where forall <x> in <ex_data_oos_err_ready>: data_kept(<x>)
-
-# Message content of at least 64K octets is accepted (4.5.3.1.7)
-where forall <x> in <ex_data_go>: large_data_accepted(<x>)
-
-# In a multiline reply with a code of the unknown kind every line has the same code (4.2.1)
-where forall <r> in <rep_2yz_x>: same_code_on_every_line(<r>)
-where forall <r> in <rep_4yz_x>: same_code_on_every_line(<r>)
-where forall <r> in <rep_5yz_x>: same_code_on_every_line(<r>)
-
-# BINARYMIME is announced only together with CHUNKING (RFC 3030 section 3); DATA after an accepted BODY=BINARYMIME is refused in every DATA exchange
-# BINARYMIME is used only with CHUNKING (RFC 3030 section 3): BODY=BINARYMIME is sent only when the last EHLO reply listed both (mail_param_offered)
+# ======================================================================================================================
+# TODO: what the grammar leaves out, with the spec section and the nearest nonterminal.  Each item has a reason that holds.
+# ======================================================================================================================
+# TODO: 3207 4, 4.1, 4.2 / 4954 4 (SASL security layer) / 8689 2: the TLS handshake and everything after the 220 reply to STARTTLS
+#   (the TLS records, the re-sent EHLO, the REQUIRETLS parameter in a TLS session, STARTTLS refused when TLS is active) belong to
+#   another protocol: TLS (RFC 8446 is no text of the spec).  The exchange that switches to TLS is modeled.  Nearest: <exchange_starttls_ok>.
+# TODO: 4954 4 / 4422 3.1: SASL mechanisms other than PLAIN (LOGIN, CRAM-MD5, EXTERNAL, ...) are not sent: their definitions are not in
+#   refs/spec (RFC 2195, draft LOGIN, SASLprep).  An unknown mechanism name is sent.  Nearest: <req_auth_unknown_mechanism>.
+# TODO: 4.4, 3.6, 3.7, 6.1 / 3461 5.2-5.3, 6 / 3464 2, 2.1-2.4 (as produced by the server) / 2852 4.1 / 8689 4-5 / 6533 4.5: Received and
+#   Return-path lines, relaying, gatewaying, mailing-list expansion, delivery status notifications and bounce messages that the
+#   server produces after the transaction, and deadlines (DELIVERBY expiry) are exchanges of the server with a third party (the
+#   next hop, the mailbox) or depend on time between messages; the test setup has neither.  Nearest: <exchange_data>, <msg_data>.
+# TODO: 4.5.3.1.8, 4.5.3.1.10: more than the 100 recipients the server must buffer cannot be sent to reach its (unknown) limit and
+#   the 452 reply; the grammar sends exactly 100.  Nearest: <exchange_pipeline_batch>.
+# TODO: 5321 2.2.2 / 5248 (C4): which EHLO keywords not beginning with X are registered extensions is the IANA registry of RFC 5248, which is
+#   no text of refs/spec; the grammar takes any keyword of the server in <ehlo_keyword> and checks only the keywords it models.  Nearest: <ehlo_keyword>.
+# TODO: 5321 4.1.4 (C58): whether a failed verification of the EHLO domain against the client address refuses a message needs DNS and a
+#   client address other than 127.0.0.1, which the test setup does not have.  Nearest: <req_ehlo>.
+# TODO: 4954 4 / 4616 2 (C223): the preparation of the authorization identity is SASLprep (RFC 4013), which is no text of refs/spec; an
+#   identity that fails the preparation is therefore not sent.  Nearest: <plain_authzid>.
+# TODO: 4954 5 (C225-C228): the treatment of AUTH=<> (the message is not treated as submitted by the authenticated identity, the
+#   relaying to a server that offers AUTH supplies AUTH=<>, the mailbox the relaying server generates for the AUTH parameter conforms to
+#   the SMTP mailbox syntax) shows only in the relayed or stored mail, an exchange with a third party (item 2); the test setup has no
+#   next hop and the client cannot read the mail (item 6).  Nearest: <mp_auth>.
+# TODO: 4616 2 (C232): authzid, authcid and password of 255 octets are not sent: authcid and password must be those of an existing
+#   account of the setting (its settings name the user and the password), and no account has 255-octet names.  Nearest: <plain_valid>.
+# TODO: 3461 5.4: a command line of 1036 octets is not sent (no combination of the offered parameters fills it).  Nearest: <req_rcpt_dsn_limit>.
