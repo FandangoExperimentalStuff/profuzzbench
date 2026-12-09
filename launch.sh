@@ -53,7 +53,7 @@ Variables (default):
   The fuzzer options and TEST_TIMEOUT are set in jobs.conf.
 
 A start requires:
-  - /proc/sys/kernel/randomize_va_space is 0 (with stateafl)
+  - /proc/sys/kernel/randomize_va_space is 0
   - /proc/sys/kernel/core_pattern does not start with |
   - governor performance on all CPUs of the used cores
   - the needed images built
@@ -281,8 +281,8 @@ for target in $TARGETS; do
 done
 
 HOST_PROBLEMS=()
-if [[ " $FUZZERS " == *" stateafl "* ]] && [ "$(cat /proc/sys/kernel/randomize_va_space)" != "0" ]; then
-  HOST_PROBLEMS+=("ASLR is enabled, which StateAFL does not take. Run: echo 0 | sudo tee /proc/sys/kernel/randomize_va_space")
+if [ "$(cat /proc/sys/kernel/randomize_va_space)" != "0" ]; then
+  HOST_PROBLEMS+=("ASLR is enabled; it must be disabled to ensure stable measurements. Run: echo 0 | sudo tee /proc/sys/kernel/randomize_va_space")
 fi
 if grep -q '^|' /proc/sys/kernel/core_pattern; then
   HOST_PROBLEMS+=("core_pattern pipes to an external tool. Run: echo core | sudo tee /proc/sys/kernel/core_pattern")

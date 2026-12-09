@@ -1,0 +1,52 @@
+diff --git a/dtls.c b/dtls.c
+index 99e0b62..ebc8be4 100644
+--- a/dtls.c
++++ b/dtls.c
+@@ -1828,8 +1828,8 @@ dtls_send_server_hello(dtls_context_t *ctx, dtls_peer_t *peer)
+ 
+   /* Set server random: First 4 bytes are the server's Unix timestamp,
+    * followed by 28 bytes of generate random data. */
+-  dtls_ticks(&now);
+-  dtls_int_to_uint32(handshake->tmp.random.server, now / DTLS_TICKS_PER_SECOND);
++  /* ProFuzzBench: constant timestamp, see dtls_fill_random() */
++  dtls_int_to_uint32(handshake->tmp.random.server, 0);
+   dtls_fill_random(handshake->tmp.random.server + 4, 28);
+ 
+   memcpy(p, handshake->tmp.random.server, DTLS_RANDOM_LENGTH);
+diff --git a/posix/dtls-support.c b/posix/dtls-support.c
+index 5ffec97..95d6094 100644
+--- a/posix/dtls-support.c
++++ b/posix/dtls-support.c
+@@ -109,24 +109,19 @@ dtls_ticks(dtls_tick_t *t)
+     + (tv.tv_usec * (dtls_tick_t)DTLS_TICKS_PER_SECOND / 1000000);
+ }
+ 
++/* ProFuzzBench: deterministic random bytes, so that a server restarted for every session answers the same
++ * messages with the same bytes (cookies, server random, keys) and recorded sessions can be replayed. */
+ int
+ dtls_fill_random(uint8_t *buf, size_t len)
+ {
+-  FILE *urandom = fopen("/dev/urandom", "r");
++  static uint64_t state = 0x9E3779B97F4A7C15ULL;
+ 
+-  if(!urandom) {
+-    dtls_emerg("cannot initialize random\n");
+-    return 0;
+-  }
+-
+-  if(fread(buf, 1, len, urandom) != len) {
+-    dtls_emerg("cannot fill random\n");
+-    fclose(urandom);
+-    return 0;
++  while(len--) {
++    state ^= state << 13;
++    state ^= state >> 7;
++    state ^= state << 17;
++    *buf++ = (uint8_t)(state >> 32);
+   }
+-
+-  fclose(urandom);
+-
+   return 1;
+ }
+ 

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Usage: measure-queue-coverage <queue-dir> <coverage-csv> <sessions-per-sample>
 # Replays every framed session file of <queue-dir> once, in the order the fuzzer saved them, against the gcov build
-# described by coverage-replay.env and writes the coverage over time to <coverage-csv>, in the cov_over_time.csv format of ProFuzzBench,
+# described by coverage-replay.env (from its client port LOCAL_PORT, if set) and writes the coverage over time to <coverage-csv>, in the cov_over_time.csv format of ProFuzzBench,
 # and the line coverage per file after the last session next to it, as gcovr JSON (<coverage-csv> with _lines.json for .csv)
 # and as HTML report (<coverage-csv> with _html/index.html for .csv), which leaves out the files whose source is missing.
 # Where <queue-dir>-trees/ holds the session trees (Fandango's queues), the replay hands the recorded messages of the spec's
@@ -33,6 +33,9 @@ DRIVER_OPTIONS=(--out "$DRIVER_OUT" --endpoint "$ENDPOINT" --corpus "$QUEUE" --e
   -K --kill-signal "$KILL_SIGNAL" --exit-grace-ms "$EXIT_GRACE_MS" -D "$INIT_WAIT_US")
 if [ -n "$CLEANUP" ]; then
   DRIVER_OPTIONS+=(-c "$CLEANUP")
+fi
+if [ -n "${LOCAL_PORT:-}" ]; then
+  DRIVER_OPTIONS+=(--local-port "$LOCAL_PORT")
 fi
 if [ -n "$GCOV_COLLECT" ]; then
   DRIVER_OPTIONS+=(--gcov-collect "$GCOV_COLLECT")
