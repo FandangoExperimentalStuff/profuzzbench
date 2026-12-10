@@ -19,6 +19,8 @@ SIP_BINDING_PORT  = os.environ.get('SIP_BINDING_PORT', SIP_CLIENT_PORT)     # po
 SIP_USERS         = os.environ.get('SIP_USERS', '1000,1001').split(',')       # configured users (valid names)
 SIP_PASSWORDS     = os.environ.get('SIP_PASSWORDS', 'secret1000,secret1001').split(',')  # password of each user, same order
 SIP_TARGETS       = os.environ.get('SIP_TARGETS', '100,101,1000,1001').split(',')       # user parts a request may address
+TOLERATED         = os.environ.get('TOLERATED', '')  # [PFB-SIP-T1] see README.md
+def tolerated(name): return name in [x.strip() for x in TOLERATED.split(',') if x.strip()]  # [PFB-SIP-T1] see README.md
 
 # ---------------------------------------------------------------- helpers for generators and where-clauses
 def pick_user():
@@ -458,7 +460,7 @@ def rsp_request_ok(text):
     if len(hv('via')) != len(rec['vias']) or any(_norm_via(a) != _norm_via(b) for a, b in zip(hv('via'), rec['vias'])): return _no()
     tg = tag_of(t)
     if tg and code > 100:                                                                                  # RFC 3261 8.2.6.2: the same tag in all responses to a request
-        if ST.setdefault('rtag', {}).setdefault((branch_of((hv('via') or [''])[0]), method), tg) != tg: return _no()
+        if ST.setdefault('rtag', {}).setdefault((branch_of((hv('via') or [''])[0]), method), tg) != tg and not tolerated('final_reply_twice'): return _no()  # [PFB-SIP-T1] see README.md
     reqtags = set(x.strip().lower() for v in hv('require') for x in v.split(',') if x.strip())
     if code != 421 and not reqtags <= rec['supported'] | rec['require']: return _no()                   # RFC 3261 8.2.4: an extension of a response is in the Supported of the request
     if 101 <= code <= 199 and '100rel' in reqtags and not ('100rel' in rec['supported'] or '100rel' in rec['require']): return _no()     # RFC 3262 3
@@ -528,7 +530,7 @@ def rsp_breaker_ok(text):
         _t = _param(hv('to')[0], 'tag')
         if _t:
             _p = ST.setdefault('rsp_tag', {}).setdefault((branch_of((hv('via') or [''])[0]), method), _t)
-            if _p != _t: return _no()                                                 # RFC 3261 8.2.6.2, 13.3.1.1: the same To tag in all responses (provisional and final) to a request; the provisional responses of one INVITE indicate the same dialog
+            if _p != _t and not tolerated('final_reply_twice'): return _no()  # [PFB-SIP-T1] see README.md; RFC 3261 8.2.6.2, 13.3.1.1: the same To tag in all responses (provisional and final) to a request; the provisional responses of one INVITE indicate the same dialog
     if method == 'INVITE' and 101 <= code < 300 and tail_body(text) and (hv('content-type') or [''])[0].lower().startswith('application/sdp'):
         _o = re.search(r'^o=(.*)$', tail_body(text), re.M)
         _first = ST.setdefault('rsp_sdp', {}).setdefault(branch_of((hv('via') or [''])[0]), _o.group(1).strip() if _o else '')
