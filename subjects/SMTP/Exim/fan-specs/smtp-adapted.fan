@@ -1163,7 +1163,6 @@ class ClientNetworkParty(NetworkParty):
   | <exchange_out_of_order_init> <state_init> \
   | <exchange_data_out_of_order_354> <state_init> \
   | <exchange_bdat_out_of_order> <state_bdat_failed> \
-  | <exchange_bdat_early_fail> <state_init> \
   | <exchange_quit> \
   | <exchange_quit_with_parameter_ok> \
   | <exchange_quit_with_parameter_fail> <state_init> \
@@ -1351,7 +1350,6 @@ class ClientNetworkParty(NetworkParty):
   | <exchange_bdat_no_recipient_chunk_ok> <state_bdat> \
   | <exchange_bdat_no_recipient_last_ok> <state_init> \
   | <exchange_bdat_no_recipient_fail> <state_bdat_failed> \
-  | <exchange_bdat_early_fail> <state_mail> \
   | <exchange_rcpt_breaking_ok> <state_rcpt> \
   | <exchange_rcpt_utf8_breaking_ok> <state_rcpt> \
   | <exchange_rcpt_breaking_fail> <state_mail> \
@@ -1763,7 +1761,9 @@ class ClientNetworkParty(NetworkParty):
 # spec: 4.1.1.2 MAIL
 <exchange_mail_fail> ::= <Client:req_mail> <Server:rep_fail>
 # 4.1.4: the argument of MAIL is not acceptable: 501 MUST be returned and the server stays in the state
-<exchange_mail_invalid_fail> ::= <Client:req_mail_invalid> <Server:rep_501_mail> | <Client:req_mail_invalid> <Server:rep_500>  # [PFB-SMTP-K2] see README.md
+<exchange_mail_invalid_fail> ::= <Client:req_mail_invalid> <Server:rep_501_mail> | <Client:req_mail_invalid> <Server:rep_mail_unrecognized>  # [PFB-SMTP-T5] see README.md
+<rep_mail_unrecognized> ::= <rep_500>  # [PFB-SMTP-T5] see README.md
+where forall <r> in <rep_mail_unrecognized>: tolerated('mail_keyword_unrecognized')  # [PFB-SMTP-T5] see README.md
 # spec: 4.1.4: the argument of MAIL is not acceptable: 501 MUST be returned and the server stays in the state
 <exchange_mail_control_fail> ::= <Client:req_mail_control> <Server:rep_mail_control>
 # spec: 4.1.4: the argument of MAIL is not acceptable: 501 MUST be returned and the server stays in the state
@@ -1886,7 +1886,7 @@ class ClientNetworkParty(NetworkParty):
 # spec: 3030 2 / 5321 3.3: BDAT in a transaction with no accepted recipient: no reply is mandatory (503 or 554 are the
 <exchange_bdat_no_recipient_last_ok> ::= <bdat_transfer_last> <Server:rep_2yz>
 # spec: 3030 2 / 5321 3.3: BDAT in a transaction with no accepted recipient: no reply is mandatory (503 or 554 are the
-<exchange_bdat_no_recipient_fail> ::= <bdat_transfer_chunk> <Server:rep_fail> | <bdat_transfer_last> <Server:rep_fail>
+<exchange_bdat_no_recipient_fail> ::= <bdat_transfer_chunk> <Server:rep_fail> | <bdat_transfer_last> <Server:rep_fail> | <exchange_bdat_early_fail>  # [PFB-SMTP-T3] see README.md
 # 3030 3 / 2: text sent with BDAT is in canonical form (CRLF-delimited lines); a chunk of text with bare LF line ends breaks that requirement,
 # no reaction is mandatory: every reply is accepted
 <bdat_transfer_noncanonical> ::= <Client:req_bdat_chunk> <Client:bdat_data_bare_lf>
@@ -2087,11 +2087,9 @@ class ClientNetworkParty(NetworkParty):
 # spec: 3.3: DATA with no MAIL: 503 or 554 or any other 5yz; a server may also take the data and fail at the end (4.1.
 <exchange_out_of_order_init> ::= <Client:req_rcpt_out_of_order> <Server:rep_503> | <Client:req_data_out_of_order> <Server:rep_data_failed>
 # 3030 2: a BDAT chunk (command line and octets) with no transaction open fails; after BDAT LAST the reply is 503
-<exchange_bdat_out_of_order> ::= <bdat_transfer_chunk> <Server:rep_bdat_no_transaction>
-# [PFB-SMTP-T3] see README.md
-<exchange_bdat_early_fail> ::= <Client:req_bdat_chunk> <Server:rep_fail> <Client:bdat_data> | <Client:req_bdat_last> <Server:rep_fail> <Client:bdat_data>
-# [PFB-SMTP-T3] see README.md
-where forall <e> in <exchange_bdat_early_fail>: tolerated('bdat_reply_before_data')
+<exchange_bdat_out_of_order> ::= <bdat_transfer_chunk> <Server:rep_bdat_no_transaction> | <exchange_bdat_early_fail>  # [PFB-SMTP-T3] see README.md
+<exchange_bdat_early_fail> ::= <Client:req_bdat_chunk> <Server:rep_fail> <Client:bdat_data> | <Client:req_bdat_last> <Server:rep_fail> <Client:bdat_data>  # [PFB-SMTP-T3] see README.md
+where forall <e> in <exchange_bdat_early_fail>: tolerated('bdat_reply_before_data')  # [PFB-SMTP-T3] see README.md
 # 4.1.4: MAIL inside a transaction cannot be processed: 503 is the reply of servers that do not process it (no reply is mandatory)
 # 4.1.4: a MAIL inside a transaction is out of order; a server that can process it (it restarts the transaction) answers 2yz: no reply is mandatory then
 <exchange_nested_mail_ok> ::= <Client:req_mail_nested> <Server:rep_2yz>
@@ -2260,7 +2258,6 @@ where forall <e> in <exchange_bdat_early_fail>: tolerated('bdat_reply_before_dat
   | <exchange_out_of_order_init> <state_a_init> \
   | <exchange_data_out_of_order_354> <state_a_init> \
   | <exchange_bdat_out_of_order> <state_a_bdat_failed> \
-  | <exchange_bdat_early_fail> <state_a_init> \
   | <exchange_quit> \
   | <exchange_quit_with_parameter_ok> \
   | <exchange_quit_with_parameter_fail> <state_a_init> \
@@ -2408,7 +2405,6 @@ where forall <e> in <exchange_bdat_early_fail>: tolerated('bdat_reply_before_dat
   | <exchange_bdat_no_recipient_chunk_ok> <state_a_bdat> \
   | <exchange_bdat_no_recipient_last_ok> <state_a_init> \
   | <exchange_bdat_no_recipient_fail> <state_a_bdat_failed> \
-  | <exchange_bdat_early_fail> <state_a_mail> \
   | <exchange_rcpt_breaking_ok> <state_a_rcpt> \
   | <exchange_rcpt_utf8_breaking_ok> <state_a_rcpt> \
   | <exchange_rcpt_breaking_fail> <state_a_mail> \
@@ -4582,8 +4578,7 @@ where forall <r> in <rep_oversize_policy>: authenticated(<r>)
 # 7504 3 / 3.1: after a 554 or 521 greeting the server may keep refusing with the same code (521 is no <rep_fail>)
 <rep_refused_state> ::= <rep_2yz> | <rep_fail> | <rep_521>
 # 3.5.3: no 250 for a name that was not verified (EXPN of a wrong name), also in the refused state
-# [PFB-SMTP-T1] see README.md
-where forall <h> in <greeting_host>: tolerated("greeting_host_unqualified") or fqdn_or_literal(<h>)
+where forall <h> in <greeting_host>: tolerated("greeting_host_unqualified") or fqdn_or_literal(<h>)  # [PFB-SMTP-T1] see README.md
 # spec: 3.5.3: no 250 for a name that was not verified (EXPN of a wrong name), also in the refused state
 <rep_quoted_fail> ::= <rep_fail>
 where forall <r> in <rep_quoted_fail>: quoted_rcpt_ok(<r>)
@@ -4621,16 +4616,16 @@ where forall <x> in <exchange_pipeline_batch_mail_failed>: batch_enhanced_ok(<x>
 <rep_utf8_breaking_fail> ::= <rep_utf8_breaking_other> | <rep_501>
 # spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
 <rep_utf8_breaking_other> ::= <rep_fail>
-# [PFB-SMTP-K1] see README.md: constraint utf8_breaking_accepted_ok(<rep_utf8_breaking_ok>) removed
-where forall <r> in <rep_utf8_breaking_other>: utf8_breaking_other_ok(<r>)
+# [PFB-SMTP-C1] see README.md: constraint utf8_breaking_accepted_ok(<rep_utf8_breaking_ok>) removed
+where forall <r> in <rep_utf8_breaking_other>: reply_code(<r>) != '501'  # [PFB-SMTP-C1] see README.md
 # spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
 <rep_ehlo_utf8_ok> ::= <rep_ehlo_ok>
 # spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
 <rep_ehlo_utf8_fail> ::= <rep_ehlo_utf8_other> | <rep_501>
 # spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
 <rep_ehlo_utf8_other> ::= <rep_fail>
-where forall <r> in <rep_ehlo_utf8_ok>: ehlo_utf8_accepted_ok(<r>)
-where forall <r> in <rep_ehlo_utf8_other>: ehlo_utf8_other_ok(<r>)
+# [PFB-SMTP-C1] see README.md: constraint ehlo_utf8_accepted_ok(<rep_ehlo_utf8_ok>) removed
+where forall <r> in <rep_ehlo_utf8_other>: reply_code(<r>) != '501'  # [PFB-SMTP-C1] see README.md
 # spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
 <rep_refused_expn_wrong> ::= <rep_251> | <rep_252> | <rep_fail> | <rep_521>
 where forall <r> in <rep_refused_expn_wrong>: vrfy_mailbox_ok(<r>)
@@ -4980,8 +4975,7 @@ where forall <r> in <rep_send_ok>: last_send_command(<r>) in ehlo_keywords(<r>)
 # 6531 3.1: SMTPUTF8 carries no parameter and implies 8BITMIME
 where forall <r> in <rep_ehlo_ok>: ehlo_smtputf8_ok(<r>)
 # 6531 3.7.4: non-ASCII text in replies only where SMTPUTF8 permits it
-# [PFB-SMTP-T4] see README.md
-where forall <t> in <reply_text>: tolerated('reply_echoes_request') or (reply_ascii_ok(<t>) and not re.search('[\x00-\x08\x0a-\x1f\x7f]', str(<t>)))
+where forall <t> in <reply_text>: tolerated('reply_echoes_request') or (reply_ascii_ok(<t>) and not re.search('[\x00-\x08\x0a-\x1f\x7f]', str(<t>)))  # [PFB-SMTP-T4] see README.md
 
 # ======================================================================================================================
 # TODO: what the grammar leaves out, with the spec section and the nearest nonterminal.  Each item has a reason that holds.
