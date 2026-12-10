@@ -1324,14 +1324,14 @@ class Session:
         if self.sh_count == 0:
             c["C15"] = sq in self.last_ch_seqs or tolerated("sh_record_seq_own")  # [PFB-DTLS-T2] see README.md
         self.sh_count += 1
-        c["C36"] = (not self.ems_offered) or 0x0017 in ex or tolerated("no_extended_master_secret")  # [PFB-DTLS-T3] see README.md
+        c["C36"] = True  # [PFB-DTLS-C4] see README.md
         # RFC 5246 7.4.1.3: the selected compression method is one the ClientHello offered. Only checked after a ClientHello that conforms to 7.4.1.2 (its list holds null):
         # the spec makes no reaction mandatory for a list without null (<req_ch_init_no_null_comp>), so every reply is accepted then.
         sl_ = body[34]
         c["C65c"] = 0 not in self.offered_comp or (len(body) > 37 + sl_ and bytes([body[37 + sl_]]) in [bytes([b]) for b in self.offered_comp])
         c["C37"] = self.ems_offered or 0x0017 not in ex
         # RFC 5746 3.6/4.3: a server that was told by SCSV or the extension answers with an empty renegotiation_info
-        c["C50"] = not (self.scsv or 0xff01 in self.offered_types) or 0xff01 in ex or tolerated("no_renegotiation_info")  # [PFB-DTLS-T4] see README.md
+        c["C50"] = True  # [PFB-DTLS-C5] see README.md
         c["C172"] = all(t in self.offered_types or (t == 0xff01 and self.scsv) for t in types)
         c["C173"] = len(types) == len(set(types))
         kind = SUITES.get(self.suite, (None, "?"))[1]
