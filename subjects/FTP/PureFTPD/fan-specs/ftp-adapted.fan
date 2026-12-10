@@ -250,15 +250,25 @@ def rest_reply_ok(node, name):
 
 TRANSFER_REQUESTS = ("<req_appe>", "<req_appe_noarg>", "<req_appe_nodata>", "<req_retr>", "<req_retr_any>", "<req_retr_missing>", "<req_retr_missing_nodata>", "<req_retr_noarg>", "<req_retr_nodata>", "<req_stor>", "<req_stor_bad>", "<req_stor_existing>", "<req_stor_noarg>", "<req_stor_nodata>", "<req_stou>", "<req_stou_arg>", "<req_stou_nodata>")  # [PFB-FTP-C1] see README.md
 
+def mkd_reply(node):  # [PFB-FTP-T8] see README.md
+    """The node lies in the reply to MKD or XMKD."""  # [PFB-FTP-T8] see README.md
+    while node is not None and not str(node.symbol).startswith("<rep_"):  # [PFB-FTP-T8] see README.md
+        node = node.parent  # [PFB-FTP-T8] see README.md
+    return node is not None and str(node.symbol) in ("<rep_mkd_x>", "<rep_xmkd_x>")  # [PFB-FTP-T8] see README.md
+
 def rest_accepted_before(node):  # [PFB-FTP-C1] see README.md
-    """A REST answered 350 precedes the transfer command that node answers, with no other transfer command in between; tolerated rest_value_kept: any earlier REST answered 350."""  # [PFB-FTP-C1] see README.md
+    """A REST answered 350 precedes the transfer command that node answers, with no successful transfer command in between."""  # [PFB-FTP-C1] see README.md
     root = session_root(node)  # [PFB-FTP-C1] see README.md
     here = tree_path(node)  # [PFB-FTP-C1] see README.md
     rests = [p for p in [tree_path(r) for n in ("<ex_rest_a>", "<ex_rest_space_a>", "<ex_rest_nonprintable_a>") for r in root.find_all_trees(NonTerminal(n))] if p < here]  # [PFB-FTP-C1] see README.md
-    if not rests or tolerated("rest_value_kept"):  # [PFB-FTP-T8] see README.md
-        return bool(rests)  # [PFB-FTP-T8] see README.md
-    transfers = [p for p in [tree_path(r) for n in TRANSFER_REQUESTS for r in root.find_all_trees(NonTerminal(n))] if max(rests) < p < here]  # [PFB-FTP-C1] see README.md
-    return len(transfers) <= 1  # [PFB-FTP-C1] see README.md
+    if not rests:  # [PFB-FTP-C1] see README.md
+        return False  # [PFB-FTP-C1] see README.md
+    successful = [r for n in TRANSFER_REQUESTS for r in root.find_all_trees(NonTerminal(n)) if max(rests) < tree_path(r) < here and transfer_completed(r)]  # [PFB-FTP-C1] see README.md
+    return not successful  # [PFB-FTP-C1] see README.md
+
+def transfer_completed(request):  # [PFB-FTP-C1] see README.md
+    """The exchange of the transfer request holds a completion reply (226 or 250)."""  # [PFB-FTP-C1] see README.md
+    return any(request.parent.find_all_trees(NonTerminal(n)) for n in ("<r226>", "<r250>"))  # [PFB-FTP-C1] see README.md
 
 def accepted_before(node, symbol):
     """The session accepted this format earlier (the exchange <ex_X_a> answered 200): RFC 959 3.1.2 / 3.4, RFC 1123 4.1.2.13: it is accepted again."""
@@ -4957,9 +4967,9 @@ where forall <e> in <epsv_paren>: delimiters_equal(str(<e>))  # RFC 2428 3: the 
 <np257_mu> ::= r'(?! ?")(?:[^0-9\r\xff]|[0-9][^0-9\r\xff]|[0-9]{2}[^0-9\r\xff]|\r\x00|\xff\xff)'  # RFC 959 5.4
 <quoted_mid> ::= <quoted_body> | ' ' <quoted_body>  # RFC 959 5.4
 <np257_mid> ::= <np257_mu> <text_unit>* <crlf> | r'[0-9]{1,2}' <crlf> | <crlf>  # RFC 959 5.4
-<r257> ::= '257 ' <quoted_body> | '257-' <quoted_body> <reply_mid>* '257' <reply_tail> | '257-' <np257_line> <np257_mid>* <quoted_mid> <reply_mid>* '257' <reply_tail> | '257-' <np257_line> <np257_mid>* '257 ' <quoted_body> | <r257_unquoted>  # [PFB-FTP-T9] see README.md
-<r257_unquoted> ::= '257 ' <np257_line> | '257-' <np257_line> <np257_mid>* '257 ' <np257_line>  # [PFB-FTP-T9] see README.md
-where forall <x> in <r257_unquoted>: tolerated("reply_257_no_path")  # [PFB-FTP-T9] see README.md
+<r257> ::= '257 ' <quoted_body> | '257-' <quoted_body> <reply_mid>* '257' <reply_tail> | '257-' <np257_line> <np257_mid>* <quoted_mid> <reply_mid>* '257' <reply_tail> | '257-' <np257_line> <np257_mid>* '257 ' <quoted_body> | <r257_unquoted>  # [PFB-FTP-T8] see README.md
+<r257_unquoted> ::= '257 ' <np257_line> | '257-' <np257_line> <np257_mid>* '257 ' <np257_line>  # [PFB-FTP-T8] see README.md
+where forall <x> in <r257_unquoted>: tolerated("reply_257_no_path") and mkd_reply(<x>)  # [PFB-FTP-T8] see README.md
 # RFC 2428 2: 522 text (prot1,...,protn): free text without parentheses, then the parenthesised comma separated list ends the text
 <prot_list> ::= '(' r'[0-9]+(,[0-9]+)*' ')'  # RFC 2228 3, 5; RFC 4217
 <r522_body> ::= <tu_noparen>* <prot_list> <crlf>  # RFC 959 4.2 FTP Replies; RFC 854 NVT

@@ -22,8 +22,9 @@ SIP_TARGETS       = os.environ.get('SIP_TARGETS', '100,101,1000,1001').split(','
 TOLERATED         = os.environ.get('TOLERATED', '')  # [PFB-SIP-T1] see README.md
 def tolerated(name): return name in [x.strip() for x in TOLERATED.split(',') if x.strip()]  # [PFB-SIP-T1] see README.md
 def final_reply_twice(code, method, hv):  # [PFB-SIP-T1] see README.md
-    """Tolerated final_reply_twice and a final response that follows an earlier final response to the same request."""  # [PFB-SIP-T1] see README.md
-    return tolerated('final_reply_twice') and code >= 200 and ST.get('finals', {}).get((branch_of((hv('via') or [''])[0]), method), 0) >= 2  # [PFB-SIP-T1] see README.md
+    """Tolerated final_reply_twice and a final response whose To tag differs from that of the first final response received to the same request."""  # [PFB-SIP-T1] see README.md
+    first = ST.get('first_final_tag', {}).get((branch_of((hv('via') or [''])[0]), method))  # [PFB-SIP-T1] see README.md
+    return tolerated('final_reply_twice') and code >= 200 and first is not None and tag_of((hv('to') or [''])[0]) != first  # [PFB-SIP-T1] see README.md
 
 # ---------------------------------------------------------------- helpers for generators and where-clauses
 def pick_user():
@@ -1316,7 +1317,7 @@ def observe_received(text):
                 ST['stray_rsp'] = rsp
             else:
                 ST['rsp'] = rsp
-            if code >= 200: _fk = (rsp['branch'], (_hv(heads, 'cseq').split() or ['', ''])[-1].upper()); _f = ST.setdefault('finals', {}); _f[_fk] = _f.get(_fk, 0) + 1  # [PFB-SIP-T1] see README.md
+            if code >= 200: ST.setdefault('first_final_tag', {}).setdefault((rsp['branch'], (_hv(heads, 'cseq').split() or ['', ''])[-1].upper()), tag_of(_hv(heads, 'to')))  # [PFB-SIP-T1] see README.md
             ST['sup100_prev'] = ST.get('sup100')
             if '100rel' in ' '.join(v for k, v, _ in heads if k in ('supported', 'require')).lower():
                 ST['sup100'] = True                                              # RFC 3262: the server has shown to support reliable provisional responses

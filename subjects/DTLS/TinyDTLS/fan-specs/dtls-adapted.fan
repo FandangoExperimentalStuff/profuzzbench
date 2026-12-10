@@ -51,11 +51,11 @@ def sh_ext_count(flen):  # [PFB-DTLS-C2] see README.md
     sl = n([c for c in head.children if c.symbol == NonTerminal("<sh_sid_len>")][0])  # [PFB-DTLS-C2] see README.md
     return 1 if n(flen) > 38 + sl else 0  # [PFB-DTLS-C2] see README.md
 
-def sent_by_client(node):  # [PFB-DTLS-C3] see README.md
-    """True if the node lies inside a request of the client."""  # [PFB-DTLS-C3] see README.md
-    while node is not None and not str(node.symbol).startswith("<req_"):  # [PFB-DTLS-C3] see README.md
-        node = node.parent  # [PFB-DTLS-C3] see README.md
-    return node is not None  # [PFB-DTLS-C3] see README.md
+def sent_by_client(node):  # [PFB-DTLS-T3] see README.md
+    """True if the node lies inside a request of the client."""  # [PFB-DTLS-T3] see README.md
+    while node is not None and not str(node.symbol).startswith("<req_"):  # [PFB-DTLS-T3] see README.md
+        node = node.parent  # [PFB-DTLS-T3] see README.md
+    return node is not None  # [PFB-DTLS-T3] see README.md
 
 def minus3(x, y, k):
     return n(x) - n(y) - k
@@ -1324,14 +1324,14 @@ class Session:
         if self.sh_count == 0:
             c["C15"] = sq in self.last_ch_seqs or tolerated("sh_record_seq_own")  # [PFB-DTLS-T2] see README.md
         self.sh_count += 1
-        c["C36"] = True  # [PFB-DTLS-C4] see README.md
+        c["C36"] = True  # [PFB-DTLS-C3] see README.md
         # RFC 5246 7.4.1.3: the selected compression method is one the ClientHello offered. Only checked after a ClientHello that conforms to 7.4.1.2 (its list holds null):
         # the spec makes no reaction mandatory for a list without null (<req_ch_init_no_null_comp>), so every reply is accepted then.
         sl_ = body[34]
         c["C65c"] = 0 not in self.offered_comp or (len(body) > 37 + sl_ and bytes([body[37 + sl_]]) in [bytes([b]) for b in self.offered_comp])
         c["C37"] = self.ems_offered or 0x0017 not in ex
         # RFC 5746 3.6/4.3: a server that was told by SCSV or the extension answers with an empty renegotiation_info
-        c["C50"] = True  # [PFB-DTLS-C5] see README.md
+        c["C50"] = True  # [PFB-DTLS-C4] see README.md
         c["C172"] = all(t in self.offered_types or (t == 0xff01 and self.scsv) for t in types)
         c["C173"] = len(types) == len(set(types))
         kind = SUITES.get(self.suite, (None, "?"))[1]
@@ -1967,7 +1967,7 @@ class ClientNetworkParty(NetworkParty):
 # RFC 6347 4.2.4 Figure 1: flight 1 -> (HelloVerifyRequest -> flight 3) -> flight 4 -> flight 5 -> flight 6
 # Messages the server sends on its own initiative: <ex_unsol_close> / <ex_unsol_hello_request> (each with the client's reply) between two exchanges of <st_established>,
 # <ex_unsol_msg> in <st_closed>. The handshake states accept no such message between two exchanges (see the TODO at the end of this file).
-<st_init> ::= <ex_ch_init> | <ex_ch_init_rv10> | <ex_ch_init_null_mac> | <ex_ch_init_null_mac_ecdhe> | <ex_ch_init_null_mac_ecdhe_psk> | <ex_ch_init_no_ext> | <ex_ch_init_violating> | <ex_ch_init_dtls10> | <ex_ch_init_mfl_bad> | <ex_ch_init_no_uncompressed> | <ex_ch_init_reneg_nonempty> | <ex_ch_init_declen> | <ex_ch_init_reclen> | <ex_ch_init_unknown_suite> | <ex_ch_init_sid_unknown> | <ex_ch_init_aria>  # [PFB-DTLS-C3] see README.md
+<st_init> ::= <ex_ch_init> | <ex_ch_init_rv10> | <ex_ch_init_null_mac> | <ex_ch_init_null_mac_ecdhe> | <ex_ch_init_null_mac_ecdhe_psk> | <ex_ch_init_no_ext> | <ex_ch_init_violating> | <ex_ch_init_dtls10> | <ex_ch_init_mfl_bad> | <ex_ch_init_no_uncompressed> | <ex_ch_init_reneg_nonempty> | <ex_ch_init_declen> | <ex_ch_init_reclen> | <ex_ch_init_unknown_suite> | <ex_ch_init_sid_unknown> | <ex_ch_init_aria>  # [PFB-DTLS-T3] see README.md
 <st_cookie> ::= <ex_ch_cookie> | <ex_ch_cookie_frag> | <ex_ch_cookie_bad> | <ex_ch_cookie_frag_bad> | <ex_alert_plain> | <ex_rec_bad> | <ex_rec_bad_type> | <ex_ccs_early> | <ex_ccs_bad> | <ex_unsol_hs_alert_cookie> | <ex_unsol_hs_hr_cookie> | <ex_unsol_hs_close> | <ex_unsol_hs_end>
 # after server flight 4: PSK key exchange (SH [SKE hint] SHD)
 <st_psk> ::= <ex_psk_finish> | <ex_psk_cke_ahead> | <ex_psk_finish_stale> | <ex_psk_wrong_id> | <ex_psk_bad_finished> | <ex_alert_plain> | <ex_misc_psk> | <ex_rec_bad_type> | <ex_ccs_early> | <ex_ccs_bad> | <ex_cert_unreq_psk> | <ex_unsol_hs_alert_psk> | <ex_unsol_hs_hr_psk> | <ex_psk_early_app> | <ex_unsol_hs_close> | <ex_unsol_hs_end> | <ex_psk_ch_resend> | <ex_cke_frag2> | <ex_cke_frag3>
@@ -1984,9 +1984,10 @@ class ClientNetworkParty(NetworkParty):
 
 # ---- exchanges: one per request, one alternative per reply class that selects the next state ----
 <ex_ch_init> ::= <Client:req_ch_init> <rsp_ch1>
-<ex_ch_init_rv10> ::= <TimerControl:tm_start> <Client:req_ch_init_rv10> (<rsp_ch1_t> | <TimerEvent:tm_expired> (<st_init_after> | <ex_ch_init_retx>))  # [PFB-DTLS-C3] see README.md
-<req_ch_init_rv10> ::= <ct_handshake> <ver_10> <epoch0> <rec_seq0_first> <rec_len> <ht_client_hello> <hs_hdr_c> <ch_body_init>  # [PFB-DTLS-C3] see README.md
-where forall <r> in <req_ch_init_rv10>: <r>.<rec_len> == be(12 + len(bytes(<r>.<ch_body_init>)), 2) and <r>.<hs_hdr_c>.<hs_len> == be(len(bytes(<r>.<ch_body_init>)), 3) and <r>.<hs_hdr_c>.<hs_flen> == be(len(bytes(<r>.<ch_body_init>)), 3)  # [PFB-DTLS-C3] see README.md
+<ex_ch_init_rv10> ::= <TimerControl:tm_start> <Client:req_ch_init_rv10> (<rsp_ch1_t> | <TimerEvent:tm_expired> (<st_init_after> | <ex_ch_init_retx>))  # [PFB-DTLS-T3] see README.md
+<req_ch_init_rv10> ::= <ct_handshake> <ver_10> <epoch0> <rec_seq0_first> <rec_len> <ht_client_hello> <hs_hdr_c> <ch_body_init>  # [PFB-DTLS-T3] see README.md
+where forall <r> in <req_ch_init_rv10>: <r>.<rec_len> == be(12 + len(bytes(<r>.<ch_body_init>)), 2) and <r>.<hs_hdr_c>.<hs_len> == be(len(bytes(<r>.<ch_body_init>)), 3) and <r>.<hs_hdr_c>.<hs_flen> == be(len(bytes(<r>.<ch_body_init>)), 3)  # [PFB-DTLS-T3] see README.md
+where forall <r> in <req_ch_init_rv10>: tolerated("record_version_10_dropped")  # [PFB-DTLS-T3] see README.md
 # every ClientHello that breaks exactly one mandatory requirement of the client (one request nonterminal each, listed below); the spec makes no reaction mandatory for them
 # is mandatory for them, so every reply is accepted; a server may also silently discard the malformed ClientHello (RFC 6347 4.1.2.7 for invalid records), accepted through the timer.
 # One exchange for all of them: the reply classes are the same. The two requests with a mandatory abort (RFC 6066 4 max_fragment_length, RFC 5746 3.6) have their own exchanges below.
@@ -2173,7 +2174,7 @@ where forall <r> in <req_ch_cookie_rs>: <r>.<rec_len> == be(12 + len(bytes(<r>.<
 <ver_12> ::= b'\xfe\xfd'
 <ver_10> ::= b'\xfe\xff'
 <rec_version> ::= <ver_12> | <ver_10>
-where forall <v> in <rec_version>: bytes(<v>) == b'\xfe\xfd' or not sent_by_client(<v>)  # [PFB-DTLS-C3] see README.md
+where forall <v> in <rec_version>: bytes(<v>) == b'\xfe\xfd' or not sent_by_client(<v>) or not tolerated("record_version_10_dropped")  # [PFB-DTLS-T3] see README.md
 <epoch0> ::= b'\x00\x00'
 <epoch_enc> ::= b'\x00' r'[\x01-\xff]'
 <seq48> ::= <byte>{6}
