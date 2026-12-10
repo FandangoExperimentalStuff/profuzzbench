@@ -45,11 +45,17 @@ def wrong_identity():  # defined before Session use
 def minus(x, k):
     return n(x) - k
 
-def sh_ext_count(flen):  # [PFB-DTLS-K2] see README.md
-    """1 if the whole ServerHello of fragment length flen has an extensions block after version, random, session_id, cipher suite and compression method, else 0."""
-    head = [c for c in flen.parent.parent.children if c.symbol == NonTerminal("<sh_head>")][0]
-    sl = n([c for c in head.children if c.symbol == NonTerminal("<sh_sid_len>")][0])
-    return 1 if n(flen) > 38 + sl else 0
+def sh_ext_count(flen):  # [PFB-DTLS-C2] see README.md
+    """1 if the whole ServerHello of fragment length flen has an extensions block after version, random, session_id, cipher suite and compression method, else 0."""  # [PFB-DTLS-C2] see README.md
+    head = [c for c in flen.parent.parent.children if c.symbol == NonTerminal("<sh_head>")][0]  # [PFB-DTLS-C2] see README.md
+    sl = n([c for c in head.children if c.symbol == NonTerminal("<sh_sid_len>")][0])  # [PFB-DTLS-C2] see README.md
+    return 1 if n(flen) > 38 + sl else 0  # [PFB-DTLS-C2] see README.md
+
+def sent_by_client(node):  # [PFB-DTLS-C3] see README.md
+    """True if the node lies inside a request of the client."""  # [PFB-DTLS-C3] see README.md
+    while node is not None and not str(node.symbol).startswith("<req_"):  # [PFB-DTLS-C3] see README.md
+        node = node.parent  # [PFB-DTLS-C3] see README.md
+    return node is not None  # [PFB-DTLS-C3] see README.md
 
 def minus3(x, y, k):
     return n(x) - n(y) - k
@@ -419,7 +425,7 @@ class Session:
         self.enc_plain = {}
         self.etm_offered = False
         self.trunc = False
-        self.ch1 = {"version": b"\xfe\xfd", "random": b"\x00" * 32, "sid": b"", "cs": b"\x00\xa8", "comp": b"\x00", "ext": b"", "has_ext": True, "recver": b"\xfe\xfd"}  # [PFB-DTLS-K1] see README.md
+        self.ch1 = {"version": b"\xfe\xfd", "random": b"\x00" * 32, "sid": b"", "cs": b"\x00\xa8", "comp": b"\x00", "ext": b"", "has_ext": True, "recver": b"\xfe\xfd"}  # [PFB-DTLS-C1] see README.md
         self.handshake_done = False
         self.saved_session = None
         self.chk = {}
@@ -745,7 +751,7 @@ class Session:
             ext = body[p + 2:p + 2 + int.from_bytes(body[p:p + 2], "big")]
         if self.cookie_sent == b"":
             self.ch1 = {"version": body[0:2], "random": body[2:34], "sid": body[35:sid_end], "cs": body[cs_start + 2:cs_end],
-                        "comp": body[comp_start + 1:p], "ext": ext, "has_ext": len(body) >= p + 2, "recver": self.last_sent_recver}  # [PFB-DTLS-K1] see README.md
+                        "comp": body[comp_start + 1:p], "ext": ext, "has_ext": len(body) >= p + 2, "recver": self.last_sent_recver}  # [PFB-DTLS-C1] see README.md
         self.ems_offered = False
         self.etm_offered = False
         self.trunc = False
@@ -1318,14 +1324,14 @@ class Session:
         if self.sh_count == 0:
             c["C15"] = sq in self.last_ch_seqs or tolerated("sh_record_seq_own")  # [PFB-DTLS-T2] see README.md
         self.sh_count += 1
-        c["C36"] = (not self.ems_offered) or 0x0017 in ex or tolerated("no_extended_master_secret")  # [PFB-DTLS-K3] see README.md
+        c["C36"] = (not self.ems_offered) or 0x0017 in ex or tolerated("no_extended_master_secret")  # [PFB-DTLS-T3] see README.md
         # RFC 5246 7.4.1.3: the selected compression method is one the ClientHello offered. Only checked after a ClientHello that conforms to 7.4.1.2 (its list holds null):
         # the spec makes no reaction mandatory for a list without null (<req_ch_init_no_null_comp>), so every reply is accepted then.
         sl_ = body[34]
         c["C65c"] = 0 not in self.offered_comp or (len(body) > 37 + sl_ and bytes([body[37 + sl_]]) in [bytes([b]) for b in self.offered_comp])
         c["C37"] = self.ems_offered or 0x0017 not in ex
         # RFC 5746 3.6/4.3: a server that was told by SCSV or the extension answers with an empty renegotiation_info
-        c["C50"] = not (self.scsv or 0xff01 in self.offered_types) or 0xff01 in ex or tolerated("no_renegotiation_info")  # [PFB-DTLS-K4] see README.md
+        c["C50"] = not (self.scsv or 0xff01 in self.offered_types) or 0xff01 in ex or tolerated("no_renegotiation_info")  # [PFB-DTLS-T4] see README.md
         c["C172"] = all(t in self.offered_types or (t == 0xff01 and self.scsv) for t in types)
         c["C173"] = len(types) == len(set(types))
         kind = SUITES.get(self.suite, (None, "?"))[1]
@@ -1632,16 +1638,16 @@ class Session:
     def c1_ext(self):
         return self.ch1["ext"]
 
-    def c1_ext_block(self):  # [PFB-DTLS-K1] see README.md
-        """Extensions block of the first ClientHello as sent: length and extensions, or nothing if it had no extensions block."""
-        if not self.ch1["has_ext"]:
-            return b""
-        return len(self.ch1["ext"]).to_bytes(2, "big") + self.ch1["ext"]
+    def c1_ext_block(self):  # [PFB-DTLS-C1] see README.md
+        """Extensions block of the first ClientHello as sent: length and extensions, or nothing if it had no extensions block."""  # [PFB-DTLS-C1] see README.md
+        if not self.ch1["has_ext"]:  # [PFB-DTLS-C1] see README.md
+            return b""  # [PFB-DTLS-C1] see README.md
+        return len(self.ch1["ext"]).to_bytes(2, "big") + self.ch1["ext"]  # [PFB-DTLS-C1] see README.md
 
     def c2_body(self):
         c = self.ch1
         return (c["version"] + c["random"] + bytes([len(c["sid"])]) + c["sid"] + bytes([len(self.cookie)]) + self.cookie + len(c["cs"]).to_bytes(2, "big") + c["cs"]
-                + bytes([len(c["comp"])]) + c["comp"] + self.c1_ext_block())  # [PFB-DTLS-K1] see README.md
+                + bytes([len(c["comp"])]) + c["comp"] + self.c1_ext_block())  # [PFB-DTLS-C1] see README.md
 
     def c2_total(self):
         return len(self.c2_body())
@@ -1961,7 +1967,7 @@ class ClientNetworkParty(NetworkParty):
 # RFC 6347 4.2.4 Figure 1: flight 1 -> (HelloVerifyRequest -> flight 3) -> flight 4 -> flight 5 -> flight 6
 # Messages the server sends on its own initiative: <ex_unsol_close> / <ex_unsol_hello_request> (each with the client's reply) between two exchanges of <st_established>,
 # <ex_unsol_msg> in <st_closed>. The handshake states accept no such message between two exchanges (see the TODO at the end of this file).
-<st_init> ::= <ex_ch_init> | <ex_ch_init_null_mac> | <ex_ch_init_null_mac_ecdhe> | <ex_ch_init_null_mac_ecdhe_psk> | <ex_ch_init_no_ext> | <ex_ch_init_violating> | <ex_ch_init_dtls10> | <ex_ch_init_mfl_bad> | <ex_ch_init_no_uncompressed> | <ex_ch_init_reneg_nonempty> | <ex_ch_init_declen> | <ex_ch_init_reclen> | <ex_ch_init_unknown_suite> | <ex_ch_init_sid_unknown> | <ex_ch_init_aria>
+<st_init> ::= <ex_ch_init> | <ex_ch_init_rv10> | <ex_ch_init_null_mac> | <ex_ch_init_null_mac_ecdhe> | <ex_ch_init_null_mac_ecdhe_psk> | <ex_ch_init_no_ext> | <ex_ch_init_violating> | <ex_ch_init_dtls10> | <ex_ch_init_mfl_bad> | <ex_ch_init_no_uncompressed> | <ex_ch_init_reneg_nonempty> | <ex_ch_init_declen> | <ex_ch_init_reclen> | <ex_ch_init_unknown_suite> | <ex_ch_init_sid_unknown> | <ex_ch_init_aria>  # [PFB-DTLS-C3] see README.md
 <st_cookie> ::= <ex_ch_cookie> | <ex_ch_cookie_frag> | <ex_ch_cookie_bad> | <ex_ch_cookie_frag_bad> | <ex_alert_plain> | <ex_rec_bad> | <ex_rec_bad_type> | <ex_ccs_early> | <ex_ccs_bad> | <ex_unsol_hs_alert_cookie> | <ex_unsol_hs_hr_cookie> | <ex_unsol_hs_close> | <ex_unsol_hs_end>
 # after server flight 4: PSK key exchange (SH [SKE hint] SHD)
 <st_psk> ::= <ex_psk_finish> | <ex_psk_cke_ahead> | <ex_psk_finish_stale> | <ex_psk_wrong_id> | <ex_psk_bad_finished> | <ex_alert_plain> | <ex_misc_psk> | <ex_rec_bad_type> | <ex_ccs_early> | <ex_ccs_bad> | <ex_cert_unreq_psk> | <ex_unsol_hs_alert_psk> | <ex_unsol_hs_hr_psk> | <ex_psk_early_app> | <ex_unsol_hs_close> | <ex_unsol_hs_end> | <ex_psk_ch_resend> | <ex_cke_frag2> | <ex_cke_frag3>
@@ -1978,6 +1984,9 @@ class ClientNetworkParty(NetworkParty):
 
 # ---- exchanges: one per request, one alternative per reply class that selects the next state ----
 <ex_ch_init> ::= <Client:req_ch_init> <rsp_ch1>
+<ex_ch_init_rv10> ::= <TimerControl:tm_start> <Client:req_ch_init_rv10> (<rsp_ch1_t> | <TimerEvent:tm_expired> (<st_init_after> | <ex_ch_init_retx>))  # [PFB-DTLS-C3] see README.md
+<req_ch_init_rv10> ::= <ct_handshake> <ver_10> <epoch0> <rec_seq0_first> <rec_len> <ht_client_hello> <hs_hdr_c> <ch_body_init>  # [PFB-DTLS-C3] see README.md
+where forall <r> in <req_ch_init_rv10>: <r>.<rec_len> == be(12 + len(bytes(<r>.<ch_body_init>)), 2) and <r>.<hs_hdr_c>.<hs_len> == be(len(bytes(<r>.<ch_body_init>)), 3) and <r>.<hs_hdr_c>.<hs_flen> == be(len(bytes(<r>.<ch_body_init>)), 3)  # [PFB-DTLS-C3] see README.md
 # every ClientHello that breaks exactly one mandatory requirement of the client (one request nonterminal each, listed below); the spec makes no reaction mandatory for them
 # is mandatory for them, so every reply is accepted; a server may also silently discard the malformed ClientHello (RFC 6347 4.1.2.7 for invalid records), accepted through the timer.
 # One exchange for all of them: the reply classes are the same. The two requests with a mandatory abort (RFC 6066 4 max_fragment_length, RFC 5746 3.6) have their own exchanges below.
@@ -2164,8 +2173,7 @@ where forall <r> in <req_ch_cookie_rs>: <r>.<rec_len> == be(12 + len(bytes(<r>.<
 <ver_12> ::= b'\xfe\xfd'
 <ver_10> ::= b'\xfe\xff'
 <rec_version> ::= <ver_12> | <ver_10>
-# [PFB-DTLS-K5] see README.md
-where forall <v> in <rec_version>: not tolerated("record_version_10_dropped") or bytes(<v>) == b'\xfe\xfd'
+where forall <v> in <rec_version>: bytes(<v>) == b'\xfe\xfd' or not sent_by_client(<v>)  # [PFB-DTLS-C3] see README.md
 <epoch0> ::= b'\x00\x00'
 <epoch_enc> ::= b'\x00' r'[\x01-\xff]'
 <seq48> ::= <byte>{6}
@@ -2266,7 +2274,7 @@ where forall <r> in <req_ch_cookie>: <r>.<rec_len> == be(12 + len(bytes(<r>.<ch_
 <ch2_comp> ::= <ch2_comp_len> <ch2_comp_bytes>
 <ch2_comp_len> ::= <byte> := be(len(S.c1_comp()), 1)
 <ch2_comp_bytes> ::= <byte>{n(<ch2_comp_len>)} := S.c1_comp()
-<ch2_ext> ::= (<ch2_ext_len> <ch2_ext_bytes>)? := S.c1_ext_block()  # [PFB-DTLS-K1] see README.md
+<ch2_ext> ::= (<ch2_ext_len> <ch2_ext_bytes>)? := S.c1_ext_block()  # [PFB-DTLS-C1] see README.md
 <ch2_ext_len> ::= <byte>{2} := be(len(S.c1_ext()), 2)
 <ch2_ext_bytes> ::= <byte>{n(<ch2_ext_len>)} := S.c1_ext()
 # the same second ClientHello as two fragments (RFC 6347 4.2.3): part 1 = first half of the body, part 2 = rest (from the middle, or 8 bytes earlier = overlapping)
@@ -2626,19 +2634,19 @@ where forall <m> in <rsp_hvr>: chk('C14', <m>)
 <sh_sid_len_zero> ::= b'\x00'
 <sh_sid_len_full> ::= b'\x20'
 <rsp_sh_psk> ::= <Server:rsp_sh_psk_whole> | <Server:rsp_sh_psk_frags>
-<rsp_sh_psk_whole> ::= <hs_rec_hdr_r> <ht_server_hello> <hs_hdr_r> <sh_head> (<cs_psk> | <cs_psk_null> | <cs_aria_psk>) <comp_sel> <sh_exts>{sh_ext_count(<hs_flen>)}  # [PFB-DTLS-K2] see README.md
+<rsp_sh_psk_whole> ::= <hs_rec_hdr_r> <ht_server_hello> <hs_hdr_r> <sh_head> (<cs_psk> | <cs_psk_null> | <cs_aria_psk>) <comp_sel> <sh_exts>{sh_ext_count(<hs_flen>)}  # [PFB-DTLS-C2] see README.md
 <rsp_sh_psk_first> ::= <rsp_sh_psk_first0> | <rsp_sh_psk_first32>
 <rsp_sh_psk_first0> ::= <hs_rec_hdr_r> <ht_server_hello> <hs_hdr_r> <ver_12> <sh_random> <sh_sid_len_zero> (<cs_psk> | <cs_psk_null> | <cs_aria_psk>) <byte>{minus(<hs_flen>, 37)}
 <rsp_sh_psk_first32> ::= <hs_rec_hdr_r> <ht_server_hello> <hs_hdr_r> <ver_12> <sh_random> <sh_sid_len_full> <byte>{32} (<cs_psk> | <cs_psk_null> | <cs_aria_psk>) <byte>{minus(<hs_flen>, 69)}
 # RFC 6347 4.2.3: a ServerHello fragmented over several records: the first fragment (offset 0) holds at least version, random, session_id and cipher suite (the suite fixes the flight), the continuations are the <rsp_sh_*_cont> of any offset (<rsp_sh_*_frags>); only for the forms without connection_id / client_certificate_url echo (their kind follows from the extension block, which may lie in a later fragment) and for a session_id of length 0 or 32
 <rsp_sh_ecdhe> ::= <Server:rsp_sh_ecdhe_whole> | <Server:rsp_sh_ecdhe_frags>
-<rsp_sh_ecdhe_whole> ::= <hs_rec_hdr_r> <ht_server_hello> <hs_hdr_r> <sh_head> (<cs_ecdhe> | <cs_ecdhe_null> | <cs_aria_ecdhe>) <comp_sel> <sh_exts_nocu>{sh_ext_count(<hs_flen>)}  # [PFB-DTLS-K2] see README.md
+<rsp_sh_ecdhe_whole> ::= <hs_rec_hdr_r> <ht_server_hello> <hs_hdr_r> <sh_head> (<cs_ecdhe> | <cs_ecdhe_null> | <cs_aria_ecdhe>) <comp_sel> <sh_exts_nocu>{sh_ext_count(<hs_flen>)}  # [PFB-DTLS-C2] see README.md
 <rsp_sh_ecdhe_first> ::= <rsp_sh_ecdhe_first0> | <rsp_sh_ecdhe_first32>
 <rsp_sh_ecdhe_first0> ::= <hs_rec_hdr_r> <ht_server_hello> <hs_hdr_r> <ver_12> <sh_random> <sh_sid_len_zero> (<cs_ecdhe> | <cs_ecdhe_null> | <cs_aria_ecdhe>) <byte>{minus(<hs_flen>, 37)}
 <rsp_sh_ecdhe_first32> ::= <hs_rec_hdr_r> <ht_server_hello> <hs_hdr_r> <ver_12> <sh_random> <sh_sid_len_full> <byte>{32} (<cs_ecdhe> | <cs_ecdhe_null> | <cs_aria_ecdhe>) <byte>{minus(<hs_flen>, 69)}
 # RFC 6347 4.2.3: a ServerHello fragmented over several records: the first fragment (offset 0) holds at least version, random, session_id and cipher suite (the suite fixes the flight), the continuations are the <rsp_sh_*_cont> of any offset (<rsp_sh_*_frags>); only for the forms without connection_id / client_certificate_url echo (their kind follows from the extension block, which may lie in a later fragment) and for a session_id of length 0 or 32
 <rsp_sh_ecdhe_psk> ::= <Server:rsp_sh_ecdhe_psk_whole> | <Server:rsp_sh_ecdhe_psk_frags>
-<rsp_sh_ecdhe_psk_whole> ::= <hs_rec_hdr_r> <ht_server_hello> <hs_hdr_r> <sh_head> (<cs_ecdhe_psk> | <cs_ecdhe_psk_null> | <cs_aria_ecdhe_psk>) <comp_sel> <sh_exts>{sh_ext_count(<hs_flen>)}  # [PFB-DTLS-K2] see README.md
+<rsp_sh_ecdhe_psk_whole> ::= <hs_rec_hdr_r> <ht_server_hello> <hs_hdr_r> <sh_head> (<cs_ecdhe_psk> | <cs_ecdhe_psk_null> | <cs_aria_ecdhe_psk>) <comp_sel> <sh_exts>{sh_ext_count(<hs_flen>)}  # [PFB-DTLS-C2] see README.md
 <rsp_sh_ecdhe_psk_first> ::= <rsp_sh_ecdhe_psk_first0> | <rsp_sh_ecdhe_psk_first32>
 <rsp_sh_ecdhe_psk_first0> ::= <hs_rec_hdr_r> <ht_server_hello> <hs_hdr_r> <ver_12> <sh_random> <sh_sid_len_zero> (<cs_ecdhe_psk> | <cs_ecdhe_psk_null> | <cs_aria_ecdhe_psk>) <byte>{minus(<hs_flen>, 37)}
 <rsp_sh_ecdhe_psk_first32> ::= <hs_rec_hdr_r> <ht_server_hello> <hs_hdr_r> <ver_12> <sh_random> <sh_sid_len_full> <byte>{32} (<cs_ecdhe_psk> | <cs_ecdhe_psk_null> | <cs_aria_ecdhe_psk>) <byte>{minus(<hs_flen>, 69)}
