@@ -1,2896 +1,2875 @@
-# dns.fan -- Domain Name System (RFC 1034, 1035 and the updates listed in refs/spec/manifest.json)
-#
-# Fandango plays the DNS client ("Client") and tests an authoritative name server ("Server").  One session is one
-# connection between the two parties over the transport of the server's endpoint (UDP datagrams, or TCP with the
-# two-octet length prefix of RFC 1035 4.2.2 -- see ClientNetworkParty, which strips/adds that prefix so the grammar
-# only ever sees whole DNS messages).
-#
-# Layout of this file
-#   1. test setup (the only place that depends on the environment)
-#   2. Python helpers (wire decoding used by `where` constraints, generators and converters)
-#   3. the party class
-#   4. states and exchanges
-#   5. requests (sent by Client)
-#   6. replies (received from Server)
-#   7. shared fields: header flags, counts, names, types, classes, resource records and their RDATA
-#   8. constraints on received messages
+# dns.fan -- Domain Name System (RFC 1034/1035 and the RFCs in refs/spec/manifest.json) over UDP.
+# Fandango plays the `Client` (stub resolver / updating client / notifying master); the server under test is `Server`.
+# Every rule is commented with the section of the spec it derives from.
 
-import collections
-import functools
+# ======================================================================================================================
+# TEST SETUP -- everything the test setup decides, read from the environment with a default.
+# ======================================================================================================================
+import base64
 import hashlib
+import hmac
 import os
 import random
 import struct
-import threading
-import time
+import sys
 
-# ============================================================================================================
-# 1. TEST SETUP -- every value the test setup decides, each read from an environment variable with a default
-# ============================================================================================================
-# Transport of the server's endpoint: "udp" (one datagram per message) or "tcp" (RFC 1035 4.2.2 length prefix)
-TRANSPORT = os.environ.get("DNS_TRANSPORT", "udp")
-
-# Zones the server setup is authoritative for (what a request addresses; each query picks from the lists)
-ZONES = os.environ.get("DNS_ZONES", "example.test.,2.0.192.in-addr.arpa.,signed.test.").split(",")
-# Owner names the zones hold (existing names of every kind: apex, address, alias chains, wildcard expansion, empty
-# non-terminal, delegation, glue, reverse names)
-NAMES_PRESENT = os.environ.get(
-    "DNS_NAMES_PRESENT",
-    "example.test.,host.example.test.,www.example.test.,alias.example.test.,chain1.example.test.,chain2.example.test.,"
-    "dangling.example.test.,mail.example.test.,mail2.example.test.,ns1.example.test.,ns2.example.test.,ptr.example.test.,"
-    "a.b.c.example.test.,b.c.example.test.,c.example.test.,sub.example.test.,ns.sub.example.test.,x.sub.example.test.,"
-    "anything.wild.example.test.,a.b.wild.example.test.,wild.example.test.,*.wild.example.test.,exists.wild.example.test.,c.d.wild.example.test.,"
-    "d.wild.example.test.,deleg.wild.example.test.,x.deleg.wild.example.test.,anything.wcname.example.test.,*.wcname.example.test.,wcname.example.test.,"
-    "long.example.test.,big.example.test.,out.example.test.,10.2.0.192.in-addr.arpa.,25.2.0.192.in-addr.arpa.,"
-    "2.0.192.in-addr.arpa.,signed.test.,host.signed.test.,www.signed.test.,mail.signed.test.,ns1.signed.test.,"
-    "secure.signed.test.,ns.secure.signed.test.,insecure.signed.test.,ns.insecure.signed.test.,x.secure.signed.test.,"
-    "anything.wild.signed.test.,wild.signed.test.,*.wild.signed.test.",
-).split(",")
-# Names below the zones that do not exist (NXDOMAIN) and names outside every zone (REFUSED or similar)
-NAMES_ABSENT = os.environ.get(
-    "DNS_NAMES_ABSENT",
-    "nonexistent.example.test.,no.such.name.example.test.,99.2.0.192.in-addr.arpa.,nothere.signed.test.,"
-    + "a" * 63 + ".example.test.",
-).split(",")
-NAMES_OUTSIDE = os.environ.get(
-    "DNS_NAMES_OUTSIDE", "www.example.org.,example.,test.,ns.elsewhere.invalid.,.,1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa."
-).split(",")
-# Extra zones/names of a setup whose server holds more (comma separated, appended to the lists above)
-ZONES += [z for z in os.environ.get("DNS_ZONES_EXTRA", "").split(",") if z]
-NAMES_PRESENT += [n for n in os.environ.get("DNS_NAMES_EXTRA", "").split(",") if n]
-# Seconds the client waits for the reply of a request the specification lets a server leave unanswered
-SILENCE_SECONDS = float(os.environ.get("DNS_SILENCE_SECONDS", "3"))
-# The same for AXFR and for the queries of other classes, whose OPT variants Fandango needs seconds to generate (the timer starts before the request); it stays
-# below the driver's response timeout (5 s by default), which would otherwise report the expiry as a missing reply
-AXFR_SECONDS = float(os.environ.get("DNS_AXFR_SECONDS", "4.5"))
-# Over UDP the party class does not transmit an AXFR query (RFC 5936 4.2), so no reply can arrive: the AXFR timer of a UDP setup only has to cover the time Fandango
-# needs to generate the request after the timer started
-AXFR_UDP_SECONDS = float(os.environ.get("DNS_AXFR_UDP_SECONDS", "1"))
-AXFR_START_SECONDS = AXFR_UDP_SECONDS if TRANSPORT == "udp" else AXFR_SECONDS
-# Names (comma separated) of tolerated server deviations; see tolerated()
+# Zones the servers are authoritative for (UPDATE zone section, NOTIFY/IXFR/AXFR question, SOA queries).
+DNS_ZONES = [z for z in os.environ.get("DNS_ZONES", "example.com,catalog.example").split(",") if z]
+# The zones the owner names of DNS_NAMES / DNS_DATA_NAMES lie in: the UPDATE requests that carry those names address them (the catalog
+# zone is updated by its own exchanges, <ex_update_catalog>, with names of its own).
+DNS_UPDATE_ZONES = [z for z in os.environ.get("DNS_UPDATE_ZONES", "example.com").split(",") if z]
+# Owner names that exist in those zones (query targets).
+DNS_NAMES = [n for n in os.environ.get(
+    "DNS_NAMES",
+    "example.com,www.example.com,alias.example.com,mail.example.com,ns1.example.com,ns2.example.com,"
+    "_sip._tcp.example.com,sub.example.com,host.sub.example.com,ns.sub.example.com,foo.wild.example.com,"
+    "x.d.example.com,naptr.example.com,ssh.example.com,host.example.com,txt.example.com,uri.example.com,"
+    "big.example.com,dangling.example.com,nonexistent.example.com,d.example.com,*.wild.example.com,"
+    "ns1.catalog.example,version.catalog.example,catalog.example").split(",") if n]
+# The owner names of those that lie in a zone UPDATE requests with these names address (DNS_UPDATE_ZONES).
+DNS_UPDATE_NAMES = [n for n in DNS_NAMES if any(n.lower() == z.lower() or n.lower().endswith("." + z.lower()) for z in DNS_UPDATE_ZONES)]
+# The SOA probe (<req_soa_probe>) asks RD=0 for the SOA of the apexes of DNS_UPDATE_ZONES. The plain queries with RD=0 and QTYPE SOA take
+# their names from these lists, which leave those apexes out, so that no plain query derives the bytes of the probe (the other apexes stay).
+DNS_PROBE_APEXES = [z.lower() for z in DNS_UPDATE_ZONES]
+DNS_NAMES_NOPROBE = [n for n in DNS_NAMES if n.lower() not in DNS_PROBE_APEXES] or ["nx." + DNS_UPDATE_ZONES[0]]
+DNS_ZONES_NOPROBE = [z for z in DNS_ZONES if z.lower() not in DNS_PROBE_APEXES] or ["nx." + DNS_UPDATE_ZONES[0]]
+# Host names with address records that are no aliases (targets of NS, MX, SRV, KX, PTR RDATA we send).
+DNS_HOSTS = [n for n in os.environ.get("DNS_HOSTS", "mail.example.com,ns1.example.com,ns2.example.com,sip.example.com,host.example.com").split(",") if n]
+# Owner names we add data to by UPDATE: no alias (CNAME/DNAME) owners and nothing below a DNAME.
+DNS_DATA_NAMES = [n for n in os.environ.get(
+    "DNS_DATA_NAMES", "example.com,mail.example.com,ns1.example.com,ns2.example.com,sip.example.com,host.example.com,"
+    "txt.example.com,naptr.example.com,ssh.example.com,uri.example.com,big.example.com").split(",") if n]
+# Delegation points of the zones (their names are answered with referrals), DNAME owners, a CNAME whose target does not exist,
+# names whose RRset exceeds 512 octets, and the SOA serial of the zones as configured.
+DNS_DELEGATIONS = [n.lower() for n in os.environ.get("DNS_DELEGATIONS", "sub.example.com").split(",") if n]
+DNS_DNAME_OWNERS = [n.lower() for n in os.environ.get("DNS_DNAME_OWNERS", "d.example.com").split(",") if n]
+DNS_MISSING_NAMES = [n.lower() for n in os.environ.get("DNS_MISSING_NAMES", "nonexistent.example.com").split(",") if n]
+# Hosts that have an A and an AAAA record (RFC 3596 3), CNAME owners (aliases) and names without address records.
+DNS_V6_HOSTS = [n.lower() for n in os.environ.get("DNS_V6_HOSTS", "ns2.example.com").split(",") if n]
+DNS_ALIAS_NAMES = [n for n in os.environ.get("DNS_ALIAS_NAMES", "alias.example.com,www.example.com").split(",") if n]
+DNS_NOADDR_NAMES = [n for n in os.environ.get("DNS_NOADDR_NAMES", "txt.example.com,sub.example.com").split(",") if n]
+DNS_BAD_TARGETS = DNS_ALIAS_NAMES + DNS_NOADDR_NAMES
+DNS_DANGLING = [n.lower() for n in os.environ.get("DNS_DANGLING", "dangling.example.com").split(",") if n]
+DNS_LARGE_RRSETS = [n.lower() for n in os.environ.get("DNS_LARGE_RRSETS", "big.example.com").split(",") if n]
+# SOA serial of each zone as configured (the session reads the current one from the replies; this only starts it).
+DNS_ZONE_SERIALS = dict((item.split(":", 1)[0].lower(), int(item.split(":", 1)[1])) for item in os.environ.get(
+    "DNS_ZONE_SERIALS", "example.com:2024010101,catalog.example:1").split(",") if ":" in item)
+DNS_ZONE_SERIAL = DNS_ZONE_SERIALS.get(DNS_ZONES[0].lower(), 2024010101)
+# The name resolvers publish their information at (RFC 9606 5).
+DNS_RESINFO_NAMES = [n for n in os.environ.get("DNS_RESINFO_NAMES", "resolver.arpa").split(",") if n]
+# Catalog zone (RFC 9432), the unique labels of its member zones, and a member zone name that two members use.
+DNS_CATALOG_ZONES = [n for n in os.environ.get("DNS_CATALOG_ZONES", "catalog.example").split(",") if n]
+DNS_CATALOG_IDS = [n for n in os.environ.get("DNS_CATALOG_IDS", "a1b2c3d4,e5f6a7b8").split(",") if n]
+DNS_CATALOG_CLASH = [n for n in os.environ.get("DNS_CATALOG_CLASH", "clash.example").split(",") if n]
+# Names outside every zone the servers serve (REFUSED / not-authoritative targets).
+DNS_FOREIGN_NAMES = [n for n in os.environ.get("DNS_FOREIGN_NAMES", "www.example.org,example.net").split(",") if n]
+# Seconds the client waits for a reply that the spec lets the server leave out (RFC 1035 4.2.1: retransmission after 2-5 seconds).
+DNS_SILENCE_WAIT = os.environ.get("DNS_SILENCE_WAIT", "3")
+# TSIG keys configured on the servers (RFC 8945): key names; the secrets stay in the servers' configuration.
+DNS_TSIG_KEYS = [k for k in os.environ.get("DNS_TSIG_KEYS", "testkey.example.com").split(",") if k]
+# The secrets of those keys (name:base64, comma separated); the servers hold the same secrets in their configuration. With them the client
+# signs requests whose Time Signed lies outside every Fudge window (RFC 8945 5.2.3: BADTIME), which needs no clock.
+DNS_TSIG_SECRETS = dict((item.split(":", 1)[0].lower(), base64.b64decode(item.split(":", 1)[1])) for item in os.environ.get(
+    "DNS_TSIG_SECRETS", "testkey.example.com:c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0MTIzNDU2Nzg=").split(",") if ":" in item)
+# Comma-separated names of tolerated server deviations (see tolerances.json); empty by default.
 TOLERATED = os.environ.get("TOLERATED", "")
 
 
 def tolerated(name):
-    """A deviation named in the TOLERATED setting of the test setup is accepted by the tolerance rule guarded by it."""
-    return name in [t.strip() for t in TOLERATED.split(",") if t.strip()]
+    return name in [t.strip() for t in TOLERATED.split(",")]
 
 
-# ============================================================================================================
-# 2. PYTHON HELPERS
-# ============================================================================================================
-def byte_to_int(b):
-    return int.from_bytes(bytes(b), "big")
+# ======================================================================================================================
+# HELPERS (Python)
+# ======================================================================================================================
+def u16(tree):
+    """Value of a 2-byte big-endian field (or of a one-byte length)."""
+    return int.from_bytes(bytes(tree), "big")
 
 
-# Fandango's parser cannot tell that a message ended when its last token is a regular expression (it keeps
-# waiting 0.15 s "for more data"), so the party class ends every received message with this literal marker, which
-# the reply rule ends with.  It is transport framing, not part of any DNS message.
-END_MARK = b"\xfe\xed\xfe\xed"
-# what the party class hands over when the server closes the TCP connection while a request is unanswered (not DNS: a transport event)
-CLOSE_MARK = b"\xfe\xfe\xfe\xfe"
+def rdlen_ok(rr):
+    """RDLENGTH equals the length of the RDATA that follows it (RFC 1035 4.1.3)."""
+    kids = rr.children[0].children
+    if str(rr.children[0].symbol) == "<rr_empty>":
+        return u16(kids[-1]) == 0      # no RDATA node: the RDLENGTH itself is the last child
+    return u16(kids[-2]) == len(bytes(kids[-1]))
 
 
-def pick_qname():
-    """Presentation form of a name a request addresses: present, absent or outside the zones, with ASCII case varied
-    (RFC 4343 3: comparisons are case-insensitive)."""
-    kind = random.random()
-    if kind < 0.6:
-        name = random.choice(NAMES_PRESENT)
-    elif kind < 0.85:
-        name = random.choice(NAMES_ABSENT)
-    else:
-        name = random.choice(NAMES_OUTSIDE)
-    if random.random() < 0.3:
-        name = "".join(c.upper() if random.random() < 0.5 else c.lower() for c in name)
-    return name
+def rdlen_ok_plain(rr):
+    """RDLENGTH of an OPT RR equals the length of its options (RFC 6891 6.1.2)."""
+    kids = rr.children
+    return u16(kids[-2]) == len(bytes(kids[-1]))
 
 
-def is_axfr_query(data):
-    d = decode(data)
-    return d is not None and d["qr"] == 0 and bool(d["questions"]) and d["questions"][0][1] == 252
-
-
-def pick_zone():
-    """A zone name for AXFR: mostly a zone of the setup, sometimes a name that is no zone."""
-    if random.random() < 0.8:
-        return random.choice(ZONES)
-    return random.choice(NAMES_ABSENT + NAMES_OUTSIDE[:2] + ["sub.example.test."])
-
-
-def wire(text):
-    """Uncompressed wire form of a presentation-form name (RFC 1035 3.1)."""
-    out = b""
-    for label in str(text).rstrip(".").split("."):
-        if label:
-            out += bytes([len(label)]) + label.encode("latin1")
-    return out + b"\x00"
-
-
-def decode_name(msg, off):
-    """(lower-cased dotted name, offset after the name in place, list of pointer targets) or None."""
-    labels = []
-    end = None
-    pointers = []
-    hops = 0
-    while True:
-        if off >= len(msg):
+def tlv_options(data):
+    """Parse EDNS options {code, length, data} (RFC 6891 6.1.2); None when they do not fill the RDATA exactly."""
+    out, i = [], 0
+    while i < len(data):
+        if i + 4 > len(data):
             return None
-        length = msg[off]
-        if length == 0:
-            off += 1
-            if end is None:
-                end = off
-            break
-        if length & 0xC0 == 0xC0:
+        code, n = struct.unpack(">HH", data[i:i + 4])
+        if i + 4 + n > len(data):
+            return None
+        out.append((code, data[i + 4:i + 4 + n]))
+        i += 4 + n
+    return out
+
+
+def opt_tlv_ok(opt):
+    """The RDATA of an OPT RR is a sequence of well-formed options (RFC 6891 6.1.2)."""
+    return tlv_options(bytes(opt.children[-1])) is not None
+
+
+def strings_ok(rr):
+    """RDATA of a TXT RR is a sequence of <character-string>s filling it exactly (RFC 1035 3.3.14)."""
+    data, i = bytes(rr.children[-1]), 0
+    while i < len(data):
+        i += 1 + data[i]
+    return i == len(data) and len(data) > 0
+
+
+def len_bytes(*parts):
+    """2-byte big-endian total length of the given parts (RDLENGTH / OPTION-LENGTH of what we send)."""
+    return struct.pack(">H", sum(len(bytes(p)) for p in parts))
+
+
+def last_len(node):
+    """2-byte big-endian length of the last child of `node` (the RDATA of an RR rule)."""
+    return struct.pack(">H", len(bytes(node.children[-1])))
+
+
+def rest_len(node):
+    """2-byte big-endian length of everything after the first child of `node` (an RDLENGTH that opens an RDATA rule)."""
+    return struct.pack(">H", sum(len(bytes(c)) for c in node.children[1:]))
+
+
+def first_child_last_len(node):
+    """2-byte length of the RDATA (last child) of the RR rule a union nonterminal derives."""
+    return last_len(node.children[0])
+
+
+def tsig_records(parsed):
+    """The TSIG RRs of a message with the fields of their RDATA: (algorithm name, error)."""
+    out = []
+    for name, rtype, rclass, ttl, rdata, _ in parsed["ar"]:
+        if rtype != 250:
+            continue
+        i = 0
+        while i < len(rdata) and rdata[i]:
+            i += 1 + rdata[i]
+        i += 1
+        if i + 16 > len(rdata):
+            out.append((None, None, None))
+            continue
+        mac_size = struct.unpack(">H", rdata[i + 8:i + 10])[0]
+        j = i + 10 + mac_size
+        out.append((rdata[:i], struct.unpack(">H", rdata[j + 2:j + 4])[0] if j + 4 <= len(rdata) else None, mac_size))
+    return out
+
+
+def tsig_fields(rdata):
+    """The fields of the RDATA of a TSIG RR (RFC 8945 4.2): algorithm name, Time Signed, Fudge, MAC Size, Error, Other Data."""
+    i = 0
+    while i < len(rdata) and rdata[i]:
+        i += 1 + rdata[i]
+    alg = rdata[:i + 1].lower()
+    i += 1
+    if i + 10 > len(rdata):
+        return None
+    size = struct.unpack(">H", rdata[i + 8:i + 10])[0]
+    j = i + 10 + size
+    if j + 6 > len(rdata):
+        return None
+    olen = struct.unpack(">H", rdata[j + 4:j + 6])[0]
+    return {"alg": alg, "time": rdata[i:i + 6], "fudge": rdata[i + 6:i + 8], "mac_size": size,
+            "error": struct.unpack(">H", rdata[j + 2:j + 4])[0], "other": rdata[j + 6:j + 6 + olen], "other_len": olen}
+
+
+def tsig_mac(node):
+    """The MAC of a request that carries a TSIG RR as its last child (RFC 8945 4.3.3, 5.1): HMAC-SHA256 over the message without the
+    TSIG RR (ARCOUNT decremented) and the TSIG variables, truncated to the MAC Size field. `node` is the request nonterminal."""
+    kids = node.children
+    parts = [bytes(c) for c in kids[-1].children]
+    name, fixed, alg, tm, fudge, macsize, tail = parts[0], parts[1], parts[3], parts[4], parts[5], parts[6], parts[8]
+    msg = b"".join(bytes(k) for k in kids[:-1])
+    msg = msg[:10] + b"\x00\x00" + msg[12:]
+    digest = msg + name.lower() + fixed[2:8] + alg.lower() + tm + fudge + tail[2:4] + tail[4:6]
+    key_name, _ = read_name(name, 0)
+    key = DNS_TSIG_SECRETS.get(dotted(key_name), b"")
+    return hmac.new(key, digest, hashlib.sha256).digest()[:u16(macsize)]
+
+
+def tsig_badtime_ok(ex, errors):
+    """RFC 8945 5.2.3: a request with a correct MAC and a Time Signed outside the Fudge window is answered NOTAUTH with a signed TSIG
+    RR of the same key whose Error is BADTIME (18), Time Signed the request's, Fudge the request's, Other Data the six octets of the
+    server's time; holds once TSIG support was shown (BADTRUNC (22) is the answer of a server whose policy refuses a truncated MAC)."""
+    if not tsig_shown(ex):
+        return True
+    if silent(ex):
+        return False
+    got = checked(ex)
+    if got is None or got[0] is None or got[1] is None:
+        return True
+    want = [rr for rr in got[0]["ar"] if rr[1] == 250]
+    have = [rr for rr in got[1]["ar"] if rr[1] == 250]
+    if got[1]["rcode"] != 9 or not have or not want:
+        return False
+    sent, back = tsig_fields(want[0][4]), tsig_fields(have[0][4])
+    if back is not None and back["error"] == 17 and back["mac_size"] == 0:
+        return True        # RFC 8945 5.2.1 runs before 5.2.3: a key configured for another algorithm is answered NOTAUTH/BADKEY, unsigned
+    return sent is not None and back is not None and back["error"] in errors and have[0][0] == want[0][0] and back["alg"] == sent["alg"] \
+        and (back["error"] != 18 or (back["mac_size"] > 0 and back["time"] == sent["time"] and back["fudge"] == sent["fudge"]
+                                     and back["other_len"] == 6 and len(back["other"]) == 6))
+
+
+def tsig_shown(ex):
+    """True once an earlier response of the session carried a TSIG RR: the server then implements TSIG (RFC 8945 5.2)."""
+    for prev in earlier_exchanges(ex):
+        _, resp = exchange_messages(prev)
+        parsed = read_message(resp) if resp else None
+        if parsed and tsig_records(parsed):
+            return True
+    return False
+
+
+def silent(ex):
+    """The exchange ended with the expiry of a timer: the server left the request unanswered."""
+    stack = [ex]
+    while stack:
+        node = stack.pop()
+        if str(node.symbol).endswith("_expired>"):
+            return True
+        stack.extend(node.children)
+    return False
+
+
+def tsig_notauth_ok(ex, errors):
+    """RFC 8945 5.2.1/5.2.2: NOTAUTH with an unsigned TSIG RR whose Error is one of `errors` (BADKEY 17 / BADSIG 16); holds once
+    TSIG support was shown (until then every reply, and silence, is allowed)."""
+    if not tsig_shown(ex):
+        return True
+    if silent(ex):
+        return False
+    got = checked(ex)
+    if got is None or got[1] is None:
+        return True
+    return got[1]["rcode"] == 9 and any(err in errors and size == 0 for _, err, size in tsig_records(got[1]))
+
+
+def tsig_formerr_ok(ex, allow_badkey=False):
+    """RFC 8945 5.2, 5.2.2.1: a malformed TSIG / invalid MAC size is answered with FORMERR (BADKEY first when the algorithm is not
+    the key's: allow_badkey); holds once TSIG support was shown (until then every reply, and silence, is allowed)."""
+    if not tsig_shown(ex):
+        return True
+    if silent(ex):
+        return False
+    got = checked(ex)
+    if got is None or got[1] is None:
+        return True
+    if got[1]["rcode"] == 1:
+        return True
+    return allow_badkey and got[1]["rcode"] == 9 and any(err == 17 and size == 0 for _, err, size in tsig_records(got[1]))
+
+
+def update_shown(ex):
+    """True once an earlier UPDATE response showed that the server processes UPDATE (RFC 2136 3: an implementation that does not
+    answers NOTIMP; REFUSED may be a permission refusal). A NOTAUTH answer to a signed request comes from the TSIG check
+    (RFC 8945 5.2), not from UPDATE processing: it does not count."""
+    for prev in earlier_exchanges(ex):
+        req, resp = exchange_messages(prev)
+        parsed = read_message(resp) if resp else None
+        if parsed and parsed["opcode"] == 5 and parsed["rcode"] in (0, 3, 6, 7, 8, 9, 10):
+            sent = read_message(req) if req else None
+            if parsed["rcode"] == 9 and (sent is None or tsig_records(sent) or tsig_records(parsed)):
+                continue
+            return True
+    return False
+
+
+def update_permitted(ex):
+    """True once an earlier UPDATE with a non-empty update section was answered NOERROR: the server passed the permission check of
+    RFC 2136 3.3 for this requestor (the zone (3.1) and prerequisite (3.2) outcomes come before that check and do not show it)."""
+    for prev in earlier_exchanges(ex):
+        req, resp = exchange_messages(prev)
+        parsed = read_message(resp) if resp else None
+        sent = read_message(req) if req else None
+        if parsed and sent and parsed["opcode"] == 5 and parsed["rcode"] == 0 and sent["opcode"] == 5 and sent["ns"] and not tsig_records(sent):
+            return True
+    return False
+
+
+PRESCAN_TAGS = ("bad_class", "metatype", "any_rdata", "delete_ttl", "update_none_ttl", "notzone")   # RFC 2136 3.4.1 checks follow the permission check (3.3)
+
+
+def update_reaction_ok(ex, want, tag=""):
+    """RFC 2136 3.1-3.4: the mandatory reaction of a primary master that implements UPDATE and permits the requestor; holds once
+    an earlier UPDATE response showed this, until then every reply (NOTIMP, REFUSED, silence) is allowed."""
+    if not update_shown(ex):
+        return True
+    got = checked(ex)
+    if tag in PRESCAN_TAGS and not (tag == "notzone" and got is not None and got[0] is not None and got[0]["an"]) and not update_permitted(ex):
+        return True        # RFC 2136 3.3 may answer REFUSED before the prescan of 3.4.1: every reply until a permitted UPDATE was shown
+    if silent(ex):
+        return False
+    return got is None or got[1] is None or got[1]["rcode"] == want
+
+
+def notify_shown(ex):
+    """True once an earlier NOTIFY response was NOERROR: the server handles NOTIFY for the zone (RFC 1996 4.7)."""
+    for prev in earlier_exchanges(ex):
+        _, resp = exchange_messages(prev)
+        parsed = read_message(resp) if resp else None
+        if parsed and parsed["opcode"] == 4 and parsed["rcode"] == 0:
+            return True
+    return False
+
+
+def notify_ignored_ok(ex):
+    """RFC 1996 3.2: a NOTIFY with undescribed fields set is ignored: no response once the server showed it handles NOTIFY."""
+    got = checked(ex)
+    return got is None or got[1] is None or not notify_shown(ex)
+
+
+def notify_processed_ok(ex):
+    """RFC 1996 3.9: extra authority/additional sections are ignored, the NOTIFY is processed like a plain one."""
+    if not notify_shown(ex):
+        return True
+    if silent(ex):
+        return False
+    got = checked(ex)
+    return got is None or got[1] is None or got[1]["rcode"] == 0
+
+
+def ecs_shown(ex):
+    """True once an earlier response of the session carried an ECS option: the server then implements ECS (RFC 7871 7.2.1)."""
+    for prev in earlier_exchanges(ex):
+        _, resp = exchange_messages(prev)
+        parsed = read_message(resp) if resp else None
+        if parsed and ecs_of(parsed):
+            return True
+    return False
+
+
+def ecs_formerr_ok(ex):
+    """RFC 7871 7.2.1: a server implementing ECS answers an unknown FAMILY with FORMERR; holds once ECS support was shown."""
+    if not ecs_shown(ex):
+        return True
+    if silent(ex):
+        return False
+    got = checked(ex)
+    return got is None or got[1] is None or got[1]["rcode"] == 1
+
+
+def dotted(name):
+    return name.decode("latin-1") if name is not None else ""
+
+
+def under(name, owners):
+    """`name` is one of `owners` or below one of them (lower-case dotted names)."""
+    return any(name == o or name.endswith("." + o) for o in owners)
+
+
+def names_wellformed_ok(ex):
+    """RFC 1035 3.1, 4.1.4: every name of a response is at most 255 octets and every compression pointer resolves."""
+    pair = exchange_messages(ex)
+    return pair[1] is None or read_message(pair[1]) is not None
+
+
+PLAIN_QUERY_EXCHANGES = ("<ex_query>", "<ex_soa_probe>", "<ex_query_follow>", "<ex_edns_none>", "<ex_edns_nsid>", "<ex_edns_padding>", "<ex_edns_unknown_opt>",
+                         "<ex_edns_ecs>")
+
+
+def exchange_kind(ex):
+    """Name of the <ex_...> nonterminal an <exchange> node derives (the groups <exchange_query>, ... are passed over)."""
+    node = ex
+    while node.children and not str(node.symbol).startswith("<ex_"):
+        node = node.children[0]
+    return str(node.symbol)
+
+
+def is_plain_query(ex):
+    """The exchange is a well-formed standard query (the content checks of answers apply to these)."""
+    return exchange_kind(ex) in PLAIN_QUERY_EXCHANGES
+
+
+def large_rrset_tc_ok(ex):
+    """RFC 2181 9: a response that cannot carry the whole RRset is marked truncated. The test zone's RRsets of DNS_LARGE_RRSETS
+    exceed 512 octets, so without EDNS (or with a payload size up to 512) the TXT answer for them carries TC."""
+    got = checked(ex)
+    if not is_plain_query(ex):
+        return True
+    if got is None or got[0] is None or got[1] is None or got[0]["opcode"] != 0 or len(got[0]["qd"]) != 1:
+        return True
+    item = got[0]["qd"][0]
+    qname = item[0]
+    qtype, qclass = item[1]
+    sizes = [rr[2] for rr in root_opt_rrs(got[0])]
+    if qtype != 16 or qclass != 1 or dotted(qname) not in DNS_LARGE_RRSETS or any(s > 512 for s in sizes):
+        return True
+    return got[1]["rcode"] != 0 or got[1]["tc"] == 1
+
+
+def aa_ok(ex):
+    """RFC 2181 5.4.1: authoritative answers (NOERROR/NXDOMAIN for names of a served zone, no referral) have AA set."""
+    got = checked(ex)
+    if not is_plain_query(ex):
+        return True
+    if got is None or got[0] is None or got[1] is None or got[0]["opcode"] != 0 or len(got[0]["qd"]) != 1:
+        return True
+    item = got[0]["qd"][0]
+    qname = item[0]
+    qtype, qclass = item[1]
+    name, resp = dotted(qname), got[1]
+    if qclass != 1 or qtype in (251, 252) or resp["rcode"] not in (0, 3) or resp["tc"] or any((o[3] >> 24) & 255 for o in opt_rrs(resp)):
+        return True
+    if not under(name, [z.lower() for z in DNS_ZONES]) or under(name, DNS_DELEGATIONS):
+        return True
+    if not resp["an"] and any(rr[1] == 2 for rr in resp["ns"]) and not any(rr[1] == 6 for rr in resp["ns"]):
+        return True            # a referral (a zone cut that an UPDATE of the session created) is no authoritative answer
+    return resp["aa"] == 1
+
+
+def is_transfer(got):
+    """The request is an IXFR/AXFR query (its answers hold removed and added RRs, RFC 1995 4)."""
+    return got[0] is not None and any(q[1][0] in (251, 252) for q in got[0]["qd"])
+
+
+def cname_exclusive_ok(ex):
+    """RFC 2181 10.1: a name that owns a CNAME RR owns no other RR (DNSSEC types aside) and only one CNAME, in the whole message."""
+    got = checked(ex)
+    if got is None or got[1] is None or is_transfer(got):
+        return True
+    owners, cnames = {}, {}
+    for section in ("an", "ns", "ar"):
+        for name, rtype, rclass, _, _, _ in got[1][section]:
+            if rtype == 41:
+                continue
+            owners.setdefault(name, set()).add(rtype)
+            if rtype == 5:
+                cnames[(name, rclass)] = cnames.get((name, rclass), 0) + 1
+    if any(count > 1 for count in cnames.values()):
+        return False
+    return not any(5 in types and types - {5, 24, 25, 30, 46, 47} for types in owners.values())
+
+
+def opt_formerr_ok(ex):
+    """RFC 6891 7: a malformed OPT is answered with FORMERR; once EDNS support was shown the response carries an OPT and is the
+    minimal response (header, question, OPT)."""
+    got = checked(ex)
+    if got is None or got[1] is None:
+        return True
+    if got[1]["rcode"] != 1:
+        return False
+    return not edns_shown(ex) or (bool(opt_rrs(got[1])) and not got[1]["an"] and not got[1]["ns"] and len(got[1]["qd"]) >= 1
+                                  and all(rr[1] == 41 for rr in got[1]["ar"]))
+
+
+def no_tsig_unrequested_ok(ex):
+    """RFC 8945 5.3: an unsigned request gets an unsigned response."""
+    got = checked(ex)
+    if got is None or got[0] is None or got[1] is None:
+        return True
+    return tsig_records(got[0]) or not tsig_records(got[1])
+
+
+def axfr_error_question_ok(ex):
+    """RFC 5936 2.2: an error response to an AXFR query copies the question."""
+    got = checked(ex)
+    if got is None or got[0] is None or got[1] is None or got[0]["opcode"] != 0 or len(got[0]["qd"]) != 1:
+        return True
+    if got[0]["qd"][0][1][0] != 252 or got[1]["rcode"] == 0:
+        return True
+    return len(got[1]["qd"]) == 1 and got[1]["qd"][0][2] == got[0]["qd"][0][2]
+
+
+def dname_untouched(ex):
+    """No earlier UPDATE of the session named a DNAME owner (or a name below it): the DNAME RR of the zone is still there, so a name below it
+    is answered by synthesis. (A valid UPDATE may delete the RRsets of the DNAME owner; then NXDOMAIN is right.)"""
+    for prev in earlier_exchanges(ex):
+        req = exchange_messages(prev)[0]
+        sent = read_message(req) if req is not None and len(req) > 2 and (req[2] >> 3) & 15 == 5 else None
+        if sent is not None and any(under(dotted(rr[0]).lower(), [o.lower() for o in DNS_DNAME_OWNERS]) for rr in sent["ns"] + sent["an"]):
+            return False
+    return True
+
+
+def dname_synthesis_ok(ex):
+    """RFC 6672 3.1: names below a DNAME owner are answered with the DNAME RR and a synthesized CNAME."""
+    got = checked(ex)
+    if not is_plain_query(ex):
+        return True
+    if got is None or got[0] is None or got[1] is None or got[0]["opcode"] != 0 or len(got[0]["qd"]) != 1:
+        return True
+    item = got[0]["qd"][0]
+    qname = item[0]
+    qtype, qclass = item[1]
+    name = dotted(qname)
+    if qclass != 1 or qtype in (5, 39, 255, 251, 252) or not any(name.endswith("." + o) for o in DNS_DNAME_OWNERS) \
+            or not dname_untouched(ex):
+        return True
+    resp = got[1]
+    return any(rr[1] == 5 and rr[0] == qname for rr in resp["an"]) and any(rr[1] == 39 for rr in resp["an"])
+
+
+def xname_rcode_ok(ex):
+    """RFC 6604 3: the RCODE of a response with a CNAME chain is that of the last query cycle: a chain whose last target does not
+    exist ends in NXDOMAIN, a chain that ends in data of the queried type ends in NOERROR."""
+    got = checked(ex)
+    if not is_plain_query(ex):
+        return True
+    if got is None or got[0] is None or got[1] is None or got[0]["opcode"] != 0 or len(got[0]["qd"]) != 1:
+        return True
+    item = got[0]["qd"][0]
+    qname = item[0]
+    qtype, qclass = item[1]
+    if qclass != 1 or qtype in (5, 255, 251, 252):
+        return True
+    if dotted(qname) in DNS_DANGLING:
+        return not zone_untouched(ex) or (got[1]["rcode"] == 3 and any(rr[1] == 5 for rr in got[1]["an"]))
+    cnames = {rr[0]: read_name(exchange_messages(ex)[1], rr[5])[0] for rr in got[1]["an"] if rr[1] == 5}
+    target, hops = qname, 0
+    while target in cnames and hops < 32:
+        target, hops = cnames[target], hops + 1
+    if hops and any(rr[0] == target and rr[1] == qtype for rr in got[1]["an"]):
+        return got[1]["rcode"] == 0
+    if hops and zone_untouched(ex):
+        last = dotted(target)
+        if last in DNS_MISSING_NAMES:
+            return got[1]["rcode"] == 3            # the chain ends in an error: the RCODE of the last cycle
+        if last in [n.lower() for n in DNS_NAMES] and last not in DNS_DANGLING:
+            return got[1]["rcode"] == 0            # the chain ends at an existing name (NODATA included): NOERROR
+    return True
+
+
+def referral_glue_ok(ex):
+    """RFC 9471 1: a referral carries all in-domain glue of its name servers or is marked truncated."""
+    got = checked(ex)
+    if not is_plain_query(ex):
+        return True
+    if got is None or got[1] is None or got[0] is None or got[0]["opcode"] != 0:
+        return True
+    resp = got[1]
+    if resp["rcode"] != 0 or resp["aa"] or resp["an"] or resp["tc"]:
+        return True
+    resp_bytes = exchange_messages(ex)[1]
+    have = {rr[0] for rr in resp["ar"] if rr[1] in (1, 28)}
+    for owner, rtype, _, _, _, off in resp["ns"]:
+        if rtype != 2:
+            continue
+        target, _ = read_name(resp_bytes, off)
+        if target is not None and (target == owner or target.endswith(b"." + owner)) and target not in have:
+            return False
+    return True
+
+
+def resinfo_understood(ex):
+    """True once an earlier reply showed that the server knows the RESINFO type: it refused (FORMERR) an UPDATE that added RDATA with an
+    unregistered key (RFC 9606 5.1). A server that stores the type as opaque data is not held to the RESINFO rules (RFC 9606 3)."""
+    for prev in earlier_exchanges(ex):
+        if exchange_kind(prev) == "<ex_update_resinfo_key>":
+            resp = exchange_messages(prev)[1]
+            parsed = read_message(resp) if resp else None
+            if parsed and parsed["rcode"] == 1:
+                return True
+    return False
+
+
+def resinfo_ok(ex):
+    """RFC 9606 5: "the client MUST discard the response if AA=0": a NOERROR, untruncated response that carries a RESINFO answer (type 261)
+    with AA=0 is rejected, whatever the owner name. RFC 9606 3: a resolver that understands RESINFO publishes exactly one record per RRset
+    (holds once resinfo_understood)."""
+    got = checked(ex)
+    if got is None or got[1] is None:
+        return True
+    owners = {}
+    for name, rtype, _, _, _, _ in got[1]["an"]:
+        if rtype == 261:
+            owners[name] = owners.get(name, 0) + 1
+    if owners and got[1]["rcode"] == 0 and not got[1]["tc"] and not got[1]["aa"]:
+        return False
+    return all(count == 1 for count in owners.values()) or not resinfo_understood(ex)
+
+
+def soa_serial_at(msg, off):
+    """SERIAL of the SOA RDATA at `off` (after its MNAME and RNAME), or None."""
+    _, off = read_name(msg, off)
+    if off is None:
+        return None
+    _, off = read_name(msg, off)
+    if off is None or off + 4 > len(msg):
+        return None
+    return struct.unpack(">I", msg[off:off + 4])[0]
+
+
+def wire_dotted(wire):
+    """Dotted, lower-case form of an uncompressed wire name."""
+    labels, i = [], 0
+    while i < len(wire) and wire[i]:
+        labels.append(wire[i + 1:i + 1 + wire[i]].decode("latin-1"))
+        i += 1 + wire[i]
+    return ".".join(labels).lower()
+
+
+ZONE_SYMBOLS = ("<qname_zone>", "<qname_zone_update>", "<qname_zone_dep>", "<qname_catalog>")
+
+
+def exchange_zone(ex):
+    """The zone an exchange's request addresses (the first zone name of the request: ZNAME or the question), lower-case dotted."""
+    stack = [ex] if ex is not None else []
+    while stack:
+        node = stack.pop()
+        if str(node.symbol) in ZONE_SYMBOLS:
+            return wire_dotted(bytes(node))
+        stack.extend(reversed(node.children))
+    return DNS_ZONES[0].lower()
+
+
+def session_serial(ex, zone=None):
+    """The SOA serial of `zone` the session knows: the serial in the latest SOA answer for the zone (the probe of a <exchange_probe> is the last
+    exchange before the SOA update), moved up by the serial of an earlier SOA update that was answered NOERROR and is after it in RFC 1982
+    order. The configured serial (DNS_ZONE_SERIALS) is only what a hint such as a NOTIFY uses when the session has seen no SOA yet."""
+    zone = zone or DNS_ZONES[0].lower()
+    best = None
+    for prev in (earlier_exchanges(ex) if ex is not None else []):
+        req, resp = exchange_messages(prev)
+        got = read_message(resp) if resp else None
+        if got is None:
+            continue
+        seen = [soa_serial_at(resp, rr[5]) for rr in got["an"] if rr[1] == 6 and dotted(rr[0]).lower() == zone]
+        seen = [x for x in seen if x is not None]
+        if seen:
+            best = seen[0]
+            for serial in seen[1:]:
+                if 0 < ((serial - best) & 0xFFFFFFFF) < 2**31:
+                    best = serial
+        sent = read_message(req) if req else None
+        if sent is not None and sent["opcode"] == 5 and got["rcode"] == 0:
+            for rr in sent["ns"]:
+                if rr[1] == 6 and rr[2] == 1 and dotted(rr[0]).lower() == zone:
+                    serial = soa_serial_at(req, rr[5])
+                    if serial is not None and (best is None or 0 < ((serial - best) & 0xFFFFFFFF) < 2**31):
+                        best = serial
+    return DNS_ZONE_SERIALS.get(zone, DNS_ZONE_SERIAL) if best is None else best
+
+
+def soa_probe_ok(ex):
+    """RFC 1034 4.3.2: a SOA query for the apex of a served zone is answered with the zone's SOA RR. Only a NOERROR, untruncated reply with
+    answers parses as the reply of the probe that is followed by a SOA update (<resp_probe_ok>); every other reply (SERVFAIL, REFUSED, TC=1, an empty answer)
+    parses as <resp_probe_err>, which ends the probe exchange: no SOA update follows a probe that showed no serial. A reply that has answers
+    but not the zone's SOA is no answer the spec allows: the check fails it."""
+    got = checked(ex)
+    if got is None or got[0] is None or got[1] is None or got[1]["rcode"] != 0:
+        return True
+    zone = exchange_zone(ex)
+    return any(rr[1] == 6 and dotted(rr[0]).lower() == zone for rr in got[1]["an"])
+
+
+def dep_zone(node):
+    """The zone of the SOA probe that precedes the SOA update that depends on it (<exchange_dep>), as the wire name the update's ZNAME takes."""
+    ex = exchange_of(node)
+    before = earlier_exchanges(ex)
+    name = exchange_zone(before[-1]) if before else DNS_UPDATE_ZONES[0].lower()
+    return b"".join(bytes([len(label)]) + label.encode("latin-1") for label in name.split(".") if label) + b"\x00"
+
+
+def node_serial(node):
+    """The serial of the zone the request of `node` addresses, as the session knows it."""
+    ex = exchange_of(node)
+    return session_serial(ex, exchange_zone(ex))
+
+
+def next_serial(node):
+    """A SOA serial after the zone's (RFC 2136 4.2, RFC 1982: the change is positive, never zero): the serial of the SOA answer of the probe
+    that precedes the SOA update (<exchange_dep>), plus one."""
+    return struct.pack(">I", (node_serial(node) + 1) & 0xFFFFFFFF)
+
+
+def notify_serial(node):
+    """The serial of the SOA hint of a NOTIFY (RFC 1996 3.7: a hint, no requirement): after the serial the session knows."""
+    ex = exchange_of(node)
+    n = len(earlier_exchanges(ex)) if ex is not None else 0
+    return struct.pack(">I", (session_serial(ex, exchange_zone(ex)) + 1 + 100 * n) & 0xFFFFFFFF)
+
+
+def equal_serial(node):
+    """The serial the session knows for the zone (an update RR with it is ignored: RFC 2136 3.4.2.2)."""
+    return struct.pack(">I", node_serial(node))
+
+
+def older_update_serial(node):
+    """A serial arithmetically older than the zone's (RFC 1982)."""
+    return struct.pack(">I", (node_serial(node) - 1) & 0xFFFFFFFF)
+
+
+def wrapped_update_serial(node):
+    """Numerically larger but arithmetically older than the zone's serial (the step is 2^31 + 1: RFC 1982 3.2)."""
+    return struct.pack(">I", (node_serial(node) + 2**31 + 1) & 0xFFFFFFFF)
+
+
+def far_update_serial(node):
+    """Arithmetically greater than the zone's serial by the largest step RFC 1982 defines (2^31 - 1)."""
+    return struct.pack(">I", (node_serial(node) + 2**31 - 1) & 0xFFFFFFFF)
+
+
+def same_owner(node):
+    """The octets of the first child of an update RR (its owner name)."""
+    return bytes(node.children[0])
+
+
+def _zone_entry_len(req):
+    for kid in req.children:
+        if str(kid.symbol) == "<zone_entry>":
+            return bytes(kid)
+    return b"\x00"
+
+
+def ptr_first_rr(req):
+    """Compression pointer to the first RR after the zone entry of an UPDATE (the header is 12 octets)."""
+    off = 12 + len(_zone_entry_len(req))
+    return bytes([0xC0 | (off >> 8), off & 255])
+
+
+def ptr_mx_exchange(req):
+    """Compression pointer to the EXCHANGE name of the MX RR that follows the owner chain of <req_update_ptr_forms> (12 octets of
+    owner, TYPE, CLASS, TTL and RDLENGTH and the 2-octet PREFERENCE precede it)."""
+    lens = {str(kid.symbol): len(bytes(kid)) for kid in req.children}
+    off = 12 + lens["<zone_entry>"] + lens["<up_ptr_host>"] + lens["<up_ptr_chain>"] + 14
+    return bytes([0xC0 | (off >> 8), off & 255])
+
+
+def ptr_zone_suffix(req):
+    """Compression pointer to the zone name after its first label (the zone entry begins at octet 12)."""
+    off = 12 + 1 + _zone_entry_len(req)[0]
+    return bytes([0xC0 | (off >> 8), off & 255])
+
+
+def current_serial(node):
+    """The serial the client holds when it asks for an IXFR and is up to date: the serial of the zone the session knows."""
+    return struct.pack(">I", node_serial(node))
+
+
+def older_serial(node):
+    """A serial older than the zone's (RFC 1982 serial arithmetic)."""
+    return struct.pack(">I", (node_serial(node) - 1) & 0xFFFFFFFF)
+
+
+def newer_serial(node):
+    """A serial newer than the zone's by a small step (RFC 1982)."""
+    return struct.pack(">I", (node_serial(node) + 100000) & 0xFFFFFFFF)
+
+
+def far_newer_serial(node):
+    """A serial newer than the zone's by the largest step RFC 1982 defines (2^31 - 1)."""
+    return struct.pack(">I", (node_serial(node) + 2**31 - 1) & 0xFFFFFFFF)
+
+
+def wrapped_older_serial(node):
+    """A numerically larger serial that is arithmetically older than the zone's (RFC 1982: the step exceeds 2^31 - 1)."""
+    return struct.pack(">I", (node_serial(node) + 2**31 + 1) & 0xFFFFFFFF)
+
+
+def zero_serial(node):
+    return b"\x00\x00\x00\x00"
+
+
+def message_id(msg):
+    """The 2-byte ID of a request message node (its <h_id>, found without rendering the whole message)."""
+    node = msg
+    while node.children and str(node.symbol) != "<h_id>":
+        node = node.children[0]
+    return bytes(node)
+
+
+def sb_rdlen(sb):
+    """RDLENGTH of a sent RR body: the length of its last child, the RDATA (RFC 1035 4.1.3)."""
+    node = sb
+    while str(node.symbol) in ("<sb>", "<sb_data>", "<sb_dns>", "<sb_security>", "<sb_alias>"):
+        node = node.children[0]
+    return struct.pack(">H", len(bytes(node.children[-1])))
+
+
+# ---- a small independent DNS message reader for the semantic checks on received messages -------------------------
+import functools
+
+
+def read_name(msg, off, fold=True):
+    """Decompressed name (lower-case when `fold`) starting at `off` and the offset after it in the message (RFC 1035 4.1.4)."""
+    labels, end, hops = [], None, 0
+    while 0 <= off < len(msg):
+        n = msg[off]
+        if n == 0:
+            if sum(len(label) + 1 for label in labels) + 1 > 255:
+                return None, None                             # RFC 1035 3.1: a name is at most 255 octets
+            name = b".".join(labels)
+            return (name.lower() if fold else name), (off + 1 if end is None else end)
+        if n >= 0xC0:
             if off + 1 >= len(msg):
-                return None
-            target = ((length & 0x3F) << 8) | msg[off + 1]
-            pointers.append((off, target))
+                return None, None
             if end is None:
                 end = off + 2
-            hops += 1
-            if hops > 127 or target >= len(msg):
-                return None
-            off = target
+            off, hops = ((n & 0x3F) << 8) | msg[off + 1], hops + 1
+            if hops > 64:
+                return None, None
             continue
-        if length & 0xC0:
-            return None
-        labels.append(msg[off + 1:off + 1 + length].lower())
-        off += 1 + length
-    return b".".join(labels), end, pointers
+        labels.append(msg[off + 1:off + 1 + n])
+        off += 1 + n
+    return None, None
 
 
-@functools.lru_cache(maxsize=8192)
-def decode_cached(msg):
-    return decode_uncached(msg)
-
-
-def decode(msg):
-    """Decodes a DNS message into a dict (header fields, questions, rrs); None if it does not decode."""
-    return decode_cached(bytes(msg))
-
-
-def decode_uncached(msg):
+@functools.lru_cache(maxsize=256)
+def read_message(msg):
+    """Header fields, questions and the three RR sections of a message; None if it does not parse."""
     if len(msg) < 12:
         return None
     ident, flags, qd, an, ns, ar = struct.unpack(">HHHHHH", msg[:12])
-    out = {"id": ident, "flags": flags, "qr": flags >> 15, "opcode": (flags >> 11) & 15, "aa": (flags >> 10) & 1,
-           "tc": (flags >> 9) & 1, "rd": (flags >> 8) & 1, "ra": (flags >> 7) & 1, "z": (flags >> 6) & 1,
-           "ad": (flags >> 5) & 1, "cd": (flags >> 4) & 1, "rcode": flags & 15, "qd": qd, "an": an, "ns": ns,
-           "ar": ar, "questions": [], "rrs": [], "pointers": [], "len": len(msg), "msg": msg}
-    off = 12
+    off, out = 12, {"id": ident, "flags": flags, "opcode": (flags >> 11) & 15, "rcode": flags & 15,
+                    "aa": (flags >> 10) & 1, "tc": (flags >> 9) & 1, "qd": [], "an": [], "ns": [], "ar": []}
     for _ in range(qd):
-        n = decode_name(msg, off)
-        if n is None or n[1] + 4 > len(msg):
+        start = off
+        name, off = read_name(msg, off)
+        if name is None or off + 4 > len(msg):
             return None
-        out["pointers"] += n[2]
-        out["questions"].append((n[0], struct.unpack(">H", msg[n[1]:n[1] + 2])[0],
-                                 struct.unpack(">H", msg[n[1] + 2:n[1] + 4])[0], off))
-        off = n[1] + 4
+        out["qd"].append((name, struct.unpack(">HH", msg[off:off + 4]), msg[start:off + 4]))
+        off += 4
     for section, count in (("an", an), ("ns", ns), ("ar", ar)):
         for _ in range(count):
-            n = decode_name(msg, off)
-            if n is None or n[1] + 10 > len(msg):
+            name, off = read_name(msg, off)
+            if name is None or off + 10 > len(msg):
                 return None
-            out["pointers"] += n[2]
-            rtype, rclass, ttl, rdlen = struct.unpack(">HHIH", msg[n[1]:n[1] + 10])
-            out["rrs"].append({"section": section, "name": n[0], "type": rtype, "class": rclass, "ttl": ttl,
-                               "rdoff": n[1] + 10, "rdlen": rdlen, "start": off})
-            off = n[1] + 10 + rdlen
-    # a query with more than one OPT RR or an OPT RR whose owner is not the root is no EDNS query (RFC 6891 6.1.1, 6.1.2): its OPT RRs count as none
-    if out["qr"] == 0:
-        opts = [r for r in out["rrs"] if r["type"] == 41]
-        out["odd_opt"] = len(opts) > 1 or any(r["name"] != b"" for r in opts)
+            rtype, rclass, ttl, rdlen = struct.unpack(">HHIH", msg[off:off + 10])
+            off += 10
+            out[section].append((name, rtype, rclass, ttl, msg[off:off + rdlen], off))
+            off += rdlen
     return out
 
 
-def opt_of(d):
-    """The OPT records of a decoded message (none for a query whose OPT RRs break RFC 6891 6.1.1 / 6.1.2: it is no EDNS query)."""
-    if d.get("odd_opt"):
-        return []
-    return [r for r in d["rrs"] if r["type"] == 41]
-
-
-def full_rcode(d):
-    """RCODE with the upper eight bits of an OPT record (RFC 6891 6.1.3)."""
-    upper = 0
-    for r in opt_of(d):
-        upper = (r["ttl"] >> 24) & 0xFF
-    return (upper << 4) | d["rcode"]
-
-
-def message_nodes(tree):
-    """(request nodes, reply nodes) of an exchange tree, in order (timer messages are skipped)."""
-    cached = getattr(tree, "_mn", None)
-    if cached is not None:
-        return cached
-    reqs, reps = [], []
-    stack = collections.deque([tree])
-    while stack:
-        node = stack.popleft()
-        name = str(node.symbol)
-        if name.startswith("<request_"):
-            reqs.append(node)
-        elif name.startswith("<response"):
-            reps.append(node)
-        else:
-            stack.extend(node.children)
-    if reps and tree.read_only and exchange_done(tree):
-        try:
-            tree._mn = (reqs, reps)   # (the messages of an exchange the state rule has left never change)
-        except Exception:
-            pass
-    return reqs, reps
-
-
-FAST_BYTES = [0, True]   # [number of self-checks done, fast path still trusted]
+MESSAGE_BYTES = {}   # structural hash of a message node -> its bytes: ~35 checks read the same exchange, and flattening a tree costs ~0.4 ms each time
 
 
 def node_bytes(node):
-    """bytes(node) for a message subtree, without the generic TreeValue aggregation (its leaves are byte strings)."""
-    if not FAST_BYTES[1]:
-        return bytes(node)
-    cached = getattr(node, "_nb", None)
-    if cached is not None:
-        return cached
+    """bytes(node) of a RECEIVED message node, cached by the structural hash of the node (such a node is parsed once and never changes).
+    Not for sent nodes: those can come from a mutated earlier tree whose cached hash is stale."""
+    key = hash(node)
+    got = MESSAGE_BYTES.get(key)
+    if got is None:
+        if len(MESSAGE_BYTES) > 2000:
+            MESSAGE_BYTES.clear()
+        got = MESSAGE_BYTES[key] = bytes(node)
+    return got
+
+
+def exchange_messages(ex):
+    """(request bytes, response bytes) of an exchange node; the response is None while it is still to come."""
+    req = resp = None
+    stack = [ex]
+    while stack:
+        node = stack.pop()
+        if req is not None and resp is not None:
+            break        # the dependent exchange inside a probe is no part of the probe's own messages
+        if node.sender == "Client" and req is None:
+            req = bytes(node)        # never cached by hash: a request node may come from a mutated earlier tree whose cached hash is stale (a stale
+                                     # hash gave the bytes of the old tree: `added_lookup_ok` then judged a query against an UPDATE that was never sent)
+        elif node.sender == "Server" and resp is None:
+            resp = node_bytes(node)
+        else:
+            stack.extend(reversed(node.children))
+    return req, resp
+
+
+def opt_rrs(parsed):
+    return [rr for rr in parsed["ar"] if rr[1] == 41]
+
+
+def root_opt_rrs(parsed):
+    """OPT RRs with the root NAME (RFC 6891 6.1.2)."""
+    return [rr for rr in parsed["ar"] if rr[1] == 41 and rr[0] == b""]
+
+
+EXCHANGE_SYMBOLS = ("<exchange>", "<exchange_probe>", "<exchange_dep>")   # an exchange node: a free one, a SOA probe, or the SOA update after it
+
+
+def _exchange_nodes(node):
+    """The exchange nodes below a step of <idle> in order: an <exchange>, or an <exchange_probe> and the <exchange_dep> inside it."""
+    if str(node.symbol) in EXCHANGE_SYMBOLS:
+        out = [node]
+        if str(node.symbol) == "<exchange_probe>":
+            stack = list(reversed(node.children))
+            while stack:
+                kid = stack.pop()
+                if str(kid.symbol) == "<exchange_dep>":
+                    out.append(kid)
+                else:
+                    stack.extend(reversed(kid.children))
+        return out
     out = []
-    stack = [node]
-    try:
-        while stack:
-            n = stack.pop()
-            if n.symbol.is_terminal:
-                out.append(bytes(n.symbol.value()))
-            else:
-                stack.extend(reversed(n.children))
-        fast = b"".join(out)
-    except Exception:
-        FAST_BYTES[1] = False
-        return bytes(node)
-    if FAST_BYTES[0] < 200:
-        FAST_BYTES[0] += 1
-        if fast != bytes(node):
-            FAST_BYTES[1] = False
-            return bytes(node)
-    if node.read_only:
-        try:
-            node._nb = fast
-        except Exception:
-            pass
-    return fast
-
-
-def message_bytes(node):
-    data = node_bytes(node)
-    return data[:-len(END_MARK)] if data.endswith(END_MARK) else data
-
-
-def exchange_messages(tree):
-    """(request bytes list, reply bytes list) of an exchange tree."""
-    reqs, reps = message_nodes(tree)
-    return [node_bytes(n) for n in reqs], [message_bytes(n) for n in reps]
-
-
-# (session history: see below, after pairs)
-
-
-def pairs(tree):
-    """[(decoded request or None, decoded reply or None)] of an exchange: each reply with the request of the same
-    ID (RFC 7766 7), else with the first request.  Kept on the exchange node once a reply is in."""
-    req_nodes, rep_nodes = message_nodes(tree)
-    key = tuple(id(n) for n in req_nodes + rep_nodes)
-    cached = getattr(tree, "_pairs_cache", None)
-    if cached is not None and cached[0] == key:
-        return cached[1]
-    dreqs = [decode(node_bytes(n)) for n in req_nodes]
-    out = []
-    for node in rep_nodes:
-        drep = decode(message_bytes(node))
-        rq = None
-        if drep is not None:
-            same = [c for c in dreqs if c is not None and c["id"] == drep["id"]]
-            if len(same) > 1 and drep["questions"]:
-                # one ID on several requests (the pipelined pair that reuses the ID): the question tells them apart, then RD
-                by_q = [c for c in same if c["questions"] and c["questions"][0][:3] == drep["questions"][0][:3]]
-                same = by_q or same
-                if len(same) > 1:
-                    same = [c for c in same if c["rd"] == drep["rd"]] or same
-            rq = same[0] if same else None
-        if rq is None and dreqs:
-            rq = dreqs[0]
-        out.append((rq, drep))
-    if rep_nodes:
-        try:
-            tree._pairs_cache = (key, out)
-        except Exception:
-            pass
+    if str(node.symbol) in ("<idle>", "<step>"):
+        for kid in node.children:
+            out.extend(_exchange_nodes(kid))
     return out
 
 
-def next_id(e):
-    """ID of the first request of the exchange plus one (the second pipelined query's ID)."""
-    for node in e.find_subtrees("<request_query>"):
-        first = struct.unpack(">H", bytes(node)[:2])[0]
-        return struct.pack(">H", (first + 1) & 0xFFFF)
-    return b"\x00\x01"
+def earlier_exchanges(ex):
+    """The exchanges of the session before `ex`, oldest first (the steps of <idle>: an <exchange>, or a probe and the update inside it)."""
+    ex = exchange_of(ex) or ex
+    idle = ex.parent
+    while idle is not None and str(idle.symbol) != "<idle>":
+        idle = idle.parent
+    out = []
+    for kid in (_exchange_nodes(idle) if idle is not None else []):
+        if kid is ex:
+            break
+        out.append(kid)
+    return out
 
 
-def first_id(e):
-    """ID of the first request of the exchange (the ID the second query of the pipelined pair reuses)."""
-    for node in e.find_subtrees("<request_query>"):
-        return bytes(node)[:2]
-    return b"\x00\x00"
+NAME_SPOTS = {2: (0,), 3: (0,), 4: (0,), 5: (0,), 7: (0,), 8: (0,), 9: (0,), 12: (0,), 39: (0,), 15: (2,), 33: (6,), 36: (2,),
+              6: (0, None), 14: (0, None)}           # where the domain names of the RDATA of the known types begin
+COMPRESSIBLE = {2, 3, 4, 5, 6, 7, 8, 9, 12, 14, 15}   # the types RFC 1035 defines: their embedded names may be compressed and change case
 
 
-def exchange_of(r):
-    node = r.parent
-    while node is not None and not str(node.symbol).startswith("<exchange_"):
+def rdata_canon(msg, rtype, rdata, off):
+    """RDATA with its embedded names decompressed (case folded only for the types whose names may be compressed, RFC 3597 3, 4),
+    so that the RDATA of a request and of a response can be compared; None when a name does not read."""
+    spots = NAME_SPOTS.get(rtype)
+    if not spots:
+        return rdata
+    out, at, end = b"", off, off + len(rdata)
+    for spot in spots:
+        if spot is not None:
+            out += msg[at:off + spot]
+            at = off + spot
+        nm, at = read_name(msg, at, rtype in COMPRESSIBLE)
+        if nm is None:
+            return None
+        out += wire_name(nm.decode("latin-1"))
+    return out + msg[at:end]
+
+
+@functools.lru_cache(maxsize=512)
+def _update_model(pairs):
+    """RRs that the UPDATEs of `pairs` (request, response) added to the session's zones and nobody removed: {(owner, type): {RDATA}},
+    and the (raw owner name, type) of the last addition."""
+    model, last = {}, None
+    for req, resp in pairs:
+        q, r = read_message(req), read_message(resp)
+        if q is None or r is None or r["rcode"] != 0:
+            continue
+        for owner, rtype, rclass, ttl, rdata, off in q["ns"]:
+            if rclass == 1 and rtype not in (6, 41, 250):
+                canon = rdata_canon(req, rtype, rdata, off)
+                if canon is None:
+                    continue
+                bucket = model.setdefault((owner, rtype), set())
+                if rtype == 11:                         # RFC 2136 3.4.2.2: WKS RRs with equal ADDRESS and PROTOCOL are duplicates: replaced
+                    bucket.difference_update({x for x in bucket if x[:5] == canon[:5]})
+                elif rtype == 5:                        # RFC 2136 3.4.2.2: a CNAME replaces the CNAME of the name
+                    bucket.clear()
+                bucket.add(canon)
+                raw, _ = read_name(req, owner_offset(req, q, off), False)
+                last = (wire_name(raw.decode("latin-1")), rtype) if raw is not None else last
+            elif rclass == 255:
+                for key in [k for k in model if k[0] == owner and (rtype == 255 or k[1] == rtype)]:
+                    del model[key]
+            elif rclass == 254:
+                canon = rdata_canon(req, rtype, rdata, off)
+                model.get((owner, rtype), set()).discard(canon)
+    return model, last
+
+
+def owner_offset(req, parsed, rdata_off):
+    """Offset of the owner name of the RR whose RDATA starts at `rdata_off` (the RR header is 10 octets before it)."""
+    i = rdata_off - 10 - 1
+    # walk back is ambiguous: find the name start by re-reading the update section from the start
+    off = 12
+    for _ in range(len(parsed["qd"])):
+        _, off = read_name(req, off)
+        off += 4
+    for section in ("an", "ns", "ar"):
+        for rr in parsed[section]:
+            start = off
+            _, off = read_name(req, off)
+            off += 10 + len(rr[4])
+            if rr[5] == rdata_off:
+                return start
+    return 12
+
+
+def session_updates(ex):
+    """(request, response) of the earlier UPDATEs of the session that the grammar sends as valid updates (the violation requests
+    are left out: servers may ignore them)."""
+    pairs = []
+    for prev in earlier_exchanges(ex):
+        if exchange_kind(prev) not in ("<ex_update>", "<ex_update_rrset_ops>", "<ex_update_compressed>"):
+            continue
+        req, resp = exchange_messages(prev)
+        if req is not None and resp is not None:
+            pairs.append((req, resp))
+    return tuple(pairs)
+
+
+def added_name(request):
+    """Wire name of the owner the last valid UPDATE of the session added an RR to (the zone apex while there was none)."""
+    ex = exchange_of(request)
+    last = _update_model(session_updates(ex))[1] if ex is not None else None
+    name = last[0] if last else wire_name(DNS_ZONES[0])
+    out, i = bytearray(), 0
+    while i < len(name) and name[i]:                       # RFC 4343 3: ask in another case: the letters at odd positions of every label are flipped
+        out.append(name[i])
+        for k, b in enumerate(name[i + 1:i + 1 + name[i]]):
+            out.append(b ^ 0x20 if k % 2 and (65 <= b <= 90 or 97 <= b <= 122) else b)
+        i += 1 + name[i]
+    return bytes(out) + b"\x00"
+
+
+def added_type(request):
+    """RR type (2 octets) of that addition (TXT while there was none)."""
+    ex = exchange_of(request)
+    last = _update_model(session_updates(ex))[1] if ex is not None else None
+    return struct.pack(">H", last[1] if last else 16)
+
+
+def rdata_preserved_ok(ex):
+    """RFC 3597 3: the RDATA a server stores for an RR added by UPDATE comes back unchanged (embedded names of the types RFC 1035
+    defines may be decompressed and change case); checked for the owner and type of the last addition of the session."""
+    got = checked(ex)
+    if got is None or got[0] is None or got[1] is None or got[1]["rcode"] != 0 or got[1]["tc"] or len(got[0]["qd"]) != 1:
+        return True
+    item = got[0]["qd"][0]
+    qname, qtype = item[0], item[1][0]
+    want = _update_model(session_updates(ex))[0].get((qname, qtype))
+    if not want:
+        return True
+    resp = exchange_messages(ex)[1]
+    have = {rdata_canon(resp, rr[1], rr[4], rr[5]) for rr in got[1]["an"] + got[1]["ns"] if rr[0] == qname and rr[1] == qtype}
+    return want <= have
+
+
+def added_lookup_ok(ex):
+    """RFC 1035 3.1, RFC 4343 3: the name an UPDATE of the session added an RR to is found whatever its case: asking for it in another
+    case is no NXDOMAIN, REFUSED or SERVFAIL."""
+    got = checked(ex)
+    if got is None or got[0] is None or got[1] is None or len(got[0]["qd"]) != 1:
+        return True
+    item = got[0]["qd"][0]
+    if not _update_model(session_updates(ex))[0].get((item[0], item[1][0])):
+        return True
+    return got[1]["rcode"] not in (2, 3, 5)
+
+
+def update_not_formerr_ok(ex):
+    """RFC 3597 4: a server decompresses the names in the RDATA of the well-known types it receives; once it processes UPDATE,
+    FORMERR is no answer to a well-formed update that carries such names."""
+    got = checked(ex)
+    return got is None or got[1] is None or not update_shown(ex) or got[1]["rcode"] != 1
+
+
+def tsig_last_ok(ex):
+    """RFC 8945 5.3, RFC 6891 6.1.1: a TSIG RR is the last record of the additional section."""
+    got = checked(ex)
+    if got is None or got[1] is None:
+        return True
+    tsigs = [i for i, rr in enumerate(got[1]["ar"]) if rr[1] == 250]
+    return not tsigs or tsigs == [len(got[1]["ar"]) - 1]
+
+
+def option_ignored_ok(ex):
+    """RFC 6891 6.1.2: unknown EDNS options are ignored: an EDNS server answers such a query without an error because of them."""
+    return nsid_ignored_ok(ex)
+
+
+def resinfo_keys_ok(ex):
+    """RFC 9606 5.1: the keys of a RESINFO RR are registered (qnamemin, exterr, infourl) or begin with temp-."""
+    got = checked(ex)
+    if got is None or got[1] is None or not resinfo_understood(ex):
+        return True
+    for name, rtype, _, _, rdata, _ in got[1]["an"]:
+        i = 0
+        while rtype == 261 and i < len(rdata):
+            key = rdata[i + 1:i + 1 + rdata[i]].split(b"=")[0]
+            if key not in (b"qnamemin", b"exterr", b"infourl") and not key.startswith(b"temp-"):
+                return False
+            i += 1 + rdata[i]
+    return True
+
+
+def exchange_of(node):
+    """The <exchange> (or <exchange_probe>, <exchange_dep>) node a message node belongs to."""
+    while node is not None and str(node.symbol) not in EXCHANGE_SYMBOLS:
         node = node.parent
     return node
 
 
-def exchange_requests(node, before=None):
-    """The requests of an exchange (direct children, retries excluded) and the IDs of the replies that come before the node `before` in the exchange."""
-    reqs = [n for n in node.children if str(n.symbol).startswith("<request_") and not str(n.symbol).startswith("<request_retry")]
-    ids = set()
-    stack = list(reversed(node.children))
-    while stack:
-        n = stack.pop()
-        if n is before:
-            break
-        if str(n.symbol) == "<response>":
-            ids.add(node_bytes(n)[:2])
-        elif not str(n.symbol).startswith("<request_"):
-            stack.extend(reversed(n.children))
-    return reqs, ids
+def follow_name(request):
+    """follow_name_any, except for a query that is the SOA probe's request: RD=0, QTYPE SOA, the apex of an UPDATE zone (<req_soa_probe> has
+    its own exchange; no plain query derives its bytes). Such a query asks for the first name of DNS_NAMES_NOPROBE instead."""
+    name = follow_name_any(request)
+    msg = bytes(request)    # not node_bytes: the request is still being generated (its hash cache can be stale)
+    if len(msg) > 16 and not msg[2] & 1 and msg[-4:-2] == b"\x00\x06" and name.lower() in [wire_name(z) for z in DNS_PROBE_APEXES]:
+        return wire_name(DNS_NAMES_NOPROBE[0])
+    return name
 
 
-def exchange_replies(node, before):
-    """The replies (bytes) of an exchange that come before the node `before`."""
+def follow_name_any(request):
+    """A name an earlier reply of the session names (CNAME/DNAME/NS/PTR target, MX exchange, SRV target), in wire form;
+    the first configured name while no reply named one (RFC 1034 5.3.3: a resolver follows the names the replies give)."""
+    ex = exchange_of(request)
+    for prev in reversed(earlier_exchanges(ex) if ex is not None else []):
+        req, resp = exchange_messages(prev)
+        parsed = read_message(resp) if resp else None
+        if parsed and parsed["rcode"] == 3 and parsed["qd"] and parsed["qd"][0][0]:
+            return wire_name("below." + parsed["qd"][0][0].decode("latin-1"))     # RFC 8020: nothing exists below an NXDOMAIN name
+        srvs = [rr for rr in (parsed["an"] + parsed["ns"] + parsed["ar"]) if rr[1] == 33 and len(rr[4]) > 7] if parsed else []
+        if srvs:     # RFC 2782: the client contacts the target of the lowest-numbered priority first
+            best = min(srvs, key=lambda rr: struct.unpack(">H", rr[4][:2])[0])
+            name, _ = read_name(resp, best[5] + 6)
+            if name:
+                return wire_name(name.decode("latin-1"))
+        for section in (parsed["an"] + parsed["ns"] + parsed["ar"]) if parsed else []:
+            skip = {2: 0, 5: 0, 12: 0, 39: 0, 15: 2, 33: 6}.get(section[1])
+            if skip is not None and not (section[1] == 15 and len(section[4]) < 3):
+                name, _ = read_name(resp, section[5] + skip)
+                if name:
+                    return wire_name(name.decode("latin-1"))
+    return wire_name(DNS_NAMES[0])
+
+
+def edns_shown(ex):
+    """True once an earlier response of the session carried an OPT RR: the server then implements EDNS (RFC 6891 7)."""
+    for prev in earlier_exchanges(ex):
+        _, resp = exchange_messages(prev)
+        parsed = read_message(resp) if resp else None
+        if parsed and opt_rrs(parsed):
+            return True
+    return False
+
+
+def checked(ex):
+    """(request, response) parsed, or None where a check does not apply yet."""
+    req, resp = exchange_messages(ex)
+    if req is None or resp is None:
+        return None
+    return read_message(req), read_message(resp), req, resp
+
+
+def response_id_ok(ex):
+    """RFC 1035 4.1.1: the ID is copied to the response."""
+    pair = exchange_messages(ex)
+    return pair[1] is None or (len(pair[1]) >= 2 and pair[1][:2] == pair[0][:2])
+
+
+def opcode_copied_ok(ex):
+    """RFC 1035 4.1.1: the OPCODE is copied into the response."""
+    pair = exchange_messages(ex)
+    return pair[1] is None or (len(pair[1]) >= 3 and (pair[1][2] >> 3) & 15 == (pair[0][2] >> 3) & 15)
+
+
+def single_opt_ok(ex):
+    """RFC 6891 6.1.1: at most one OPT RR in a message."""
+    got = checked(ex)
+    return got is None or got[1] is None or len(opt_rrs(got[1])) <= 1
+
+
+def udp_size_ok(ex):
+    """RFC 1035 4.2.1: UDP messages are at most 512 octets; RFC 6891 6.2.3-6.2.4: up to the requestor's payload size."""
+    got = checked(ex)
+    if got is None or got[0] is None:
+        return True
+    limit = 512
+    for rr in opt_rrs(got[0]):
+        limit = max(limit, rr[2])
+    return len(got[3]) <= limit
+
+
+def no_opt_unrequested_ok(ex):
+    """RFC 6891 7: a request without OPT is answered without an OPT record."""
+    got = checked(ex)
+    if got is None or got[0] is None or got[1] is None or got[0]["opcode"] != 0:
+        return True
+    return opt_rrs(got[0]) or not opt_rrs(got[1])
+
+
+def opt_answered_ok(ex):
+    """RFC 6891 6.1.1, 7: a responder that implements EDNS includes an OPT in the response to a request with OPT; once the session
+    showed that, a response without OPT breaks it. Until then the response has an OPT (EDNS responder) or is FORMERR without OPT
+    (non-EDNS responder)."""
+    got = checked(ex)
+    if got is None or got[0] is None or got[1] is None or got[0]["opcode"] != 0 or len(opt_rrs(got[0])) != 1 \
+            or not root_opt_rrs(got[0]) or tsig_records(got[0]):
+        return True
+    return bool(opt_rrs(got[1])) or (not edns_shown(ex) and got[1]["rcode"] == 1)
+
+
+def badvers_ok(ex):
+    """RFC 6891 6.1.3: an unsupported EDNS VERSION is answered with BADVERS (extended RCODE 16)."""
+    got = checked(ex)
+    if got is None or got[0] is None or got[1] is None or got[0]["opcode"] != 0:
+        return True
+    reqs = opt_rrs(got[0])
+    if not reqs or (reqs[0][3] >> 16) & 255 == 0 or not edns_shown(ex):
+        return True
+    resp_opts = opt_rrs(got[1])
+    return bool(resp_opts) and ((resp_opts[0][3] >> 24) & 255) == 1 and got[1]["rcode"] == 0
+
+
+def negative_soa_ok(ex):
+    """RFC 2308 3: an authoritative NXDOMAIN or NODATA answer carries the zone's SOA in the authority section."""
+    got = checked(ex)
+    if got is None or got[0] is None or got[1] is None or got[0]["opcode"] != 0 or not got[0]["qd"]:
+        return True
+    qtype = got[0]["qd"][0][1][0]
+    resp = got[1]
+    if not resp["aa"] or qtype in (251, 252) or resp["tc"] or any((o[3] >> 24) & 255 for o in opt_rrs(resp)):
+        return True
+    negative = resp["rcode"] == 3 or (resp["rcode"] == 0 and not resp["an"] and not any(rr[1] == 2 for rr in resp["ns"]))
+    qname = got[0]["qd"][0][0]
+    return not negative or any(rr[1] == 6 and (qname == rr[0] or qname.endswith(b"." + rr[0]) or rr[0] == b"") for rr in resp["ns"])
+
+
+def ecs_of(parsed):
     out = []
-    stack = list(reversed(node.children))
-    while stack:
-        n = stack.pop()
-        if n is before:
-            break
-        if str(n.symbol) == "<response>":
-            out.append(message_bytes(n))
-        elif not str(n.symbol).startswith("<request_"):
-            stack.extend(reversed(n.children))
+    for rr in opt_rrs(parsed):
+        for code, data in tlv_options(rr[4]) or []:
+            if code == 8:
+                out.append(data)
     return out
 
 
-def retry_request(r):
-    """The bytes of the request an exchange sends again after the server closed the connection (RFC 7766 6.2.4): the first request that no reply of the
-    exchange answered (by ID)."""
-    node = exchange_of(r)
-    if node is None:
-        return b""
-    reqs, ids = exchange_requests(node, r)
-    datas = [node_bytes(q) for q in reqs]
-    if len({d[:2] for d in datas}) < len(datas):
-        # the pipelined pair that reuses one ID: each reply before the retry answers one request of its ID and question
-        left = list(range(len(datas)))
-        for rep in exchange_replies(node, r):
-            drep = decode(rep)
-            for i in left:
-                dq = decode(datas[i])
-                if drep is not None and dq is not None and dq["id"] == drep["id"] and (
-                        not drep["questions"] or (dq["questions"] and dq["questions"][0][:3] == drep["questions"][0][:3])):
-                    left.remove(i)
-                    break
-        return datas[left[0]] if left else datas[0]
-    for data in datas:
-        if data[:2] not in ids:
-            return data
-    return datas[0] if datas else b""
+def ecs_response_ok(ex):
+    """RFC 7871 7.2.1/6: no ECS option in a response to a query without one; FAMILY, SOURCE PREFIX-LENGTH and ADDRESS of a
+    response ECS option equal those of the query."""
+    got = checked(ex)
+    if got is None or got[0] is None or got[1] is None or got[0]["opcode"] != 0:
+        return True
+    want, have = ecs_of(got[0]), ecs_of(got[1])
+    if not want:
+        return not have
+    if not all(len(h) >= 4 and h[:3] == want[0][:3] and h[4:] == want[0][4:] for h in have):
+        return False
+    opt = want[0]
+    well_formed = len(opt) >= 4 and opt[3] == 0 and opt[:2] in (b"\x00\x01", b"\x00\x02") and len(opt) - 4 == (opt[2] + 7) // 8 \
+        and opt[2] <= (32 if opt[:2] == b"\x00\x01" else 128)
+    return bool(have) or not well_formed or got[1]["rcode"] in (1, 2, 4, 5) or not ecs_shown(ex)   # RFC 7871 7.2.1: an ECS-aware server echoes the option in every response of a processed query (NXDOMAIN too)
 
 
-def retry_second_request(r):
-    """The second query of a pipelined pair, sent again together with the first."""
-    node = exchange_of(r)
-    if node is None:
-        return b""
-    reqs, ids = exchange_requests(node, r)
-    return node_bytes(reqs[1]) if len(reqs) > 1 else b""
+def nsid_response_ok(ex):
+    """RFC 5001 2.2: the NSID option appears in a response only if the query carried one."""
+    got = checked(ex)
+    if got is None or got[0] is None or got[1] is None or got[0]["opcode"] != 0:
+        return True
+    def has_nsid(parsed):
+        return any(code == 3 for rr in opt_rrs(parsed) for code, _ in tlv_options(rr[4]) or [])
+    return has_nsid(got[0]) or not has_nsid(got[1])
 
 
-def previous_states(e):
-    """The <state_idle> nodes whose first child is an exchange before e, nearest first (the state rule nests the exchanges)."""
-    out = []
-    node = e.parent
-    while node is not None:
-        if str(node.symbol) == "<state_idle>" and node.parent is not None and str(node.parent.symbol) == "<state_idle>":
-            out.append(node.parent)
-        node = node.parent
-    return out
+def rrset_ttl_ok(ex):
+    """RFC 2181 5.2: the RRs of one RRset in a message have the same TTL."""
+    got = checked(ex)
+    if got is None or got[1] is None:
+        return True
+    transfer = is_transfer(got)
+    seen = {}
+    for section in ("an", "ns", "ar"):
+        for name, rtype, rclass, ttl, rdata, off in got[1][section]:
+            if rtype == 41:
+                continue
+            # RFC 2181 5.2/5.5: the RRs of one RRset share one TTL; in a transfer the old and new SOA of an IXFR (different RDATA) are
+            # different RRs, but a deliberately repeated RR (equal owner, type, class and RDATA: first and last SOA) keeps its TTL
+            key = (name, rtype, rclass) + ((rdata_canon(exchange_messages(ex)[1], rtype, rdata, off),) if transfer else ())
+            if seen.setdefault(key, ttl) != ttl:
+                return False
+    return True
 
 
-def exchange_key(tree):
-    reqs, reps = message_nodes(tree)
-    return tuple(id(n) for n in reqs + reps)
+def question_echoed_ok(ex):
+    """RFC 1035 4.1.1, RFC 4343 4.3, RFC 7766 7: a response that carries a question carries the one of the query (QNAME with its
+    case, QTYPE, QCLASS), byte for byte."""
+    got = checked(ex)
+    if got is None or got[0] is None or got[1] is None or len(got[0]["qd"]) != 1:
+        return True
+    return not got[1]["qd"] or got[1]["qd"][0][2] == got[0]["qd"][0][2]
 
 
-def exchange_done(e):
-    """True once the state rule has derived the exchange after e: the messages of e never change again."""
-    node = e.parent
-    while node is not None and str(node.symbol) != "<state_idle>":
-        node = node.parent
-    return node is not None and len(node.children) > 1
+def qdcount_ok(ex):
+    """RFC 9619 4: QDCOUNT is at most 1 in every message with OPCODE 0."""
+    got = checked(ex)
+    return got is None or got[1] is None or got[1]["opcode"] != 0 or len(got[1]["qd"]) <= 1
 
 
-def memo(e, name, compute):
-    """Result of compute() for the exchange e, kept on the node while its messages stay the same (a complete exchange never changes)."""
-    done = getattr(e, "_done", None)
-    if done is not None and name in done:
-        return done[name]
-    if exchange_done(e):
-        if done is None:
-            done = {}
-            try:
-                e._done = done
-            except Exception:
-                return compute()
-        if "_has_reply" not in done:
-            done["_has_reply"] = bool(message_nodes(e)[1])
-        if not done["_has_reply"] and name != "facts_now":
-            done[name] = True   # (no reply in the exchange: nothing to judge)
-        else:
-            done[name] = compute()
-        return done[name]
-    reqs, reps = message_nodes(e)
-    if not reps:
-        # an exchange without a reply (the request Fandango is generating) has nothing to judge: every check that is memoized passes
-        return compute() if name == "facts_now" else True
-    key = tuple(id(n) for n in reqs + reps)
-    cache = getattr(e, "_memo", None)
-    if cache is None or cache[0] != key:
-        cache = (key, {})
-        try:
-            e._memo = cache
-        except Exception:
-            return compute()
-    if name not in cache[1]:
-        cache[1][name] = compute()
-    return cache[1][name]
+def rd_copied_ok(ex):
+    """RFC 1035 4.1.1: RD is copied from the query into the response (of a processed query)."""
+    got = checked(ex)
+    if got is None or got[0] is None or got[1] is None or got[0]["opcode"] != 0 or got[1]["rcode"] not in (0, 3):
+        return True
+    return (got[1]["flags"] >> 8) & 1 == (got[0]["flags"] >> 8) & 1
 
 
-def under(name, zone):
-    """name is zone or a name below it (lower-cased dotted names, the root is b"")."""
-    return zone == b"" or name == zone or name.endswith(b"." + zone)
+def padding_count(parsed):
+    return sum(1 for rr in opt_rrs(parsed) for code, _ in tlv_options(rr[4]) or [] if code == 12)
 
 
-def label_count(name):
-    return len([x for x in name.split(b".") if x])
+def padding_shown(ex):
+    """True once an earlier response of the session carried a Padding option (RFC 7830 4): the server then implements Padding."""
+    for prev in earlier_exchanges(ex):
+        _, resp = exchange_messages(prev)
+        parsed = read_message(resp) if resp else None
+        if parsed and padding_count(parsed):
+            return True
+    return False
 
 
-def wire_name(name):
-    """Uncompressed wire form of a dotted byte-string name."""
+def padding_response_ok(ex):
+    """RFC 7830 4: "Responders MUST pad DNS responses when the respective DNS query included the Padding option, unless doing so would
+    violate the maximum UDP payload size": the response to a query with exactly one Padding option is padded unless a minimal 4-octet
+    option would exceed max(512, the requestor's payload size). It holds once padding support was shown (padding_shown); before, every
+    reply is accepted. A request with two Padding options (RFC 7830 3, <ex_edns_padding_two>) is malformed and exempt."""
+    got = checked(ex)
+    if got is None or got[0] is None or got[1] is None or got[0]["opcode"] != 0 or padding_count(got[0]) != 1:
+        return True
+    limit = max([512] + [rr[2] for rr in opt_rrs(got[0])])
+    if padding_count(got[1]) or len(got[3]) + 4 > limit or not padding_shown(ex):
+        return True
+    return False
+
+
+def padding_once_ok(opt):
+    """RFC 7830 3: at most one Padding option per OPT RR."""
+    return sum(1 for code, _ in tlv_options(bytes(opt.children[-1])) or [] if code == 12) <= 1
+
+
+def nsid_ignored_ok(ex):
+    """RFC 5001 2.1: an NSID option with a payload in a query is ignored: an EDNS server answers it like any query."""
+    if not edns_shown(ex):
+        return True
+    if silent(ex):
+        return False
+    got = checked(ex)
+    return got is None or got[1] is None or got[1]["rcode"] != 1
+
+
+def zone_untouched(ex):
+    """No earlier exchange of the session was an UPDATE: the zones still hold the configured data."""
+    for prev in earlier_exchanges(ex):
+        req = exchange_messages(prev)[0]
+        if req is not None and len(req) > 2 and (req[2] >> 3) & 15 == 5:
+            return False
+    return True
+
+
+def case_lookup_ok(ex):
+    """RFC 1035 3.1, RFC 4343 3: names are matched without regard to case: a name the zones contain is found whatever its case."""
+    got = checked(ex)
+    if not is_plain_query(ex) or got is None or got[0] is None or got[1] is None or got[0]["opcode"] != 0 or len(got[0]["qd"]) != 1:
+        return True
+    qname = got[0]["qd"][0][0]
+    qtype, qclass = got[0]["qd"][0][1]
+    if qclass != 1 or dotted(qname) in DNS_MISSING_NAMES or dotted(qname) not in [n.lower() for n in DNS_NAMES] \
+            or not zone_untouched(ex):
+        return True
+    if qtype in (251, 252):
+        return True
+    if got[1]["rcode"] in (2, 5) or (got[1]["rcode"] == 3 and dotted(qname) not in DNS_DANGLING):
+        return False       # a case-sensitive lookup finds no name or zone: NXDOMAIN, REFUSED (no zone) or SERVFAIL for a name the zones hold
+    return qtype != 6 or dotted(qname) not in [z.lower() for z in DNS_ZONES] or got[1]["rcode"] != 0 \
+        or any(rr[1] == 6 for rr in got[1]["an"])
+
+
+def _embedded_name_at(rtype, rdata):
+    """Offset inside the RDATA where the domain name of a NAPTR (REPLACEMENT after three character-strings), IPSECKEY (gateway of
+    gateway type 3), TSIG (algorithm name), SRV (target), KX (exchanger) or DNAME RR begins; None where there is none."""
+    if rtype == 35:
+        i = 4
+        for _ in range(3):
+            if i >= len(rdata):
+                return None
+            i += 1 + rdata[i]
+        return i if i < len(rdata) else None
+    if rtype == 45:
+        return 3 if len(rdata) > 3 and rdata[1] == 3 else None
+    return {250: 0, 33: 6, 36: 2, 39: 0}.get(rtype) if len(rdata) > 0 else None
+
+
+def rdata_names_ok(ex):
+    """RFC 1035 3.1, RFC 2181 11: every domain name inside the RDATA of a received RR (after decompression) is a well-formed name of at
+    most 255 octets."""
+    pair = exchange_messages(ex)
+    if pair[1] is None:
+        return True
+    parsed = read_message(pair[1])
+    if parsed is None:
+        return True
+    for section in ("an", "ns", "ar"):
+        for name, rtype, _, _, rdata, off in parsed[section]:
+            spots = {2: (0,), 5: (0,), 12: (0,), 39: (0,), 7: (0,), 8: (0,), 9: (0,), 3: (0,), 4: (0,), 15: (2,), 33: (6,), 36: (2,),
+                     6: (0, None), 14: (0, None)}.get(rtype)
+            if rtype in (35, 45, 250):
+                at = _embedded_name_at(rtype, rdata)
+                if at is not None and read_name(pair[1], off + at)[0] is None:
+                    return False         # RFC 1035 3.1, RFC 2181 11: the REPLACEMENT / gateway / algorithm name is at most 255 octets
+                continue
+            if not spots or len(rdata) < 1:
+                continue
+            at = off
+            for spot in spots:
+                if spot is not None:
+                    at = off + spot
+                nm, nxt = read_name(pair[1], at)
+                if nm is None:
+                    return False
+                at = nxt
+    return True
+
+
+def uncompressed_rdata_ok(ex):
+    """RFC 3597 4, RFC 2782, RFC 2230 3.1, RFC 3403 4.1, RFC 6672 2.5, RFC 4025 2.5, RFC 8945 4.2: the domain name inside the RDATA of
+    every received RR of a type RFC 1035 does not define (SRV, NAPTR, KX, DNAME, IPSECKEY gateway, TSIG algorithm name) is a plain
+    label sequence: no compression pointer."""
+    pair = exchange_messages(ex)
+    parsed = read_message(pair[1]) if pair[1] else None
+    for section in (("an", "ns", "ar") if parsed else ()):
+        for name, rtype, _, _, rdata, off in parsed[section]:
+            if rtype not in (33, 35, 36, 39, 45, 250) or len(rdata) < 1:
+                continue
+            i = _embedded_name_at(rtype, rdata)
+            if i is None:
+                continue
+            while i < len(rdata) and rdata[i] and rdata[i] < 0xC0:
+                i += 1 + rdata[i]
+            if i >= len(rdata) or rdata[i]:
+                return False
+    return True
+
+
+ALIAS_TARGET_VIOLATIONS = ("<ex_update_ptr_alias>", "<ex_update_ns_alias>", "<ex_update_mx_alias>", "<ex_update_srv_target>", "<ex_update_cname_over_data>", "<ex_update_cname_two>")
+
+
+def target_alias_ok(ex):
+    """RFC 2181 10.3 (MX, NS), 10.2 (PTR), RFC 2782 (SRV, MUST NOT be an alias): the domain name in the RDATA of a PTR, NS, MX or SRV RR is no alias: no CNAME RR
+    has that name as its owner (checked against the CNAME owners of this message and the configured aliases DNS_ALIAS_NAMES: the grammar
+    adds aliases only at new random names, which no target it sends names). Skipped after the session sent an UPDATE that planted such a target itself."""
+    pair = exchange_messages(ex)
+    parsed = read_message(pair[1]) if pair[1] else None
+    if parsed is None:
+        return True
+    uses = [(rtype, rdata, off) for section in ("an", "ns", "ar") for _, rtype, _, _, rdata, off in parsed[section]
+            if rtype in (2, 12, 15, 33) and len(rdata) > 0]
+    if not uses or any(exchange_kind(prev) in ALIAS_TARGET_VIOLATIONS for prev in earlier_exchanges(ex)):
+        return True
+    aliases = {n.lower().encode("latin-1") for n in DNS_ALIAS_NAMES}
+    for section in ("an", "ns", "ar"):
+        aliases.update(rr[0] for rr in parsed[section] if rr[1] == 5)
+    for rtype, rdata, off in uses:
+        if rtype == 15 and len(rdata) < 3:
+            continue
+        name, _ = read_name(pair[1], off + {2: 0, 12: 0, 15: 2, 33: 6}[rtype])
+        if name is not None and name in aliases:
+            return False
+    return True
+
+
+def additional_aaaa_ok(ex):
+    """RFC 3596 3: additional section processing of NS, MX and SRV adds both A and AAAA records; checked for the hosts the test setup
+    gives an AAAA record (DNS_V6_HOSTS) whenever the response carries their A record in the additional section."""
+    got = checked(ex)
+    if got is None or got[1] is None or got[1]["tc"] or not is_plain_query(ex):
+        return True
+    have = {(rr[0], rr[1]) for rr in got[1]["ar"]}
+    return all((name, 28) in have for name, rtype in have if rtype == 1 and dotted(name) in DNS_V6_HOSTS)
+
+
+def wire_name(dotted):
+    """Uncompressed wire form of a dotted name (RFC 1035 3.1)."""
     out = b""
-    for label in name.split(b"."):
+    for label in dotted.strip(".").split("."):
         if label:
-            out += bytes([len(label)]) + label
+            out += bytes([len(label)]) + label.encode("latin-1")
     return out + b"\x00"
 
 
-def rdata_names(rp, r):
-    """The domain names inside the RDATA of an RR of a decoded reply."""
-    t, msg, o, n = r["type"], rp["msg"], r["rdoff"], r["rdlen"]
-    out = []
-    if n == 0:
-        return out
-    if t in (2, 3, 4, 5, 7, 8, 9, 12, 47):
-        d = decode_name(msg, o)
-        if d:
-            out.append(d[0])
-    elif t == 15 and n >= 3:
-        d = decode_name(msg, o + 2)
-        if d:
-            out.append(d[0])
-    elif t in (6, 14):
-        d = decode_name(msg, o)
-        if d:
-            out.append(d[0])
-            d2 = decode_name(msg, d[1])
-            if d2:
-                out.append(d2[0])
-    elif t == 46 and n >= 19:
-        d = decode_name(msg, o + 18)
-        if d:
-            out.append(d[0])
-    return out
-
-
-class Facts:
-    """What the replies of a session show about the server (the conditions of the requirements that depend on the implementation)."""
-
-    def __init__(self):
-        self.opt = False          # a reply carried an OPT: the responder implements EDNS (RFC 6891 7)
-        self.no_edns = False      # a plain OPT query was answered FORMERR without OPT: it does not
-        self.ra = False           # a reply had RA: the server offers recursion
-        self.signers = set()      # zones shown signed (the signer names of RRSIG RRs)
-        self.rrsig_seen = False   # an RRSIG RR was in a reply (a DS or DNSKEY RR alone, plain zone data, shows no security awareness)
-        self.dnskeys = {}         # owner -> {key tag: ((flags, protocol, algorithm, RDATA), ...)}: the tag does not identify one key (RFC 4034 B)
-        self.nsec_names = set()   # owner names and next domain names of the NSEC RRs of the replies
-        self.types = {}           # owner -> RR types of authoritative data the replies showed there (wildcard expansions excluded)
-        self.ds = {}              # owner -> {(key tag, algorithm, digest type, digest)}
-        self.sigkeys = set()      # (signer, key tag, algorithm) of the RRSIG RRs
-        self.nsec_pairs = set()   # (owner, next domain name) of the NSEC RRs
-        self.nsec_maps = {}       # NSEC owner -> {type bit maps (frozensets)}
-        self.datanames = set()    # owner names whose RRsets an RRSIG shows as not synthesized from a wildcard
-        self.sigcover = set()     # (owner, covered type) of the RRSIG RRs
-        self.nsec_owners = set()   # owners of the NSEC RRs of the replies (an NSEC exists only in a signed zone, also in a reply to a query without DO)
-        self.maxlen = 0           # the length of the longest reply of the session: the responder's own size limit is at least that
-        self.ds_signers = set()   # (owner, signer) of the RRSIG RRs over DS RRsets: the zone a DS lives in is its signer's
-        self.addresses = {}       # name -> {address type: number of RRs of the RRset} of complete authoritative answers
-        self.address_names = set()
-        self.aliases = set()      # owners of CNAME RRs
-        self.cuts = set()         # owners of the NS RRsets of referrals
-        self.apexes = set()       # owners of SOA RRs of authoritative replies
-        self.answered = set()       # names an authoritative NOERROR reply answered
-        self.absent = set()       # names an authoritative reply answered NXDOMAIN
-        self.nodata = {}          # name -> query types answered NODATA
-        self.targets = set()      # target names of NS and MX RRs
-        self.refused = set()      # names a non-authoritative REFUSED reply answered
-        self.names = []           # every name the replies mention, in order
-        self.nameset = set()
-
-    def copy(self):
-        f = Facts.__new__(Facts)
-        for k, v in self.__dict__.items():
-            if isinstance(v, (set, list)):
-                v = v.copy()
-            elif isinstance(v, dict):
-                v = {a: (b.copy() if isinstance(b, (set, list, dict)) else b) for a, b in v.items()}
-            f.__dict__[k] = v
-        return f
-
-    def note(self, name):
-        if name not in self.nameset and len(self.names) < 400:
-            self.nameset.add(name)
-            self.names.append(name)
-
-    def add(self, rq, rp):
-        if rp is None:
-            return
-        msg = rp["msg"]
-        aa = bool(rp["aa"]) and rp["opcode"] == 0
-        if opt_of(rp):
-            self.opt = True
-        self.maxlen = max(self.maxlen, rp["len"])
-        if rp["ra"]:
-            self.ra = True
-        authority = [r for r in rp["rrs"] if r["section"] == "ns"]
-        if rq is not None and rq["opcode"] == 0 and len(rq["questions"]) == 1 and rq["questions"][0][1] != 252:
-            qname, qtype, qclass = rq["questions"][0][:3]
-            if (opt_of(rq) and rp["rcode"] == 1 and not opt_of(rp) and qclass == 1 and qtype < 128
-                    and not any(((r["ttl"] >> 16) & 0xFF) != 0 for r in opt_of(rq))):
-                self.no_edns = True
-            if qclass == 1:
-                if rp["rcode"] == 5 and not rp["aa"]:
-                    self.refused.add(qname)
-                if aa and not rp["tc"]:
-                    if rp["rcode"] == 3 and rp["an"] == 0:
-                        self.absent.add(qname)
-                    elif rp["rcode"] == 0:
-                        if rp["an"] > 0:
-                            self.answered.add(qname)
-                        elif any(r["type"] == 6 for r in authority):
-                            self.answered.add(qname)
-                            self.nodata.setdefault(qname, set()).add(qtype)
-        acount = {}
-        for r in rp["rrs"]:
-            t = r["type"]
-            if t == 41:
-                continue
-            self.note(r["name"])
-            names = rdata_names(rp, r)
-            for n in names:
-                self.note(n)
-            o = r["rdoff"]
-            if t in (1, 28):
-                self.address_names.add(r["name"])
-                if aa and r["section"] == "an" and not rp["tc"]:
-                    acount[(r["name"], t)] = acount.get((r["name"], t), 0) + 1
-            elif t == 5:
-                self.aliases.add(r["name"])
-            elif t == 6:
-                if aa:
-                    self.apexes.add(r["name"])
-            elif t in (2, 15):
-                self.targets.update(names)
-            if t == 47:
-                self.nsec_owners.add(r["name"])
-                self.nsec_names.update(n for n in names if n is not None)
-                self.nsec_names.add(r["name"])
-                if names and names[0] is not None:
-                    self.nsec_pairs.add((r["name"], names[0]))
-                    end = o + r["rdlen"]
-                    after = uncompressed_name_end(msg, o, end)
-                    bitmap = type_bitmap(msg, after, end) if after is not None else None
-                    if bitmap is not None:
-                        self.nsec_maps.setdefault(r["name"], set()).add(frozenset(bitmap))
-                        if 2 in bitmap and 6 not in bitmap:
-                            self.cuts.add(r["name"])   # RFC 4035 2.3: an NSEC at a name with an NS RRset and no SOA shows a delegation
-            if t == 46 and r["rdlen"] >= 19:
-                self.rrsig_seen = True
-                if names and names[0] is not None:   # (the signer of a signed root zone is the root, b"")
-                    self.signers.add(names[0])
-                    self.sigkeys.add((names[0], struct.unpack(">H", msg[o + 16:o + 18])[0], msg[o + 2]))
-                    covered_type = struct.unpack(">H", msg[o:o + 2])[0]
-                    self.sigcover.add((r["name"], covered_type))
-                    if covered_type == 43:
-                        self.ds_signers.add((r["name"], names[0]))
-                    owner_labels = labels_of(r["name"])
-                    if owner_labels[:1] == [b"*"]:
-                        owner_labels = owner_labels[1:]
-                    if covered_type not in (46, 47) and msg[o + 3] == len(owner_labels):
-                        self.datanames.add(r["name"])
-            elif t == 48 and r["rdlen"] >= 4 and struct.unpack(">H", msg[o:o + 2])[0] & 0x0100:
-                # a DNSKEY with the Zone Key bit set holds a zone key and its owner is the name of a signed zone
-                # (RFC 4034 2.1.1, RFC 4035 2.1); a DNSKEY without that bit (e.g. a SIG(0) key) shows nothing
-                self.signers.add(r["name"])
-            if t == 48 and r["rdlen"] >= 4 and not rp["tc"]:
-                rdata = msg[o:o + r["rdlen"]]
-                flags, proto, alg = struct.unpack(">HBB", rdata[:4])
-                by_tag = self.dnskeys.setdefault(r["name"], {})
-                tag = key_tag(rdata)
-                if (flags, proto, alg, rdata) not in by_tag.get(tag, ()):
-                    by_tag[tag] = by_tag.get(tag, ()) + ((flags, proto, alg, rdata),)
-            elif t == 43 and r["rdlen"] >= 4 and not rp["tc"]:
-                tag, alg, dtype = struct.unpack(">HBB", msg[o:o + 4])
-                self.ds.setdefault(r["name"], set()).add((tag, alg, dtype, msg[o + 4:o + r["rdlen"]]))
-                self.cuts.add(r["name"])   # RFC 4035 2.4: a DS RRset appears only at the parent side of a zone cut
-        for key, n in acount.items():
-            by_type = self.addresses.setdefault(key[0], {})
-            by_type[key[1]] = max(by_type.get(key[1], 0), n)
-        if (not rp["aa"] and rp["rcode"] == 0 and rp["an"] == 0 and rp["opcode"] == 0
-                and not any(r["type"] == 6 for r in authority)):
-            for r in authority:
-                if r["type"] == 2:
-                    self.cuts.add(r["name"])
-        if rp["opcode"] == 0 and rp["rcode"] == 0 and not rp["tc"]:
-            referral = not rp["aa"] and rp["an"] == 0 and any(r["type"] == 2 for r in authority)
-            expanded = set()
-            for x in rrsigs_of(rp):
-                owner_labels = labels_of(x[1])
-                if x[4] < len(owner_labels) - (1 if owner_labels[:1] == [b"*"] else 0):
-                    expanded.add(x[1])
-            for r in rp["rrs"]:
-                if r["type"] != 41 and r["name"] not in expanded and (
-                        (aa and r["section"] in ("an", "ns")) or (referral and r["section"] == "ns")):
-                    self.types.setdefault(r["name"], set()).add(r["type"])
-
-
-def session_state(e):
-    """(pairs, Facts) of the exchanges before e in the session, built once per state node."""
-    chain = previous_states(e)
-    start = len(chain)
-    acc = ()
-    facts = None
-    for i, st in enumerate(chain):
-        c = getattr(st, "_hist", None)
-        if c is not None and c[0] == exchange_key(st.children[0]):
-            acc, facts, start = c[1], c[2], i
-            break
-    if facts is None:
-        facts = Facts()
-    for st in reversed(chain[:start]):
-        prev = st.children[0]
-        new = tuple((rq, rp) for rq, rp in pairs(prev) if rp is not None)
-        facts = facts.copy()
-        for rq, rp in new:
-            facts.add(rq, rp)
-        acc = acc + new
-        try:
-            st._hist = (exchange_key(prev), acc, facts)
-        except Exception:
-            pass
-    return acc, facts
-
-
-def facts_now(e):
-    """The facts of the session before e plus the replies of e itself."""
-    def compute():
-        f = session_state(e)[1].copy()
-        for rq, rp in pairs(e):
-            f.add(rq, rp)
-        return f
-    return memo(e, "facts_now", compute)
-
-
-def follow_name(e):
-    """Wire form of the QNAME of a dependent request: a name an earlier reply of the session named (owner names, targets of
-    CNAME / NS / MX / PTR / SOA records, next domain names); a name of the setup lists while no reply named any."""
-    hist, facts = session_state(e)
-    nodes = list(e.find_subtrees("<request_follow>"))
-    ident = int.from_bytes(bytes(nodes[0])[:2], "big") if nodes else 0   # the request's random ID: the same value whenever the constraint is evaluated
-    rng = random.Random(ident * 7919 + len(hist))
-    if facts.names and rng.random() < 0.9:
-        name = rng.choice(facts.names)
-    else:
-        name = rng.choice(NAMES_PRESENT + NAMES_ABSENT).lower().rstrip(".").encode("latin1")
-    if rng.random() < 0.3:
-        name = bytes(c ^ 0x20 if 65 <= (c & 0xDF) <= 90 and rng.random() < 0.5 else c for c in name)
-    return wire_name(name)
-
-
-# ============================================================================================================
-# 3. PARTY CLASS -- the driver builds Client and Server from this class when it exists (RFC 1035 4.2)
-# ============================================================================================================
-class ClientNetworkParty(NetworkParty):
-    """UDP: one datagram is one DNS message (the receive buffer is widened to the largest message).
-    TCP (RFC 1035 4.2.2, RFC 7766): every message is prefixed with its two-octet length; the stream is cut into
-    messages here, so the grammar sees exactly one DNS message per received message.  A server may close a TCP
-    connection at any time (RFC 7766 6.2.3, RFC 5936 2.3); the client then reconnects before its next message
-    (RFC 7766 6.2.4: queries are retried on a new connection)."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._stream = b""
-        self._closed = False
-        self._outstanding = 0    # requests sent minus messages of the server received (a pipelined pair has two outstanding)
-        self._reopen_lock = threading.Lock()   # the reconnect thread and send never close and open the connection at the same time
-        self.protocol_impl._buffer_size = 65535
-
-    def send(self, message, recipient):
-        data = message.to_bytes() if hasattr(message, "to_bytes") else bytes(message)
-        if TRANSPORT == "udp" and is_axfr_query(data):
-            # RFC 5936 4.2: AXFR sessions over UDP are not defined; the datagram is not transmitted
-            return
-        if TRANSPORT == "tcp":
-            with self._reopen_lock:
-                # a reset (BIND answers a message with QR set that way) ends the receive thread without telling the party: the connection is
-                # dead, as after a close, and the next message goes out on a new one (RFC 7766 6.2.4)
-                if self._closed or not getattr(self.protocol_impl, "_running", True):
-                    self.stop()
-                    self._stream = b""
-                    self._outstanding = 0
-                    self._closed = False
-                    self.start()
-            data = struct.pack(">H", len(data)) + data
-        # (counted before the datagram or segment leaves: the reply may be received before send returns)
-        self._outstanding += 1
-        try:
-            super().send(data, recipient)
-        except BaseException:
-            self._outstanding = max(0, self._outstanding - 1)
-            raise
-
-    def reconnect(self):
-        time.sleep(0.05)
-        with self._reopen_lock:
-            if not self._closed:
-                return   # (send opened the connection again meanwhile)
-            try:
-                self.stop()
-                self._stream = b""
-                self._closed = False
-                self.start()
-            except Exception:
-                self._closed = True
-
-    def receive(self, message, sender):
-        if message is None:
-            # the server closed the connection: nothing to parse; the party reconnects (a send on a failed
-            # reconnect tries again)
-            self._closed = True
-            if TRANSPORT == "tcp":
-                if self._outstanding > 0:
-                    # RFC 7766 6.2.4: the connection closed before every outstanding query was answered (one of two pipelined queries
-                    # included): the close is handed over as a message of the server (<conn_closed>); the client then sends the
-                    # unanswered query again, which reconnects (see send)
-                    self._outstanding = 0
-                    super().receive(CLOSE_MARK + END_MARK, None)
-                else:
-                    threading.Thread(target=self.reconnect, daemon=True).start()
-            return
-        if TRANSPORT != "tcp":
-            self._outstanding = max(0, self._outstanding - 1)
-            # RFC 2181 4.1: a UDP reply comes from the address the query went to; a datagram from another source is
-            # handed over as the message of an unexpected party, which Fandango reports as a violation
-            addr = self.protocol_impl.current_remote_addr
-            if addr is not None and (addr[0], addr[1]) != (self.ip, self.port):
-                super().receive(bytes(message) + END_MARK, "WrongSource")
-                return
-            super().receive(bytes(message) + END_MARK, sender)
-            return
-        self._stream += message
-        while len(self._stream) >= 2:
-            length = struct.unpack(">H", self._stream[:2])[0]
-            if len(self._stream) < 2 + length:
-                break
-            one = self._stream[2:2 + length]
-            self._stream = self._stream[2 + length:]
-            self._outstanding = max(0, self._outstanding - 1)
-            super().receive(one + END_MARK, sender)
-
-
-# ============================================================================================================
-# 4. STATES AND EXCHANGES
-# ============================================================================================================
-# DNS has no connection state of its own: after the transport is up every message pair is independent (RFC 1035
-# 4.2.1/4.2.2; RFC 7766 6.2.1 allows several queries on one TCP connection).  The one protocol state is "idle":
-# a client may send any request, the server replies, and the state is idle again.
-<start> ::= <state_idle>
-
-# RFC 1035 4.2: a session is a sequence of exchanges; every exchange leads back to the state it started in
-# TODO: RFC 7766 6.2.2 (limits on concurrent connections), nearest <state_idle>: needs a second connection at the same time
-# TODO: RFC 7766 6.2.3 (idle timeouts), nearest <state_idle>: needs the time between messages, which only timers measure
-# TODO: RFC 7766 9 / RFC 7413 (TCP Fast Open), nearest <state_idle>: a TCP option of a specification the manifest leaves out
-# TODO: RFC 1034 4.3.5 / RFC 1982 (zone refresh, serial arithmetic, expiry), nearest <state_idle>: a secondary server's timed exchange with its primary (third party)
-# TODO: RFC 1034 5.3 / RFC 2308 5-7 / RFC 4035 4-5 (resolver algorithm, caching, validation), nearest <state_idle>: the implementation's exchange with third-party servers
-<state_idle> ::= <exchange> <state_idle>?
-
-# every request kind has an exchange of its own; the reply is the shared <response> (any RCODE, errors included)
-<exchange> ::= (<exchange_query> | <exchange_query_edns> | <exchange_query_other> | <exchange_iquery> | <exchange_status> |
-              <exchange_qdcount_zero> | <exchange_bad_version> | <exchange_two_opt> | <exchange_opt_owner> | <exchange_qdcount_many> |
-              <exchange_pipelined> | <exchange_pipelined_same_id> | <exchange_z_set> | <exchange_axfr> |
-              <exchange_axfr_z_set> | <exchange_axfr_qr_set> | <exchange_axfr_opcode> | <exchange_axfr_rcode> | <exchange_axfr_qdcount_zero> |
-              <exchange_axfr_qdcount_two> | <exchange_axfr_ancount> | <exchange_axfr_nscount> | <exchange_axfr_arcount> | <exchange_follow>)
-
-# RFC 1035 4.1.1 QUERY (opcode 0), RFC 1035 3.2.2 TYPE, 3.2.4 CLASS, RFC 4343 case
-<exchange_query> ::= <Client:request_query> <answer>
-# RFC 6891 6.1 an OPT pseudo-RR (EDNS(0)) in the additional section of a query, DO bit RFC 3225 3
-<exchange_query_edns> ::= <Client:request_query_edns> <answer>
-# RFC 1035 3.2.4 / 4.1.1: a question of a class other than IN (CS, CH, HS, *, unassigned).  RFC 1034 / RFC 1035 oblige no server to answer
-# such a query (it may refuse by RCODE Refused, but the specification does not require any reply: BIND stays silent on some of them), so
-# the silence is accepted with a timer.  The timer starts before the request, runs SILENCE_SECONDS and is cancelled by the reply.
-<exchange_query_other> ::= <TimerControl:query_other_start> (<Client:request_query_other> | <Client:request_query_other_edns>) <query_other_reply>
-<query_other_reply> ::= <query_other_reply_end> | <Server:conn_closed> <TimerControl:query_other_cancel> <TimerControl:query_other_start> <Client:request_retry_query_other> <query_other_reply_end>
-<query_other_reply_end> ::= <Server:response> <TimerControl:query_other_cancel> | <TimerEvent:query_other_expired> <Server:response>? | <Server:conn_closed> <TimerControl:query_other_cancel>
-# RFC 3425 3: inverse queries are obsolete; servers SHOULD answer Not Implemented (RFC 1035 4.1.1 IQUERY)
-<exchange_iquery> ::= <TimerControl:iquery_start> <Client:request_iquery> <iquery_reply>
-<iquery_reply> ::= <iquery_reply_end> | <Server:conn_closed> <TimerControl:iquery_cancel> <TimerControl:iquery_start> <Client:request_retry_iquery> <iquery_reply_end>
-<iquery_reply_end> ::= <Server:response> <TimerControl:iquery_cancel> | <TimerEvent:iquery_expired> <Server:response>? | <Server:conn_closed> <TimerControl:iquery_cancel>
-# RFC 1035 4.1.1 STATUS (opcode 2): a server status request; the spec defines no reply
-<exchange_status> ::= <TimerControl:status_start> <Client:request_status> <status_reply>
-<status_reply> ::= <status_reply_end> | <Server:conn_closed> <TimerControl:status_cancel> <TimerControl:status_start> <Client:request_retry_status> <status_reply_end>
-<status_reply_end> ::= <Server:response> <TimerControl:status_cancel> | <TimerEvent:status_expired> <Server:response>? | <Server:conn_closed> <TimerControl:status_cancel>
-# RFC 9619 4: QDCOUNT = 0 with OPCODE 0 is not malformed per se; the reply is not constrained
-<exchange_qdcount_zero> ::= <TimerControl:qdcount_zero_start> <Client:request_qdcount_zero> <qdcount_zero_reply>
-<qdcount_zero_reply> ::= <qdcount_zero_reply_end> | <Server:conn_closed> <TimerControl:qdcount_zero_cancel> <TimerControl:qdcount_zero_start> <Client:request_retry_qdcount_zero> <qdcount_zero_reply_end>
-<qdcount_zero_reply_end> ::= <Server:response> <TimerControl:qdcount_zero_cancel> | <TimerEvent:qdcount_zero_expired> <Server:response>? | <Server:conn_closed> <TimerControl:qdcount_zero_cancel>
-# RFC 9619 4: OPCODE 0 with QDCOUNT > 1 "MUST be treated as an incorrectly formatted message"; the response's RCODE "MUST be set to 1 (FORMERR)"
-# The specification obliges no server to answer (it defines the RCODE of a response that is sent), so the silence is accepted with a timer like that of QDCOUNT 0.
-<exchange_qdcount_many> ::= <TimerControl:qdcount_many_start> <Client:request_qdcount_many> <qdcount_many_reply>
-<qdcount_many_reply> ::= <qdcount_many_reply_end> | <Server:conn_closed> <TimerControl:qdcount_many_cancel> <TimerControl:qdcount_many_start> <Client:request_retry_qdcount_many> <qdcount_many_reply_end>
-<qdcount_many_reply_end> ::= <Server:response> <TimerControl:qdcount_many_cancel> | <TimerEvent:qdcount_many_expired> <Server:response>? | <Server:conn_closed> <TimerControl:qdcount_many_cancel>
-# RFC 6891 6.1.1: "If a query message with more than one OPT RR is received, a FORMERR (RCODE=1) MUST be returned"; RFC 6891 7: a responder
-# without EDNS support also answers FORMERR to any OPT, so no property needs to be shown first: `formerr_reply`
-<exchange_two_opt> ::= <Client:request_two_opt> <answer>
-# RFC 6891 6.1.2: the NAME of an OPT RR "MUST be 0 (root domain)"; the specification defines no reaction to another name, so every reply is accepted
-<exchange_opt_owner> ::= <Client:request_opt_owner> <answer>
-# TODO: RFC 9619 4 / RFC 6891 6.1.1 requests with more than two questions or more than two OPT RRs, nearest <exchange_qdcount_many> / <exchange_two_opt>: the same rule, the same FORMERR
-# RFC 1035 4.1.1: Z "Must be zero in all queries"; the specification defines no reaction to a query that sets it, so every reply is accepted
-<exchange_z_set> ::= <Client:request_z_set> <answer>
-# RFC 6891 6.1.3: an unimplemented EDNS VERSION MUST be answered with BADVERS
-<exchange_bad_version> ::= <Client:request_bad_version> <answer>
-
-# A reply that arrives after the timer expired (Fandango processes a message only after it has generated and sent the next planned message: a slow
-# request is sent late, and the expiry that came first is parsed after it) is accepted behind the expiry: `<TimerEvent:x_expired> <Server:response>?`
-# Timers: only for requests whose reply the specification does not require (IQUERY: SHOULD answer NOTIMP, RFC 3425 3;
-# STATUS and QDCOUNT = 0: no reply is defined).  Each timer has its own id and runs SILENCE_SECONDS.
-<iquery_start> ::= <timer_start>
-<iquery_cancel> ::= <timer_cancel>
-<iquery_expired> ::= <timer_expired>
-<status_start> ::= <timer_start>
-<status_cancel> ::= <timer_cancel>
-<status_expired> ::= <timer_expired>
-<query_other_start> ::= <timer_start>
-<query_other_cancel> ::= <timer_cancel>
-<query_other_expired> ::= <timer_expired>
-<qdcount_many_start> ::= <timer_start>
-<qdcount_many_cancel> ::= <timer_cancel>
-<qdcount_many_expired> ::= <timer_expired>
-<qdcount_zero_start> ::= <timer_start>
-<qdcount_zero_cancel> ::= <timer_cancel>
-<qdcount_zero_expired> ::= <timer_expired>
-where forall <t> in <iquery_start>: str(<t>..<timer_id>) == "1" and str(<t>..<timer_timeout>) == str(SILENCE_SECONDS)
-where forall <t> in <iquery_cancel>: str(<t>..<timer_id>) == "1"
-where forall <t> in <iquery_expired>: str(<t>..<timer_id>) == "1"
-where forall <t> in <status_start>: str(<t>..<timer_id>) == "2" and str(<t>..<timer_timeout>) == str(SILENCE_SECONDS)
-where forall <t> in <status_cancel>: str(<t>..<timer_id>) == "2"
-where forall <t> in <status_expired>: str(<t>..<timer_id>) == "2"
-where forall <t> in <query_other_start>: str(<t>..<timer_id>) == "5" and str(<t>..<timer_timeout>) == str(AXFR_SECONDS)
-where forall <t> in <query_other_cancel>: str(<t>..<timer_id>) == "5"
-where forall <t> in <query_other_expired>: str(<t>..<timer_id>) == "5"
-where forall <t> in <qdcount_many_start>: str(<t>..<timer_id>) == "6" and str(<t>..<timer_timeout>) == str(SILENCE_SECONDS)
-where forall <t> in <qdcount_many_cancel>: str(<t>..<timer_id>) == "6"
-where forall <t> in <qdcount_many_expired>: str(<t>..<timer_id>) == "6"
-where forall <t> in <qdcount_zero_start>: str(<t>..<timer_id>) == "3" and str(<t>..<timer_timeout>) == str(SILENCE_SECONDS)
-where forall <t> in <qdcount_zero_cancel>: str(<t>..<timer_id>) == "3"
-where forall <t> in <qdcount_zero_expired>: str(<t>..<timer_id>) == "3"
-
-# RFC 1034 3.7 / RFC 1035 3.3: a name an earlier reply of the session named (an owner name, a CNAME / NS / MX / PTR target, an SOA
-# name, a next domain name) is queried next; the QNAME is the name of the first request's question taken from those replies
-# (follow_name; the setup lists when no reply named anything yet)
-<exchange_follow> ::= <Client:request_follow> <answer>
-
-# RFC 7766 6.2.4: "DNS clients SHOULD retry unanswered queries if the connection closes before receiving all outstanding responses" (the server may
-# close the connection at any time).  The party class hands the close of the TCP connection over, while a request is unanswered, as the message
-# <conn_closed> of the server; the client then sends the unanswered request again (on a new connection, which the party class opens): the retry is
-# the request of the exchange once more (`where` equality below); a second close ends the exchange (no specific retry algorithm is specified).
-# The retry of the exchanges with a timer (IQUERY, STATUS, QDCOUNT 0, other classes, AXFR) runs the same timer again.
-<answer> ::= <Server:response> | <Server:conn_closed> <Client:request_retry> <answer_end>
-<answer_end> ::= <Server:response> | <Server:conn_closed>
-<conn_closed> ::= <close_mark> <message_end>
-<close_mark> ::= b'\xfe\xfe\xfe\xfe'
-<request_retry> ::= <request_query> | <request_query_edns> | <request_bad_version> | <request_two_opt> | <request_opt_owner> | <request_z_set>
-<request_retry_second> ::= <request_query_second>
-# the exchanges with a timer (their reply is not required) send the unanswered request again with the same timer
-<request_retry_iquery> ::= <request_iquery>
-<request_retry_status> ::= <request_status>
-<request_retry_qdcount_zero> ::= <request_qdcount_zero>
-<request_retry_qdcount_many> ::= <request_qdcount_many>
-<request_retry_query_other> ::= <request_query_other> | <request_query_other_edns>
-<request_retry_axfr> ::= <request_axfr> | <request_axfr_edns> | <request_axfr_z_set>
-<request_retry_axfr_other> ::= <request_axfr_qr_set> | <request_axfr_rcode> | <request_axfr_ancount> | <request_axfr_nscount> | <request_axfr_arcount> | <request_axfr_opcode> | <request_axfr_qdcount_zero> | <request_axfr_qdcount_two>
-
-# RFC 7766 6.2.1.1: two queries sent back to back on one TCP connection, the replies in either order (RFC 7766 7)
-# TODO: RFC 7766 6.2.1.1 more than two outstanding queries, nearest <exchange_pipelined>: two cover reordering; more add no new rule
-<exchange_pipelined> ::= <Client:request_query> <Client:request_query_second> <pipelined_replies>
-# the replies in either order; the connection may close at any point (RFC 7766 6.2.4): before any reply (both queries are sent again), after one reply
-# (the unanswered query is sent again), or before the second query was sent (that one is sent on the new connection, its reply comes, then the first is sent again)
-<pipelined_replies> ::= <Server:response> <Server:response> | <Server:response> <Server:conn_closed> <Client:request_retry> <answer_end> | <Server:conn_closed> <pipelined_closed>
-<pipelined_closed> ::= <Server:response> <Client:request_retry> <answer_end> | <Client:request_retry> <Client:request_retry_second> <pipelined_end> | <Server:conn_closed>
-<pipelined_end> ::= <Server:response> <Server:response> | <Server:response> <Server:conn_closed> | <Server:conn_closed>
-# RFC 7766 6.2.1: "clients MUST NOT reuse the DNS Message ID of an in-flight query on that connection": the same two queries, but the second one reuses the
-# ID of the outstanding first query.  The specification defines no reaction to the reuse (a server may answer both, one or close the connection), so every
-# reply (the replies of <pipelined_replies>) is accepted, and the session goes on in <state_idle>.  Replies of one ID are told apart by their question.
-<exchange_pipelined_same_id> ::= <Client:request_query> <Client:request_query_second_same_id> <pipelined_replies>
-# RFC 5936 2: zone transfer, over TCP only (RFC 5936 4.2); the reply is a series of messages
-<exchange_axfr> ::= <TimerControl:axfr_start> (<Client:request_axfr> | <Client:request_axfr_edns>) <axfr_answer>
-# RFC 5936 2.3: the server may close the connection without a response; over UDP the exchange always ends this way
-# because the party class does not transmit an AXFR query over UDP (RFC 5936 4.2: AXFR sessions over UDP are not defined)
-<axfr_answer> ::= <axfr_reply> | <Server:conn_closed> <TimerControl:axfr_cancel> <TimerControl:axfr_start> <Client:request_retry_axfr> <axfr_reply>
-<axfr_reply> ::= <Server:response_axfr_whole> <TimerControl:axfr_cancel> | <Server:response_axfr_first> <axfr_rest> | <Server:response_axfr_error> <TimerControl:axfr_cancel> | <TimerEvent:axfr_expired> | <Server:conn_closed> <TimerControl:axfr_cancel>
-# RFC 5936 2.2 / 2.3: after the first message more messages follow, the last one or an error message ends the transfer, or the
-# connection is closed at any point (no message follows: the timer expires)
-<axfr_rest> ::= <Server:response_axfr_next> <axfr_rest> | <Server:response_axfr_last> <TimerControl:axfr_cancel> | <Server:response_axfr_error> <TimerControl:axfr_cancel> | <TimerEvent:axfr_expired>
-# RFC 5936 2.1.1: the AXFR queries that break one MUST of the header values, each in an exchange of its own.  The session goes on in <state_idle>.
-# Only Z has a reaction the specification defines (the server MUST ignore it: the transfer follows, <axfr_answer>).  For QR, OPCODE, RCODE, the counts and an ARCOUNT without
-# RR it defines none, so every reply is accepted (<axfr_other_answer>): the transfer of a server that ignores the violation (one message or several), a refusal such as
-# NOTIMP or FORMERR with or without the question, any other message, silence or the close.
-# Z "mbz": the client MUST set the bit to 0 (the server MUST ignore it)
-<exchange_axfr_z_set> ::= <TimerControl:axfr_start> <Client:request_axfr_z_set> <axfr_answer>
-# QR "MUST be 0": the query with QR = 1 (a response, which a server does not answer)
-<exchange_axfr_qr_set> ::= <TimerControl:axfr_start> <Client:request_axfr_qr_set> <axfr_other_answer>
-# RCODE "MUST be 0"
-<exchange_axfr_rcode> ::= <TimerControl:axfr_start> <Client:request_axfr_rcode> <axfr_other_answer>
-# ANCOUNT "MUST be 0" (one answer RR) and NSCOUNT "MUST be 0" (one authority RR)
-<exchange_axfr_ancount> ::= <TimerControl:axfr_start> <Client:request_axfr_ancount> <axfr_other_answer>
-<exchange_axfr_nscount> ::= <TimerControl:axfr_start> <Client:request_axfr_nscount> <axfr_other_answer>
-# ARCOUNT "MUST" be "the number of resource records it places into the Additional section": ARCOUNT 1 without an RR
-<exchange_axfr_arcount> ::= <TimerControl:axfr_start> <Client:request_axfr_arcount> <axfr_other_answer>
-# OPCODE "MUST be 0": the AXFR question in an IQUERY or a STATUS message
-<exchange_axfr_opcode> ::= <TimerControl:axfr_start> <Client:request_axfr_opcode> <axfr_other_answer>
-# QDCOUNT "MUST be 1": no question, or two questions (RFC 9619 4: OPCODE 0 and QDCOUNT > 1 is answered with FORMERR if answered)
-<exchange_axfr_qdcount_zero> ::= <TimerControl:axfr_start> <Client:request_axfr_qdcount_zero> <axfr_other_answer>
-<exchange_axfr_qdcount_two> ::= <TimerControl:axfr_start> <Client:request_axfr_qdcount_two> <axfr_other_answer>
-<axfr_other_answer> ::= <axfr_other_reply> | <Server:conn_closed> <TimerControl:axfr_cancel> <TimerControl:axfr_start> <Client:request_retry_axfr_other> <axfr_other_reply>
-<axfr_other_reply> ::= <Server:response> <axfr_other_more> | <TimerEvent:axfr_expired> <Server:response>? | <Server:conn_closed> <TimerControl:axfr_cancel>
-# a server that ignores the violation sends the transfer, which may be several messages (RFC 5936 2.2): any message may follow until the timer is cancelled
-<axfr_other_more> ::= <TimerControl:axfr_cancel> | <Server:response> <axfr_other_more> | <Server:conn_closed> <TimerControl:axfr_cancel>
-<axfr_start> ::= <timer_start>
-<axfr_cancel> ::= <timer_cancel>
-<axfr_expired> ::= <timer_expired>
-where forall <t> in <axfr_start>: str(<t>..<timer_id>) == "4" and str(<t>..<timer_timeout>) == str(AXFR_START_SECONDS)
-where forall <t> in <axfr_cancel>: str(<t>..<timer_id>) == "4"
-where forall <t> in <axfr_expired>: str(<t>..<timer_id>) == "4"
-
-
-# ============================================================================================================
-# 5. REQUESTS -- RFC 1035 4.1: header (4.1.1), question (4.1.2); counts and flags come from the shared fields below
-# ============================================================================================================
-# the header of every query: QR=0, AA/TC/RA/Z=0 (valid in responses only; Z "must be zero in all queries")
-<req_flags_query> ::= <flags_hi_query> <flags_lo_request>
-
-# RFC 1035 4.1.1: the query that breaks the MUST of Z = 0 (the one bit of Z that RFC 4035 leaves: AD and CD are defined, RFC 4035 3.1.6 / 3.2.2), see <exchange_z_set>
-<request_z_set> ::= <h_id> <flags_hi_query> <flags_lo_z_set> <qdcount_one> <count_zero> <count_zero> <count_zero> <question_in>
-# RFC 1035 4.1.1: standard query with one question
-<request_query> ::= <h_id> <req_flags_query> <qdcount_one> <count_zero> <count_zero> <count_zero> <question_in>
-# the same with a class other than IN (answered or not: see <exchange_query_other>)
-<request_query_other> ::= <h_id> <req_flags_query> <qdcount_one> <count_zero> <count_zero> <count_zero> <question_other>
-<request_query_other_edns> ::= <h_id> <req_flags_query> <qdcount_one> <count_zero> <count_zero> <arcount_one> <question_other> <rr_opt_request>
-# the dependent request: the same header and a question whose QNAME is taken from the earlier replies of the session
-<request_follow> ::= <h_id> <req_flags_query> <qdcount_one> <count_zero> <count_zero> <count_zero> <question_follow>
-<question_follow> ::= <qname_follow> <qtype_sent> <qclass_in>
-<qname_follow> ::= <name>
-# RFC 6891 6.1.1: the same plus one OPT RR (the only RR a query carries in the additional section)
-<request_query_edns> ::= <h_id> <req_flags_query> <qdcount_one> <count_zero> <count_zero> <arcount_one> <question_in> <rr_opt_request>
-# RFC 7766 6.2.1: the second pipelined query must not reuse the ID of the outstanding first one (ID + 1)
-<request_query_second> ::= <h_id_second> <req_flags_query> <qdcount_one> <count_zero> <count_zero> <count_zero> <question_in>
-<h_id_second> ::= rb'[\x00-\xff]{2}'
-# RFC 7766 6.2.1: the breaking query: the second one with the ID of the first (equality below)
-<request_query_second_same_id> ::= <h_id_same> <req_flags_query> <qdcount_one> <count_zero> <count_zero> <count_zero> <question_in>
-<h_id_same> ::= rb'[\x00-\xff]{2}'
-# RFC 5936 2.1: AXFR query: ID, QR=0, OPCODE=0, AA..CD "n/a" (RD recommended zero), Z=0, RCODE=0, QDCOUNT=1, ANCOUNT=0,
-# NSCOUNT=0, ARCOUNT=0 (no OPT/TSIG), question = zone name, AXFR, class
-# TODO: RFC 5936 2.1.5 / 2.2.5 TSIG and SIG(0) in AXFR queries, nearest <request_axfr_edns>: transaction security is the extension (RFC 8945) the manifest leaves out; RFC 5936 2.1.1 ARCOUNT 2 likewise
-# TODO: RFC 5936 4.1.1 concurrent AXFR sessions on one connection, nearest <exchange_axfr>: needs interleaved replies of two transfers; sequential sessions are modeled by <state_idle>
-<request_axfr> ::= <h_id> <flags_hi_axfr_query> <flags_lo_axfr_query> <qdcount_one> <count_zero> <count_zero> <count_zero> <question_axfr>
-# RFC 5936 2.1.5: the client MAY include one OPT RR (ARCOUNT 1)
-<request_axfr_edns> ::= <h_id> <flags_hi_axfr_query> <flags_lo_axfr_query> <qdcount_one> <count_zero> <count_zero> <arcount_one> <question_axfr> <rr_opt_request>
-# RFC 5936 2.1.1: AA, TC, RD, RA, AD and CD are "n/a" in the query (the client RECOMMENDED to send zero, the server ignores them); Z is zero
-<flags_hi_axfr_query> ::= rb'[\x00-\x07]'
-<flags_lo_axfr_query> ::= rb'[\x00\x10\x20\x30\x80\x90\xa0\xb0]'
-<question_axfr> ::= <qname_zone> <type_axfr> <qclass_axfr>
-# RFC 5936 2.1.1: the AXFR queries that break one MUST of the header (see <exchange_axfr_z_set>); the other fields are those of <request_axfr>
-<request_axfr_z_set> ::= <h_id> <flags_hi_axfr_query> <flags_lo_z_set> <qdcount_one> <count_zero> <count_zero> <count_zero> <question_axfr>
-<request_axfr_qr_set> ::= <h_id> <flags_hi_axfr_qr> <flags_lo_axfr_query> <qdcount_one> <count_zero> <count_zero> <count_zero> <question_axfr>
-<request_axfr_rcode> ::= <h_id> <flags_hi_axfr_query> <flags_lo_error> <qdcount_one> <count_zero> <count_zero> <count_zero> <question_axfr>
-<request_axfr_ancount> ::= <h_id> <flags_hi_axfr_query> <flags_lo_axfr_query> <qdcount_one> <count_one> <count_zero> <count_zero> <question_axfr> <rr_iquery>
-<request_axfr_nscount> ::= <h_id> <flags_hi_axfr_query> <flags_lo_axfr_query> <qdcount_one> <count_zero> <count_one> <count_zero> <question_axfr> <rr_iquery>
-<request_axfr_arcount> ::= <h_id> <flags_hi_axfr_query> <flags_lo_axfr_query> <qdcount_one> <count_zero> <count_zero> <arcount_one> <question_axfr>
-<request_axfr_opcode> ::= <h_id> <flags_hi_axfr_opcode> <flags_lo_axfr_query> <qdcount_one> <count_zero> <count_zero> <count_zero> <question_axfr>
-<request_axfr_qdcount_zero> ::= <h_id> <flags_hi_axfr_query> <flags_lo_axfr_query> <count_zero> <count_zero> <count_zero> <count_zero>
-<request_axfr_qdcount_two> ::= <h_id> <flags_hi_axfr_query> <flags_lo_axfr_query> <count_two> <count_zero> <count_zero> <count_zero> <question_axfr> <question_axfr>
-# QR = 1 (the other bits of the octet as in <flags_hi_axfr_query>); OPCODE IQUERY or STATUS (the shared <flags_hi_iquery>, <flags_hi_status>)
-# TODO: RFC 1035 4.1.1 reserved OPCODEs 3-15 in the AXFR query, nearest <flags_hi_axfr_opcode>: no message is defined for them (4 NOTIFY and 5 UPDATE belong to extensions the manifest leaves out)
-<flags_hi_axfr_qr> ::= rb'[\x80-\x87]'
-<flags_hi_axfr_opcode> ::= <flags_hi_iquery> | <flags_hi_status>
-# RFC 5936 2.1.2: the class of the zone requested
-<qclass_axfr> ::= <qclass_sent>
-# the zone name: one of the zones of the setup, or a name that is no zone (REFUSED / NOTAUTH expected)
-<qname_zone> ::= <name> := wire(<zone_text>)
-<zone_text> ::= (<text_label> '.')+ := pick_zone()
-# RFC 3425 3 / RFC 1035 4.1.1: IQUERY carries no question and (RFC 1035 6.4) one answer RR
-<request_iquery> ::= <h_id> <flags_hi_iquery> <flags_lo_request> <count_zero> <count_one> <count_zero> <count_zero> <rr_iquery>
-# RFC 1035 4.1.1: STATUS carries no question
-<request_status> ::= <h_id> <flags_hi_status> <flags_lo_request> <count_zero> <count_zero> <count_zero> <count_zero>
-# RFC 9619 4: QDCOUNT = 0 (OPCODE 0)
-<request_qdcount_zero> ::= <h_id> <req_flags_query> <count_zero> <count_zero> <count_zero> <count_zero>
-# RFC 6891 6.1.3: OPT with a VERSION other than 0
-<request_bad_version> ::= <h_id> <req_flags_query> <qdcount_one> <count_zero> <count_zero> <arcount_one> <question_in> <rr_opt_bad_version>
-
-# the requests that break a MUST of the sender, each in an exchange of its own: QDCOUNT 2 with two questions, two OPT RRs (ARCOUNT 2), an OPT RR whose
-# owner is not the root
-<request_qdcount_many> ::= <h_id> <req_flags_query> <count_two> <count_zero> <count_zero> <count_zero> <question_in> <question_in>
-<request_two_opt> ::= <h_id> <req_flags_query> <qdcount_one> <count_zero> <count_zero> <count_two> <question_in> <rr_opt_request> <rr_opt_request>
-# TODO: RFC 6891 6.1.2 a non-root OPT owner combined with DO, a VERSION other than 0, an extended RCODE or options, nearest <rr_opt_owner>: the NAME is the one field that breaks the MUST;
-# the specification defines no reaction, and the other fields keep their reply rules (a DO bit or a VERSION the server may or may not honour would make them depend on how it reads the RR)
-<request_opt_owner> ::= <h_id> <req_flags_query> <qdcount_one> <count_zero> <count_zero> <arcount_one> <question_in> <rr_opt_owner>
-<rr_opt_owner> ::= <opt_owner> <type_opt> <opt_udp_size_sent> <opt_ext_rcode_zero> <opt_version_zero> <opt_flags_do_clear> <opt_rdata_request>
-<opt_owner> ::= <label> <root>
-# RFC 6891 6.1.2: the OPT RR of a request: root owner name, TYPE 41, CLASS = requestor's UDP payload size, TTL =
-# extended RCODE (0 in requests), VERSION 0, DO, Z (zero), RDATA = options
-<rr_opt_request> ::= <root> <type_opt> <opt_udp_size_sent> <opt_ext_rcode_sent> <opt_version_zero> <opt_flags_sent> <opt_rdata_request>
-<rr_opt_bad_version> ::= <root> <type_opt> <opt_udp_size_sent> <opt_ext_rcode_sent> <opt_version_other> <opt_flags_sent> <opt_rdata_request>
-# the RR of the answer section of an IQUERY (RFC 1035 6.4.1: the answer holds the RR whose owner is sought; any type, an MX RR is the example).
-# QDCOUNT is 0, so the owner name is the first name of the message (offset 12) and the names inside the RDATA of the other types are
-# compression pointers to it (RFC 1035 4.1.4: a pointer alone, or labels ending in a pointer); RDLENGTH is part of each alternative
-# (the IQUERY timer starts before the request is generated, so no length equality is solved).  The TTL is a 31-bit value (RFC 2181 8).
-# TODO: RFC 1035 4.1.4 pointers to other offsets and names with more labels before the pointer, nearest <rr_iquery>: the offset of a
-# suffix depends on the length of the owner name, which needs a length equality (see above); other RR types of RFC 1035 3.3 with a name in the RDATA
-<rr_iquery> ::= <rr_a_request> | <rr_ns_iquery> | <rr_cname_iquery> | <rr_ptr_iquery> | <rr_mx_iquery>
-<rr_a_request> ::= <qname> <type_a> <class_in> <ttl_sent> <rdlength_four> <rdata_a>
-<rr_ns_iquery> ::= <qname> <type_ns> <class_in> <ttl_sent> b'\x00\x02' <pointer_to_owner>
-<rr_ptr_iquery> ::= <qname> <type_ptr> <class_in> <ttl_sent> b'\x00\x02' <pointer_to_owner>
-<rr_cname_iquery> ::= <qname> <type_cname> <class_in> <ttl_sent> b'\x00\x06' <label_three> <pointer_to_owner>
-<rr_mx_iquery> ::= <qname> <type_mx> <class_in> <ttl_sent> b'\x00\x08' <mx_preference> <label_three> <pointer_to_owner>
-<pointer_to_owner> ::= b'\xc0\x0c'
-<label_three> ::= b'\x03' rb'[\x00-\xff]{3}'
-<ttl_sent> ::= <ttl_msb_clear>
-# RDLENGTH of an A record (RFC 1035 3.4.1: four octets)
-<rdlength_four> ::= b'\x00\x04'
-
-# ============================================================================================================
-# 6. REPLIES -- RFC 1035 4.1: a response has the same five sections; the counts of the header drive the sections
-# ============================================================================================================
-<response> ::= <h_id> <flags_hi_response> <flags_lo> <qdcount> <ancount> <nscount> <arcount> <question>{byte_to_int(<qdcount>)} <rr>{byte_to_int(<ancount>)} <rr>{byte_to_int(<nscount>)} <rr>{byte_to_int(<arcount>)} <message_end>
-# the literal marker the party class appends to every received message
-<message_end> ::= b'\xfe\xed\xfe\xed'
-
-# RFC 5936 2.2 / 2.2.1: every message of a successful AXFR response: QR=1, OPCODE=0, AA=1, TC=0, RCODE=0; the first
-# message begins with the zone SOA and has the question of the query; the last concludes with the same SOA;
-# intermediate messages contain no SOA; NSCOUNT=0
-<response_axfr_whole> ::= <h_id> <flags_hi_axfr> <flags_lo_axfr> <qdcount_one> <ancount> <nscount_zero> <arcount> <question>{byte_to_int(<qdcount_one>)} <rr_soa> <rr_not_soa>{byte_to_int(<ancount>) - 2} <rr_soa> <rr_ar_axfr>{byte_to_int(<arcount>)} <message_end>
-<response_axfr_first> ::= <h_id> <flags_hi_axfr> <flags_lo_axfr> <qdcount_one> <ancount> <nscount_zero> <arcount> <question>{byte_to_int(<qdcount_one>)} <rr_soa> <rr_not_soa>{byte_to_int(<ancount>) - 1} <rr_ar_axfr>{byte_to_int(<arcount>)} <message_end>
-<response_axfr_next> ::= <h_id> <flags_hi_axfr> <flags_lo_axfr> <qdcount_axfr_later> <ancount> <nscount_zero> <arcount> <question>{byte_to_int(<qdcount_axfr_later>)} <rr_not_soa>{byte_to_int(<ancount>)} <rr_ar_axfr>{byte_to_int(<arcount>)} <message_end>
-<response_axfr_last> ::= <h_id> <flags_hi_axfr> <flags_lo_axfr> <qdcount_axfr_later> <ancount> <nscount_zero> <arcount> <question>{byte_to_int(<qdcount_axfr_later>)} <rr_not_soa>{byte_to_int(<ancount>) - 1} <rr_soa> <rr_ar_axfr>{byte_to_int(<arcount>)} <message_end>
-# RFC 5936 2.2: an error ends the transfer: one message with RCODE other than 0 that copies the question (QDCOUNT 1)
-<response_axfr_error> ::= <h_id> <flags_hi_axfr_error> <flags_lo_axfr_error> <qdcount_one> <ancount> <nscount_zero> <arcount> <question> <rr>{byte_to_int(<ancount>)} <rr>{byte_to_int(<arcount>)} <message_end>
-# AA = 1 (MUST when RCODE is 0), TC = 0, OPCODE 0, RD copied or 0
-<flags_hi_axfr> ::= rb'[\x84\x85]'
-# (the table of RFC 5936 2.2.1 holds for error messages too: TC = 0, NSCOUNT = 0, Z = AD = 0; AA is free; CD is free: RFC 5936 2.2.1 d) says it MUST be 0, RFC 4035
-# 3 and 3.2.2 say a security-aware server MUST copy the CD bit of the query: two MUSTs that conflict, so a message that follows either is accepted)
-<flags_hi_axfr_error> ::= rb'[\x80\x81\x84\x85]'
-<flags_lo_axfr_error> ::= rb'[\x01-\x0f\x11-\x1f\x81-\x8f\x91-\x9f]'
-# Z = 0 (AD also zero, "mbz"), CD 0 or 1 (RFC 5936 2.2.1 d) against RFC 4035 3: both MUSTs, see above), RA = 0 or 1 (RA SHOULD be 0), RCODE = 0
-<flags_lo_axfr> ::= rb'[\x00\x10\x80\x90]'
-# QDCOUNT is 0 or 1 in messages after the first
-<qdcount_axfr_later> ::= <count_zero> | <count_one>
-<nscount_zero> ::= <count_zero>
-# RFC 5936 2.2: the SOA RR appears in the answer section only (first and last message), never in the additional section
-<rr_ar_axfr> ::= <rr_not_soa> | <rr_opt>
-<rr_not_soa> ::= <rr_a> | <rr_ns> | <rr_md> | <rr_mf> | <rr_cname> | <rr_mb> | <rr_mg> | <rr_mr> | <rr_null> | <rr_wks> | <rr_ptr> | <rr_hinfo> | <rr_minfo> | <rr_mx> | <rr_txt> | <rr_aaaa> | <rr_ds> | <rr_rrsig> | <rr_nsec> | <rr_dnskey> | <rr_other>
-
-# ============================================================================================================
-# 7. SHARED FIELDS
-# ============================================================================================================
-# --- RFC 1035 4.1.1 header fields ---------------------------------------------------------------------------
-# ID: copied from query to reply (checked in section 8)
-<h_id> ::= rb'[\x00-\xff]{2}'
-# The 16 flag bits are two octets: QR | OPCODE(4) | AA | TC | RD  and  RA | Z | AD | CD | RCODE(4).  They are
-# modeled per octet (a regular expression over octet values per combination) because Fandango's guidance in the
-# pinned commit cannot serialize a leaf of fewer than eight bits (FandangoConversionError), so single-bit
-# nonterminals cannot be used in sent messages.  Python (section 2) decodes the single flags.
-# first octet of a query: QR=0, OPCODE QUERY/IQUERY/STATUS (0/1/2), AA = 0 or 1, TC=0, RD = 0 or 1 (RFC 1035 4.1.1: AA is "valid in responses", RD is copied)
-# TODO: RFC 1035 4.1.1 reserved OPCODEs 3-15, nearest <flags_hi_query>: RFC 1035 reserves them "for future use" and defines no message for them; 4 (NOTIFY) and 5 (UPDATE) belong to
-# extensions (RFC 1996, RFC 2136) that refs/spec/manifest.json leaves out
-# TODO: RFC 1035 4.1.1 TC set in a query, nearest <flags_hi_query>: the tested servers refuse it without a reply (PowerDNS drops the query on UDP and closes the TCP connection, which ends the session), only the form with TC clear leads on to deeper states
-<flags_hi_query> ::= rb'[\x00\x01\x04\x05]'
-<flags_hi_iquery> ::= rb'[\x08\x09\x0c\x0d]'
-<flags_hi_status> ::= rb'[\x10\x11\x14\x15]'
-# first octet of a response: QR=1; OPCODE (copied from the query), AA, TC, RD (copied) are free
-<flags_hi_response> ::= rb'[\x80-\xff]'
-# second octet: RA | Z | AD | CD | RCODE.  Z is 0 ("must be zero in all queries and responses"); RA, AD and CD are free;
-# one nonterminal per RCODE value (RFC 1035 4.1.1; 9 NotAuth RFC 5936 2.2.1); RA is 0 in a query (RFC 1035 4.1.1: RA is
-# set in responses) and its RCODE is 0
-# RFC 1035 4.1.1: RA and RCODE are response fields ("set or cleared in a response", "set as part of responses"): the specification does not forbid them in a query and
-# a server ignores them, so a query sends them through the shared rules too; Z has its own request (<request_z_set>)
-# (CD is an alternative of its own: the CD bit of a query decides what some servers do with the reply, RFC 4035 3, and so a path of the grammar names it)
-<flags_lo_ra_clear> ::= <flags_lo_cd_clear> | <flags_lo_cd_set>
-<flags_lo_cd_clear> ::= rb'[\x00\x20]'
-<flags_lo_cd_set> ::= rb'[\x10\x30]'
-<flags_lo_ra_set> ::= rb'[\x80\x90\xa0\xb0]'
-<rcode_noerror> ::= <flags_lo_ra_clear> | <flags_lo_ra_set>
-<rcode_formerr> ::= rb'[\x01\x11\x21\x31\x81\x91\xa1\xb1]'
-<rcode_servfail> ::= rb'[\x02\x12\x22\x32\x82\x92\xa2\xb2]'
-<rcode_nxdomain> ::= rb'[\x03\x13\x23\x33\x83\x93\xa3\xb3]'
-<rcode_notimp> ::= rb'[\x04\x14\x24\x34\x84\x94\xa4\xb4]'
-<rcode_refused> ::= rb'[\x05\x15\x25\x35\x85\x95\xa5\xb5]'
-<rcode_notauth> ::= rb'[\x09\x19\x29\x39\x89\x99\xa9\xb9]'
-<rcode_other> ::= rb'[\x06-\x08\x0a-\x0f\x16-\x18\x1a-\x1f\x26-\x28\x2a-\x2f\x36-\x38\x3a-\x3f\x86-\x88\x8a-\x8f\x96-\x98\x9a-\x9f\xa6-\xa8\xaa-\xaf\xb6-\xb8\xba-\xbf]'
-<rcode_error> ::= <rcode_formerr> | <rcode_servfail> | <rcode_nxdomain> | <rcode_notimp> | <rcode_refused> | <rcode_notauth> | <rcode_other>
-<flags_lo> ::= <rcode_noerror> | <rcode_error>
-<flags_lo_request> ::= <flags_lo_ra_clear> | <flags_lo_response_only>
-<flags_lo_response_only> ::= <flags_lo_ra_set> | <flags_lo_error>
-# Z of the breaking queries: the bit 0x40 (AD 0x20 and CD 0x10 stay as in the shared <flags_lo_cd_clear> / <flags_lo_cd_set>)
-<flags_lo_z_set> ::= rb'[\x40\x50\x60\x70]'
-<flags_lo_error> ::= <rcode_error>
-
-# --- counts (16 bit): zero, one, two and everything else are separate values so a request can narrow them ----
-<count_zero> ::= b'\x00\x00'
-<count_one> ::= b'\x00\x01'
-<count_two> ::= b'\x00\x02'
-<count_many> ::= b'\x00' rb'[\x03-\xff]' | rb'[\x01-\xff]' rb'[\x00-\xff]'
-<count> ::= <count_zero> | <count_one> | <count_two> | <count_many>
-<qdcount> ::= <count>
-<ancount> ::= <count>
-<nscount> ::= <count>
-<arcount> ::= <count>
-<qdcount_one> ::= <count_one>
-<arcount_one> ::= <count_one>
-
-# --- RFC 1035 4.1.2 question ------------------------------------------------------------------------------------
-<question> ::= <qname> <qtype> <qclass>
-# the question of a sent query: every TYPE/QTYPE (shared <qtype_sent>) and CLASS/QCLASS (shared <qclass_sent>) value except the reserved
-# zero; <question_in> is the class IN form, <question_other> the form with every other class (own exchange: see <exchange_query_other>)
-# TODO: RFC 1035 3.2.4 classes other than IN in the pipelined pair (<exchange_pipelined>): a silent server would leave the second reply
-# of the pair unmatched; <exchange_query_other> sends them one at a time with the timer
-<question_other> ::= <qname> <qtype_sent> <qclass_other_sent>
-# the exchanges of requests that must be answered FORMERR/BADVERS use class IN only: the tested servers answer other
-# classes with REFUSED/NOTIMP (replies the specification allows) before the format error shows
-# TODO: RFC 1035 3.2.4 CS/CH/HS/* in the question of request_bad_version (nearest nonterminal <question_in>): the servers refuse
-# these classes (REFUSED) before they report BADVERS
-<question_in> ::= <qname> <qtype_sent> <qclass_in>
-# RFC 1035 4.1.4: a name may be a pointer to an earlier name: here to the name of the first question (offset 12)
-<qclass_in> ::= <class_in>
-# QNAME: sent as the wire form of a presentation name the generator picks from the setup lists (converter), parsed
-# by the shared name rule
-# TODO: RFC 1035 3.1 / RFC 4343 3 names with octets outside letters, digits, hyphen, underscore and asterisk and names of 255 octets, nearest <qname_text>: sent names come from the target lists of the test setup
-<qname> ::= <name> := wire(<qname_text>)
-<qname_text> ::= (<text_label> '.')+ | '.' := pick_qname()
-<text_label> ::= rb'[A-Za-z0-9_*-]+'
-
-# --- RFC 1035 3.1 domain names ------------------------------------------------------------------------------------
-# a name is a sequence of labels ended by the root label or a compression pointer (RFC 1035 4.1.4)
-<name> ::= <label>* <name_end>
-<label> ::= <label_len> <octet>{byte_to_int(<label_len>)}
-<label_len> ::= rb'[\x01-\x3f]'
-# one octet of a label or of a sent option (a nonterminal, so that the repetition count is generated from the length field)
-<octet> ::= rb'[\x00-\xff]'
-<name_end> ::= <root> | <pointer>
-<root> ::= b'\x00'
-# 14-bit offset from the start of the message
-<pointer> ::= rb'[\xc0-\xff]' rb'[\x00-\xff]'
-
-# --- TYPE / QTYPE values (RFC 1035 3.2.2, 3.2.3, RFC 3596, 4034, 6891) ---------------------------------------------
-<type_a> ::= b'\x00\x01'
-<type_ns> ::= b'\x00\x02'
-<type_md> ::= b'\x00\x03'
-<type_mf> ::= b'\x00\x04'
-<type_cname> ::= b'\x00\x05'
-<type_soa> ::= b'\x00\x06'
-<type_mb> ::= b'\x00\x07'
-<type_mg> ::= b'\x00\x08'
-<type_mr> ::= b'\x00\x09'
-<type_null> ::= b'\x00\x0a'
-<type_wks> ::= b'\x00\x0b'
-<type_ptr> ::= b'\x00\x0c'
-<type_hinfo> ::= b'\x00\x0d'
-<type_minfo> ::= b'\x00\x0e'
-<type_mx> ::= b'\x00\x0f'
-<type_txt> ::= b'\x00\x10'
-<type_aaaa> ::= b'\x00\x1c'
-<type_opt> ::= b'\x00\x29'
-<type_ds> ::= b'\x00\x2b'
-<type_rrsig> ::= b'\x00\x2e'
-<type_nsec> ::= b'\x00\x2f'
-<type_dnskey> ::= b'\x00\x30'
-# QTYPEs (RFC 1035 3.2.3): AXFR 252, MAILB 253, MAILA 254, * 255
-<type_axfr> ::= b'\x00\xfc'
-<type_mailb> ::= b'\x00\xfd'
-<type_maila> ::= b'\x00\xfe'
-<type_any> ::= b'\x00\xff'
-# every other TYPE value (unassigned, assigned beyond this specification, private use): RFC 1035 3.2: any TYPE is
-# a valid QTYPE; RDATA of such an RR is opaque (RFC 3597 semantics)
-<type_other> ::= rb'[\x01-\xff]' rb'[\x00-\xff]' | b'\x00' rb'[\x11-\x1b\x1d-\x28\x2a\x2c\x2d\x31-\xfb]'
-<qtype_rr> ::= <type_a> | <type_ns> | <type_md> | <type_mf> | <type_cname> | <type_soa> | <type_mb> | <type_mg> | <type_mr> | <type_null> | <type_wks> | <type_ptr> | <type_hinfo> | <type_minfo> | <type_mx> | <type_txt> | <type_aaaa> | <type_ds> | <type_rrsig> | <type_nsec> | <type_dnskey>
-<qtype_sent> ::= <qtype_rr> | <type_mailb> | <type_maila> | <type_any> | <type_other>
-# TYPE 0 is reserved; servers echo it in replies to messages without a usable question, so replies accept it
-<type_zero> ::= b'\x00\x00'
-<qtype> ::= <qtype_sent> | <type_axfr> | <type_zero>
-
-# --- CLASS / QCLASS values (RFC 1035 3.2.4, 3.2.5) ------------------------------------------------------------------
-<class_in> ::= b'\x00\x01'
-<class_cs> ::= b'\x00\x02'
-<class_ch> ::= b'\x00\x03'
-<class_hs> ::= b'\x00\x04'
-<class_any> ::= b'\x00\xff'
-<class_other> ::= rb'[\x01-\xff]' rb'[\x00-\xff]' | b'\x00' rb'[\x05-\xfe]'
-<rclass> ::= <class_in> | <class_cs> | <class_ch> | <class_hs> | <class_other> | <class_zero>
-<qclass_sent> ::= <class_in> | <qclass_other_sent>
-<qclass_other_sent> ::= <class_cs> | <class_ch> | <class_hs> | <class_any> | <class_other>
-<class_zero> ::= b'\x00\x00'
-<qclass> ::= <qclass_sent> | <class_zero>
-
-# --- RFC 1035 3.2.1 resource record --------------------------------------------------------------------------------
-# RFC 2181 8: a TTL is an unsigned 31-bit number, sent with the most significant bit zero; received values with it set are accepted and treated as zero
-<ttl_msb_clear> ::= rb'[\x00-\x7f]' rb'[\x00-\xff]{3}'
-<ttl_msb_set> ::= rb'[\x80-\xff]' rb'[\x00-\xff]{3}'
-<ttl> ::= <ttl_msb_clear> | <ttl_msb_set>
-<rdlength> ::= rb'[\x00-\xff]{2}'
-# the types whose RDATA this grammar defines (RFC 1035 3.3, 3.4.1, RFC 3596, 4034 2-5) and OPT (RFC 6891 6.1)
-<rr> ::= <rr_plain> | <rr_opt>
-<rr_plain> ::= <rr_not_soa> | <rr_soa>
-
-<rr_a> ::= <name> <type_a> <rclass> <ttl> <rdlength> <rdata_a>
-<rr_ns> ::= <name> <type_ns> <rclass> <ttl> <rdlength> <name>
-<rr_md> ::= <name> <type_md> <rclass> <ttl> <rdlength> <name>
-<rr_mf> ::= <name> <type_mf> <rclass> <ttl> <rdlength> <name>
-<rr_cname> ::= <name> <type_cname> <rclass> <ttl> <rdlength> <name>
-<rr_soa> ::= <name> <type_soa> <rclass> <ttl> <rdlength> <name> <name> <soa_serial> <soa_refresh> <soa_retry> <soa_expire> <soa_minimum>
-<rr_mb> ::= <name> <type_mb> <rclass> <ttl> <rdlength> <name>
-<rr_mg> ::= <name> <type_mg> <rclass> <ttl> <rdlength> <name>
-<rr_mr> ::= <name> <type_mr> <rclass> <ttl> <rdlength> <name>
-<rr_null> ::= <name> <type_null> <rclass> <ttl> <rdlength> rb'[\x00-\xff]'{byte_to_int(<rdlength>)}
-# TODO: RFC 1035 3.4.2 WKS port bit map, nearest <rr_wks>: kept opaque; the format is obsolete and no tested server returns it
-<rr_wks> ::= <name> <type_wks> <rclass> <ttl> <rdlength> <ipv4_address> <wks_protocol> rb'[\x00-\xff]'{byte_to_int(<rdlength>) - 5}
-<rr_ptr> ::= <name> <type_ptr> <rclass> <ttl> <rdlength> <name>
-<rr_hinfo> ::= <name> <type_hinfo> <rclass> <ttl> <rdlength> <char_string> <char_string>
-<rr_minfo> ::= <name> <type_minfo> <rclass> <ttl> <rdlength> <name> <name>
-<rr_mx> ::= <name> <type_mx> <rclass> <ttl> <rdlength> <mx_preference> <name>
-# TODO: RFC 1035 3.3.14 character-strings, nearest <txt_strings>: a repetition of <char_string> followed by the next RR is
-# ambiguous for Fandango's parser (the strings can swallow the start of the next RR), so the RDATA is a length-bounded octet
-# string whose character-string structure is checked by `txt_valid`
-<rr_txt> ::= <name> <type_txt> <rclass> <ttl> <rdlength> <txt_strings>
-<txt_strings> ::= rb'[\x00-\xff]'{byte_to_int(<rdlength>)}
-<rr_aaaa> ::= <name> <type_aaaa> <rclass> <ttl> <rdlength> <ipv6_address>
-# RFC 4034 5.1 DS
-<rr_ds> ::= <name> <type_ds> <rclass> <ttl> <rdlength> <ds_key_tag> <dnssec_algorithm> <ds_digest_type> rb'[\x00-\xff]'{byte_to_int(<rdlength>) - 4}
-# RFC 4034 3.1 RRSIG: signer's name is not compressed (3.1.7)
-# RFC 4034 3.1: the Signer's Name is an uncompressed name (3.1.7) and the Signature fills the rest of RDATA (3.1.8); RFC 4034 4.1: NSEC RDATA is the
-# Next Domain Name (uncompressed, 4.1.1) and the Type Bit Maps that fill the rest (4.1.2).  A repetition bound may name only one nonterminal
-# (Fandango: "RepetitionBoundsConstraint requires exactly one or zero searches"), so the rest after the name is bounded by rdata_rest(<name>, fixed
-# octets), which reads RDLENGTH from the RR above the name.  The window blocks of the bit maps are checked by `type_bitmap` (a list of blocks cannot be a
-# repetition here: it would be ambiguous with the next RR).
-<rr_rrsig> ::= <name> <type_rrsig> <rclass> <ttl> <rdlength> <rrsig_type_covered> <dnssec_algorithm> <rrsig_labels> <rrsig_original_ttl> <rrsig_expiration> <rrsig_inception> <rrsig_key_tag> <rrsig_signer_name> <rrsig_signature>
-<rrsig_signer_name> ::= <label>* <root>
-<rrsig_signature> ::= rb'[\x00-\xff]'{rdata_rest(<rrsig_signer_name>, 18)}
-# RFC 4034 4.1 NSEC: next domain name (not compressed) and type bit maps
-<rr_nsec> ::= <name> <type_nsec> <rclass> <ttl> <rdlength> <nsec_next_name> <nsec_bitmaps>
-<nsec_next_name> ::= <label>* <root>
-<nsec_bitmaps> ::= rb'[\x00-\xff]'{rdata_rest(<nsec_next_name>, 0)}
-# RFC 4034 2.1 DNSKEY: flags, protocol (MUST be 3), algorithm, public key
-<rr_dnskey> ::= <name> <type_dnskey> <rclass> <ttl> <rdlength> <dnskey_flags> <dnskey_protocol> <dnssec_algorithm> rb'[\x00-\xff]'{byte_to_int(<rdlength>) - 4}
-# any other type: RDATA is opaque
-# TODO: RFC 1035 3.3 / 3.4 RDATA of types this grammar has no rule for (SRV, NAPTR, CAA, TSIG, NSEC3, ...), nearest <rr_other>: they belong to extensions the manifest leaves out; they are accepted opaque and never sent
-<rr_other> ::= <name> <type_other> <rclass> <ttl> <rdlength> rb'[\x00-\xff]'{byte_to_int(<rdlength>)}
-# RFC 6891 6.1.2 OPT: owner name root; CLASS = UDP payload size; TTL = extended RCODE, VERSION, DO, Z; RDATA options
-<rr_opt> ::= <root> <type_opt> <opt_udp_size> <opt_ext_rcode> <opt_version> <opt_flags> <rdlength> <opt_options>{opt_present(<rdlength>)}
-# RFC 6891 6.1.2: the RDATA is a sequence of options filling RDLENGTH.  A repetition cannot name itself (Fandango rejects the loop), so the options are
-# nested levels, each holding one option and the next level when octets are left after it (`opt_left` counts from RDLENGTH, so the grammar alone decides where
-# the options end); after 8 options the rest of the RDATA is a length-bounded octet string, checked by `options_valid`
-<opt_options> ::= <edns_option> <opt_options2>{opt_left(<edns_option>)}
-<opt_options2> ::= <edns_option> <opt_options3>{opt_left(<edns_option>)}
-<opt_options3> ::= <edns_option> <opt_options4>{opt_left(<edns_option>)}
-<opt_options4> ::= <edns_option> <opt_options5>{opt_left(<edns_option>)}
-<opt_options5> ::= <edns_option> <opt_options6>{opt_left(<edns_option>)}
-<opt_options6> ::= <edns_option> <opt_options7>{opt_left(<edns_option>)}
-<opt_options7> ::= <edns_option> <opt_options8>{opt_left(<edns_option>)}
-<opt_options8> ::= <edns_option> rb'[\x00-\xff]'{opt_rest(<edns_option>)}
-
-# --- RDATA building blocks -----------------------------------------------------------------------------------------
-<rdata_a> ::= <ipv4_address>
-<ipv4_address> ::= rb'[\x00-\xff]{4}'
-<ipv6_address> ::= rb'[\x00-\xff]{16}'
-<char_string> ::= <char_string_len> rb'[\x00-\xff]'{byte_to_int(<char_string_len>)}
-<char_string_len> ::= rb'[\x00-\xff]'
-<mx_preference> ::= rb'[\x00-\xff]{2}'
-<soa_serial> ::= rb'[\x00-\xff]{4}'
-<soa_refresh> ::= rb'[\x00-\xff]{4}'
-<soa_retry> ::= rb'[\x00-\xff]{4}'
-<soa_expire> ::= rb'[\x00-\xff]{4}'
-<soa_minimum> ::= rb'[\x00-\xff]{4}'
-<wks_protocol> ::= rb'[\x00-\xff]'
-<ds_key_tag> ::= rb'[\x00-\xff]{2}'
-<ds_digest_type> ::= rb'[\x00-\xff]'
-<dnssec_algorithm> ::= rb'[\x00-\xff]'
-<rrsig_type_covered> ::= rb'[\x00-\xff]{2}'
-<rrsig_labels> ::= rb'[\x00-\xff]'
-<rrsig_original_ttl> ::= rb'[\x00-\xff]{4}'
-<rrsig_expiration> ::= rb'[\x00-\xff]{4}'
-<rrsig_inception> ::= rb'[\x00-\xff]{4}'
-<rrsig_key_tag> ::= rb'[\x00-\xff]{2}'
-<dnskey_flags> ::= rb'[\x00-\xff]{2}'
-<dnskey_protocol> ::= b'\x03'
-# OPT RDATA fields (RFC 6891 6.1.2-6.1.4)
-# the requestor's UDP payload size (RFC 6891 6.1.2): any value (shared rule, received); a sent OPT announces one of the sizes below (values below 512 count as 512,
-# RFC 6891 6.2.3: 0, 511 and 512 are the edge; 1232 and 1400 the usual ones; 4096 and 65535 the large ones)
-# TODO: RFC 6891 6.1.2 other UDP payload sizes in a sent OPT, nearest <opt_udp_size_sent>: the listed sizes cover the edges (below 512, 512) and the larger limits the replies reach
-<opt_udp_size> ::= rb'[\x00-\xff]{2}'
-<opt_udp_size_sent> ::= b'\x00\x00' | b'\x01\xff' | b'\x02\x00' | b'\x04\xd0' | b'\x05\x78' | b'\x10\x00' | b'\xff\xff'
-<opt_ext_rcode_zero> ::= b'\x00'
-<opt_ext_rcode> ::= rb'[\x00-\xff]'
-# RFC 6891 6.1.3: the upper eight bits of the extended RCODE; a request carries 0 or any value (the responder ignores it); the sent form is the shared
-# field rule or its zero alternative
-<opt_ext_rcode_sent> ::= <opt_ext_rcode_zero> | <opt_ext_rcode>
-<opt_version_zero> ::= b'\x00'
-<opt_version_other> ::= rb'[\x01-\xff]'
-<opt_version> ::= <opt_version_zero> | <opt_version_other>
-# the last two octets of the OPT TTL: DO (RFC 3225 3) and 15 Z bits ("set to zero by senders and ignored by
-# receivers", RFC 6891 6.1.4)
-# TODO: RFC 6891 6.1.4 non-zero Z bits in a sent OPT, nearest <opt_flags_sent>: "set to zero by senders"
-<opt_flags_do_clear> ::= b'\x00\x00'
-<opt_flags_do_set> ::= b'\x80\x00'
-<opt_flags_z_set> ::= rb'[\x01-\x7f\x81-\xff]' rb'[\x00-\xff]' | rb'[\x00\x80]' rb'[\x01-\xff]'
-<opt_flags> ::= <opt_flags_do_clear> | <opt_flags_do_set> | <opt_flags_z_set>
-<opt_flags_sent> ::= <opt_flags_do_clear> | <opt_flags_do_set>
-# an option: OPTION-CODE, OPTION-LENGTH, OPTION-DATA (unknown codes are ignored by the recipient, RFC 6891 6.1.2).  Received options are
-# <opt_options> in <rr_opt> (checked by `options_valid`); sent options use the codes no registry entry assigns (the assigned codes belong to the
-# extensions the manifest leaves out: 0-99 and the 20001-26999 and 65535 around the registered ones are <opt_code_assigned>)
-# TODO: RFC 6891 6.1.2 option codes assigned by registries to extensions (NSID, COOKIE, client subnet, padding, ...), nearest <opt_code_assigned>: extensions the manifest leaves out; received ones are accepted by <opt_options>
-# the RDLENGTH and options of a sent OPT: none, one, two or three options of the sent form <edns_option_sent> (the shared rule <edns_option> narrowed by the
-# grammar to the unassigned OPTION-CODEs and the OPTION-LENGTHs 0-32); the RDATA is the options (the RDLENGTH is the length of what follows it: an equality)
-# TODO: RFC 6891 6.1.2 sent options with an assigned OPTION-CODE (NSID, COOKIE, client subnet, padding, ...), nearest <opt_code>: the extensions the manifest leaves out; a server that does not know a code ignores it
-# TODO: RFC 6891 6.1.2 more than three options and OPTION-LENGTH above 64, nearest <opt_rdata_request>: only bulk for the same behaviour of the responder
-<opt_rdata_request> ::= <rdlength> <edns_option_sent>{0,3}
-where forall <r> in <opt_rdata_request>: <r>.<rdlength> == rdlength_of(<r>)
-# OPTION-CODE (RFC 6891 6.1.2 / 9): 100-20000 and 27000-65534 are unassigned or experimental (65001-65534), the rest registered
-<opt_code_unassigned> ::= b'\x00' rb'[\x64-\xff]' | rb'[\x01-\x4d]' rb'[\x00-\xff]' | b'\x4e' rb'[\x00-\x20]' | b'\x69' rb'[\x78-\xff]' | rb'[\x6a-\xfe]' rb'[\x00-\xff]' | b'\xff' rb'[\x00-\xfe]'
-<opt_code_assigned> ::= b'\x00' rb'[\x00-\x63]' | b'\x4e' rb'[\x21-\xff]' | rb'[\x4f-\x68]' rb'[\x00-\xff]' | b'\x69' rb'[\x00-\x77]' | b'\xff\xff'
-<opt_code> ::= <opt_code_unassigned> | <opt_code_assigned>
-<opt_length> ::= rb'[\x00-\xff]{2}'
-# the option structure, shared by the received options (<opt_options>) and the sent ones
-<edns_option> ::= <opt_code> <opt_length> rb'[\x00-\xff]'{byte_to_int(<opt_length>)}
-# the sent form: the shared rule narrowed to the unassigned codes and the OPTION-LENGTHs 0-32 (the data is the OPTION-LENGTH octets that follow)
-<opt_code_sent> ::= <opt_code_unassigned>
-<opt_length_sent> ::= b'\x00' rb'[\x00-\x20]'
-<edns_option_sent> ::= <opt_code_sent> <opt_length_sent> <octet>{byte_to_int(<opt_length_sent>)}
-
-
-# ============================================================================================================
-# 8. CONSTRAINTS ON RECEIVED MESSAGES (mandatory requirements only) AND THE LENGTH FIELDS OF RESOURCE RECORDS
-# ============================================================================================================
-def rdata_rest(first, fixed):
-    """Octets of RDATA left after `fixed` octets and the name `first` (a bound that names one nonterminal only; RDLENGTH is read from the RR above)."""
-    node = first
-    while node is not None:
-        for c in node.children:
-            if str(c.symbol) == "<rdlength>":
-                return max(0, byte_to_int(bytes(c)) - fixed - len(bytes(first)))
-        node = node.parent
-    return 0
-
-
-def opt_present(rdlength):
-    """1 when the RDATA of an OPT RR holds octets (RDLENGTH > 0), else 0."""
-    return 1 if byte_to_int(bytes(rdlength)) > 0 else 0
-
-
-def opt_remaining(node):
-    """Octets of OPT RDATA left after the options before the node `node` (RDLENGTH is read from the RR above); options are <edns_option> children of the nested levels above."""
-    consumed = 0
-    cur = node
-    while cur is not None:
-        found = None
-        for c in cur.children:
-            if str(c.symbol) == "<rdlength>":
-                found = c
-                break
-            if c is not node and str(c.symbol) == "<edns_option>":
-                consumed += len(bytes(c))
-        if found is not None:
-            return max(0, byte_to_int(bytes(found)) - consumed)
-        cur = cur.parent
-    return 0
-
-
-def opt_left(first):
-    """1 when octets of the OPT RDATA are left after the option `first` and the options before it, else 0."""
-    return 1 if opt_remaining(first) > len(bytes(first)) else 0
-
-
-def opt_rest(first):
-    """The octets of OPT RDATA left after the option `first` and the options before it."""
-    return max(0, opt_remaining(first) - len(bytes(first)))
-
-
-def rdlength_of(rr):
-    """RDLENGTH of an RR tree: the number of octets after the RDLENGTH field (RFC 1035 4.1.3)."""
-    node = rr
-    while node.children and not any(str(c.symbol) == "<rdlength>" for c in node.children):
-        node = node.children[0]
-    seen = False
-    total = 0
-    for child in node.children:
-        if seen:
-            total += len(bytes(child))
-        elif str(child.symbol) == "<rdlength>":
-            seen = True
-    return struct.pack(">H", total)
-
-
-# RFC 1035 4.1.3 / RFC 6891 6.1.2: RDLENGTH is the length in octets of RDATA (compressed length where names inside
-# RDATA are compressed, RFC 1035 4.1.4)
-# (<rr_soa> and <rr_not_soa> are quantified themselves: the AXFR replies use them without <rr_plain>)
-where forall <r> in <rr_not_soa>: <r>..<rdlength> == rdlength_of(<r>)
-where forall <r> in <rr_soa>: <r>.<rdlength> == rdlength_of(<r>)
-where forall <r> in <rr_opt>: <r>.<rdlength> == rdlength_of(<r>)
-
-
-# TODO: RFC 2181 5.1 / 9 (an RRset that does not fit sets TC; completeness of an RRset), RFC 1035 3.3.9 (additional section processing beyond additional_addresses),
-# RFC 4592 (wildcard synthesis where no DNSSEC RRSIG shows it), RFC 5936 3 (zone content of a transfer beyond axfr_dnssec), nearest <response>: what the server holds
-# but no reply of the session shows is not known to the grammar; the checks below enforce what the reply and the earlier replies of the session show
-# TODO: RFC 2181 4.1 / 4.2 (source address and port of a UDP reply), nearest <response>: the party class checks the source (ClientNetworkParty.receive); the grammar sees no address
-# TODO: RFC 6891 6.1.1 (TSIG/SIG(0) last in the additional section), nearest <rr_opt>: the extension the manifest leaves out
-# TODO: RFC 4035 3.2.1 (a recursive server sets DO on the queries to its upstream servers), nearest <response>: the implementation's exchange with third-party servers
-# (the other half, no DNSSEC RRs in a reply to a query without DO, is no_dnssec_without_do)
-# (RFC 7766 6.2.4, the retry of unanswered queries after a close of the TCP connection, is modeled in every exchange: <answer>, <pipelined_replies>, the timer
-# exchanges and <axfr_answer>; the retry is sent once, a second close ends the exchange: no specific retry algorithm is specified)
-def unsupported_version(rq):
-    """A request whose OPT announces an EDNS VERSION above 0 (RFC 6891 6.1.3): the responder may not implement it."""
-    return any(((r["ttl"] >> 16) & 0xFF) != 0 for r in opt_of(rq))
-
-
-def rdata_bytes(rr):
-    """The octets after the RDLENGTH field of an RR tree."""
-    node = rr
-    while node.children and not any(str(c.symbol) == "<rdlength>" for c in node.children):
-        node = node.children[0]
-    seen = False
-    out = b""
-    for child in node.children:
-        if seen:
-            out += bytes(child)
-        elif str(child.symbol) == "<rdlength>":
-            seen = True
-    return out
-
-
-# RFC 1035 3.3.14: TXT RDATA is one or more character-strings (a length octet and that many octets), filling RDLENGTH
-def txt_valid(rr):
-    data = rdata_bytes(rr)
-    off = 0
-    while off < len(data):
-        off += 1 + data[off]
-    return len(data) > 0 and off == len(data)
-
-
-# RFC 6891 6.1.2: OPT RDATA is a sequence of {OPTION-CODE, OPTION-LENGTH, OPTION-DATA} filling RDLENGTH
-def options_valid(rr):
-    data = rdata_bytes(rr)
-    off = 0
-    while off < len(data):
-        if off + 4 > len(data):
-            return False
-        off += 4 + struct.unpack(">H", data[off + 2:off + 4])[0]
-    return off == len(data)
-
-
-where forall <r> in <rr_txt>: txt_valid(<r>)
-where forall <r> in <rr_opt>: options_valid(<r>)
-
-
-def reply_check(e, check):
-    """Applies check(request, reply) to every reply of the exchange whose request and reply both decode (every request kind,
-    every exchange: the replies are judged alike)."""
-    def compute():
-        for rq, rp in pairs(e):
-            if rq is not None and rp is not None and not check(rq, rp):
-                return False
-        return True
-    return memo(e, "rc:" + check.__name__, compute)
-
-
-def reply_check_all(e, check):
-    return reply_check(e, check)
-
-
-# RFC 1035 4.1.4: names are labels ended by the root label or a pointer to an earlier occurrence; a reply whose
-# compression pointers loop or leave the message does not decode
-def reply_decodes(e):
-    return all(rp is not None for rq, rp in pairs(e))
-
-
-# RFC 1035 4.1.1 ID: "This identifier is copied into the corresponding reply"
-def id_matches(rq, rp):
-    return rq["id"] == rp["id"]
-
-
-# RFC 1035 4.1.1 OPCODE: "This value is set by the originator of a query and copied into the response"
-def opcode_matches(rq, rp):
-    return rq["opcode"] == rp["opcode"]
-
-
-# RFC 1035 4.1.1 RD: "this bit ... is copied into the response" -- of a QUERY.  A reply to an inverse query (obsolete, RFC 3425 3)
-# or to a STATUS request is no answer to a recursion request: the RD of such a reply is not judged.
-def rd_matches(rq, rp):
-    if rq["opcode"] != 0:
-        return True
-    # AXFR (RFC 5936 2.2.1): RD of the replies is only RECOMMENDED to be copied
-    if rq["questions"] and rq["questions"][0][1] == 252:
-        return True
-    return rq["rd"] == rp["rd"]
-
-
-# RFC 6891 6.1.1 / 7: an OPT in the request needs an OPT in the reply (FORMERR from a responder that does not
-# implement EDNS carries none: edns_formerr_has_opt); no OPT in the request means no OPT in the reply
-def opt_presence(rq, rp):
-    if rq.get("odd_opt"):
-        return True   # (two OPT RRs: FORMERR is required, with or without an OPT; an OPT owner other than the root: the specification defines no reaction)
-    if not opt_of(rq):
-        return not opt_of(rp)
-    if rp["rcode"] == 1:
-        # a FORMERR from a responder that implements EDNS (it carries an OPT) is the minimal response too: header, question, OPT
-        return not opt_of(rp) or rq["opcode"] != 0 or not rq["questions"] or rp["qd"] >= 1
-    if rq["questions"] and rq["questions"][0][1] == 252:
-        # RFC 5936 2.2.5: an OPT RR is SHOULD in the first and MAY in later messages of a transfer
-        return len(opt_of(rp)) <= 1
-    # the minimal response is header, question section and OPT (RFC 6891 7)
-    return len(opt_of(rp)) == 1 and (rq["opcode"] != 0 or not rq["questions"] or rp["qd"] >= 1)
-
-
-# RFC 6891 6.1.1: at most one OPT RR in a message, in the additional section
-def single_opt(rq, rp):
-    opts = opt_of(rp)
-    return len(opts) <= 1 and all(r["section"] == "ar" for r in opts)
-
-
-# RFC 3225 3: "The DO bit of the query MUST be copied in the response"
-def do_copied(rq, rp):
-    rq_opt, rp_opt = opt_of(rq), opt_of(rp)
-    if not rq_opt or not rp_opt:
-        return True
-    return (rq_opt[0]["ttl"] >> 15) & 1 == (rp_opt[0]["ttl"] >> 15) & 1
-
-
-# RFC 1035 4.2.1: UDP messages are restricted to 512 octets, or the size announced in the request's OPT (RFC 6891
-# 6.2.3: announced values below 512 are treated as 512)
-def udp_size_limit(rq, rp):
-    if TRANSPORT != "udp" or rq.get("odd_opt"):
-        return True
-    limit = 512
-    for r in opt_of(rq):
-        limit = max(512, r["class"])
-    return rp["len"] <= limit
-
-
-# RFC 1035 4.1.4: a pointer refers to a prior occurrence of a name in the message
-def pointers_backwards(rq, rp):
-    return all(target < position for position, target in rp["pointers"])
-
-
-# RFC 2181 8: a TTL received with the most significant bit set is treated as zero
-def eff_ttl(ttl):
-    return ttl if ttl < 0x80000000 else 0
-
-
-# RFC 2308 3: an authoritative negative answer carries the zone's SOA in the authority section
-def negative_has_soa(rq, rp):
-    if (not rp["aa"] or rp["opcode"] != 0 or rq["opcode"] != 0 or not rq["questions"] or rp["tc"]
-            or full_rcode(rp) != rp["rcode"]):
-        return True
-    nodata = rp["rcode"] == 0 and rp["an"] == 0 and not any(r["type"] == 2 for r in rp["rrs"] if r["section"] == "ns")
-    if rp["rcode"] == 3 or nodata:
-        return any(r["type"] == 6 for r in rp["rrs"] if r["section"] == "ns")
-    return True
-
-
-# TODO: RFC 2308 3 (the TTL of the negative-answer SOA "is set from" the minimum of the SOA MINIMUM field and the SOA's own TTL), nearest
-# <response>: a description, not an obligation (no MUST / SHOULD), so a reply with another TTL breaks no mandatory requirement
-# RFC 2181 5.2: all RRs of an RRset carry the same TTL (OPT excluded: its TTL field holds flags)
-def rrset_ttl_equal(rq, rp):
-    seen = {}
-    for r in rp["rrs"]:
-        if r["type"] == 41:
-            continue
-        key = (r["name"], r["type"], r["class"])
-        if r["type"] == 46 and r["rdlen"] >= 2:
-            key += (rp["msg"][r["rdoff"]:r["rdoff"] + 2],)   # RRSIGs are RRsets per covered type (RFC 4034 3)
-        if seen.setdefault(key, eff_ttl(r["ttl"])) != eff_ttl(r["ttl"]):
+def mixed_case(text):
+    """Random upper/lower case of the letters (RFC 4343 2: case-insensitive matching, case preserved)."""
+    return "".join(c.upper() if random.random() < 0.3 else c for c in text)
+
+
+def pick_label(labels):
+    """Wire form of one label out of a list of plain labels."""
+    label = random.choice(labels)
+    return bytes([len(label)]) + label.encode("latin-1")
+
+
+def pick_name(names):
+    return wire_name(mixed_case(random.choice(names)))
+
+
+# One `where` for the received-message checks that no tested server breaks: Fandango evaluates every `where` again for each message (about
+# 0.7 ms each here, three times over for <exchange_probe> and <exchange_dep>). The checks that have findings (opt_answered_ok, opt_formerr_ok,
+# rdata_preserved_ok, notify_ignored_ok, update_reaction_ok) keep a `where` of their own, so that a violation names the requirement.
+EXCHANGE_CHECKS = (
+    (response_id_ok, ''),
+    (opcode_copied_ok, ''),
+    (question_echoed_ok, ''),
+    (udp_size_ok, ''),
+    (single_opt_ok, ''),
+    (no_opt_unrequested_ok, ''),
+    (badvers_ok, ''),
+    (negative_soa_ok, ''),
+    (ecs_response_ok, ''),
+    (nsid_response_ok, ''),
+    (rrset_ttl_ok, ''),
+    (names_wellformed_ok, ''),
+    (large_rrset_tc_ok, ''),
+    (aa_ok, ''),
+    (cname_exclusive_ok, ''),
+    (qdcount_ok, ''),
+    (no_tsig_unrequested_ok, ''),
+    (axfr_error_question_ok, ''),
+    (dname_synthesis_ok, ''),
+    (xname_rcode_ok, ''),
+    (referral_glue_ok, ''),
+    (rd_copied_ok, 'RFC 1035 4.1.1: RD is copied into the response'),
+    (case_lookup_ok, 'RFC 4343 3: names match whatever their case'),
+    (rdata_names_ok, 'RFC 1035 3.1, RFC 2181 11: names inside RDATA are at most 255 octets'),
+    (uncompressed_rdata_ok, 'RFC 3597 4, RFC 4025 2.5'),
+    (additional_aaaa_ok, 'RFC 3596 3'),
+    (target_alias_ok, 'RFC 2181 10.3 (NS, MX), 10.2 (PTR), RFC 2782 (SRV): targets are no aliases (RFC 2230 3 has a KX EXCHANGER be a CNAME, A or AAAA owner: an alias is allowed)'),
+    (resinfo_ok, ''),
+    (tsig_last_ok, 'RFC 8945 5.3: TSIG is the last record of the additional section'),
+    (resinfo_keys_ok, 'RFC 9606 5.1'),
+)
+
+
+def exchange_checks_ok(ex):
+    """All the received-message checks of EXCHANGE_CHECKS on one exchange, in order; the first that fails ends it (its name goes to stderr)."""
+    if exchange_messages(ex)[1] is None:
+        return True      # no reply yet: every check below passes then
+    for check, why in EXCHANGE_CHECKS:
+        if not check(ex):
+            print("check failed: %s (%s)" % (check.__name__, why), file=sys.stderr)
             return False
     return True
 
 
-# RFC 2181 10.1: a name that owns a CNAME owns no other data (except DNSSEC RRSIG/NSEC; KEY)
-def cname_exclusive(rq, rp):
-    owners = {}
-    for r in rp["rrs"]:
-        owners.setdefault((r["name"], r["class"]), set()).add(r["type"])
-    for types in owners.values():
-        if 5 in types and (types - {5, 46, 47, 25}):
-            return False
-    return True
-
-
-# RFC 3225 1/3: the DNSSEC security RRs (SIG, KEY, NXT of RFC 2535 and, as ordinary RRsets of RFC 4035 3, DNSKEY, RRSIG, NSEC and the NSEC3 records of RFC 5155;
-# DS is not one: RFC 4035 3 sets it apart ("DS RRs always require some special processing"), 3.1.4 requires it in a referral only with DO, nothing forbids it without)
-# are not returned unless the DO bit is set (or they are queried explicitly)
-def no_dnssec_without_do(rq, rp):
-    if rq["opcode"] != 0 or not rq["questions"]:
-        return True
-    # (a single OPT whose owner is not the root is no EDNS OPT: the query has no OPT; with two OPT RRs the DO bit that counts is not defined,
-    # so the rule binds only where both have DO clear)
-    raw = [r for r in rq["rrs"] if r["type"] == 41]
-    if len(raw) > 1:
-        do = any((r["ttl"] >> 15) & 1 for r in raw)
-    else:
-        do = any((r["ttl"] >> 15) & 1 for r in opt_of(rq))
-    qtype = rq["questions"][0][1]
-    kinds = (24, 25, 30, 46, 47, 48, 50, 51)
-    # (RFC 3225 3: the security RRs of the zone data of an AXFR / IXFR answer are part of the zone, no insertion)
-    if do or qtype in kinds or qtype in (255, 252, 251):
-        return True
-    return not any(r["type"] in kinds for r in rp["rrs"])
-
-
-# RFC 4034 3.1.7 / 4.1.1 (and RFC 3597): the signer's name of an RRSIG and the next domain name of an NSEC are not
-# compressed; RFC 4034 4.1.2: the type bit maps of an NSEC are window blocks in increasing order, each 1-32 octets, with
-# no empty block and no trailing zero octet; RFC 4035 2.3: the bit maps of an NSEC name the types NSEC and RRSIG
-def type_bitmap(msg, start, end):
-    types = set()
-    off = start
-    last = -1
-    while off < end:
-        if off + 2 > end:
-            return None
-        window, length = msg[off], msg[off + 1]
-        if length < 1 or length > 32 or off + 2 + length > end or window <= last or msg[off + 1 + length] == 0:
-            return None
-        last = window
-        for i in range(length):
-            for bit in range(8):
-                if msg[off + 2 + i] & (0x80 >> bit):
-                    types.add(window * 256 + i * 8 + bit)
-        off += 2 + length
-    return types
-
-
-def uncompressed_name_end(msg, off, end):
-    while True:
-        if off >= end:
-            return None
-        length = msg[off]
-        if length == 0:
-            return off + 1
-        if length & 0xC0:
-            return None
-        off += 1 + length
-
-
-def dnssec_rdata_formats(rq, rp):
-    msg = rp["msg"]
-    for r in rp["rrs"]:
-        end = r["rdoff"] + r["rdlen"]
-        if r["type"] == 46:
-            if uncompressed_name_end(msg, r["rdoff"] + 18, end) is None:
-                return False
-        elif r["type"] == 47:
-            after = uncompressed_name_end(msg, r["rdoff"], end)
-            if after is None:
-                return False
-            types = type_bitmap(msg, after, end)
-            if types is None or not {46, 47} <= types:
-                return False
-            if not types - {46, 47}:
-                return False   # RFC 4035 2.3: an NSEC is never the only RRset at its owner
-            if 5 in types and types - {5, 25, 46, 47}:
-                return False   # RFC 4035 2.5: nothing but RRSIG, NSEC (and KEY) next to a CNAME
-            if 2 in types and 6 not in types and not types <= {2, 43, 46, 47}:
-                return False
-    return True
-
-
-def key_tag(rdata):
-    """Key tag of a DNSKEY RDATA (RFC 4034 Appendix B; B.1 for algorithm 1: the 16 bits before the last octet of the modulus)."""
-    if len(rdata) >= 4 and rdata[3] == 1:
-        return struct.unpack(">H", rdata[-3:-1])[0] if len(rdata) >= 5 else 0
-    acc = 0
-    for i, b in enumerate(rdata):
-        acc += b if i & 1 else b << 8
-    acc += (acc >> 16) & 0xFFFF
-    return acc & 0xFFFF
-
-
-# RFC 7766 7: a reply with a Question section repeats the QNAME, QCLASS and QTYPE of the query (QNAME compared
-# case-insensitively, RFC 4343 3)
-def question_matches(rq, rp):
-    if rq["opcode"] != 0 or len(rq["questions"]) != 1 or not rp["questions"]:
-        return True
-    return rq["questions"][0][:3] == rp["questions"][0][:3]
-
-
-# RFC 6891 6.1.3: responses are limited to the VERSION level of the request
-def edns_version_limited(rq, rp):
-    rq_opt, rp_opt = opt_of(rq), opt_of(rp)
-    if not rq_opt or not rp_opt:
-        return True
-    return ((rp_opt[0]["ttl"] >> 16) & 0xFF) <= ((rq_opt[0]["ttl"] >> 16) & 0xFF)
-
-
-# RFC 9619 4: a reply to OPCODE 0 never has more than one question
-def reply_qdcount_one(rq, rp):
-    return rp["opcode"] != 0 or rp["qd"] <= 1
-
-
-# RFC 9471 3.1: a referral carries all available glue of in-domain name servers or sets TC; glue is available where an
-# earlier reply of the session carried an address for that server name
-def referral_glue(e):
-    def compute():
-        known = session_state(e)[1].address_names
-        for rq, rp in pairs(e):
-            if rq is None or rp is None or unsupported_version(rq):
-                continue
-            authority = [r for r in rp["rrs"] if r["section"] == "ns"]
-            if rp["an"] != 0 or rp["aa"] or rp["tc"] or rp["rcode"] != 0 or any(r["type"] == 6 for r in authority):
-                continue
-            addresses = {r["name"] for r in rp["rrs"] if r["section"] == "ar" and r["type"] in (1, 28)}
-            for r in authority:
-                if r["type"] != 2:
-                    continue
-                target = decode_name(rp["msg"], r["rdoff"])
-                if target is None:
-                    return False
-                if target[0] in known and target[0].endswith(b"." + r["name"]) and target[0] not in addresses:
-                    return False
-        return True
-    return memo(e, "referral_glue", compute)
-
-
-# RFC 1034 4.3.3: wildcards do not apply across zone cuts: a name below a delegation the session has shown (a referral) is never answered
-# with data by the delegating server (it is not authoritative for the child zone)
-def no_answer_below_cut(e):
-    def compute():
-        facts = facts_now(e)
-        for rq, rp in pairs(e):
-            if (rq is None or rp is None or rq["opcode"] != 0 or len(rq["questions"]) != 1 or rq["questions"][0][1] == 252
-                    or not rp["aa"] or rp["rcode"] != 0 or rp["an"] == 0):
-                continue
-            name = rq["questions"][0][0]
-            if any(name != c and under(name, c) and c not in facts.apexes for c in facts.cuts):
-                return False
-        return True
-    return memo(e, "no_answer_below_cut", compute)
-
-
-# RFC 2181 10.2 / 10.3: the target of a PTR, NS or MX record is not an alias: no CNAME owner in the reply or in earlier
-# replies of the session carries that name
-def targets_not_aliases(e):
-    def compute():
-        aliases = facts_now(e).aliases
-        for rq, rp in pairs(e):
-            if rp is None:
-                continue
-            for r in rp["rrs"]:
-                if r["type"] in (2, 12, 15) and any(t in aliases for t in rdata_names(rp, r)):
-                    return False
-        return True
-    return memo(e, "targets_not_aliases", compute)
-
-
-# RFC 2181 10.3: the target of an NS or MX record has address records: a name the session shows to have none (NXDOMAIN, or no data for
-# both A and AAAA) is no target
-def targets_have_addresses(e):
-    def compute():
-        facts = facts_now(e)
-        for t in facts.targets:
-            if t in facts.absent or {1, 28} <= facts.nodata.get(t, set()):
-                return False
-        return True
-    return memo(e, "targets_have_addresses", compute)
-
-
-# RFC 3596 3 / RFC 1035 3.3.9: the reply to an NS, SRV or MX query adds the addresses of the target
-# that the server has locally: where an authoritative answer of the session showed the address of the target
-def additional_addresses(e):
-    def compute():
-        hist = facts_now(e)
-        for rq, rp in pairs(e):
-            if (rq is None or rp is None or rp["tc"] or not rp["aa"] or rp["rcode"] != 0 or rp["opcode"] != 0
-                    or rq["opcode"] != 0 or not rq["questions"] or rq["questions"][0][1] not in (2, 15, 33)):
-                continue   # (RFC 3596 3 names the queries for NS, SRV and MX; a reply to ANY has no additional processing at BIND)
-            have = {(r["name"], r["type"]) for r in rp["rrs"] if r["section"] == "ar"}
-            limit = 65535
-            if TRANSPORT == "udp":
-                limit = 512
-                for r in opt_of(rq):
-                    limit = max(512, r["class"])
-            for r in rp["rrs"]:
-                if r["section"] == "an" and r["type"] in (2, 15):
-                    for t in rdata_names(rp, r):
-                        for at, count in hist.addresses.get(t, {}).items():
-                            # (RFC 2181 9: the entire RRset of additional data that does not fit is left out, without TC: the whole address RRset
-                            # as an earlier authoritative answer showed it, one 16 / 28 octet RR per address, must fit in what is left of the limit)
-                            if (t, at) not in have and rp["len"] + count * (16 if at == 1 else 28) <= limit:
-                                return False
-        return True
-    return memo(e, "additional_addresses", compute)
-
-
-# RFC 6891 7: a FORMERR to an OPT-bearing request carries an OPT where the session shows that the responder implements EDNS
-def edns_formerr_has_opt(e):
-    def compute():
-        if not facts_now(e).opt:
-            return True
-        for rq, rp in pairs(e):
-            if rq is not None and rp is not None and opt_of(rq) and rp["rcode"] == 1 and not opt_of(rp):
-                return False
-        return True
-    return memo(e, "edns_formerr_has_opt", compute)
-
-
-# RFC 6891 7: a responder that does not implement EDNS (an earlier plain OPT query was answered FORMERR without OPT) answers every query with an OPT
-# (an AXFR query with an OPT included, RFC 5936 2.1.5) with FORMERR and sends no OPT
-def no_opt_without_edns(e):
-    def compute():
-        if not session_state(e)[1].no_edns:
-            return True
-        return all(rp is None or (not opt_of(rp) and (rq is None or not opt_of(rq) or rp["rcode"] == 1)) for rq, rp in pairs(e))
-    return memo(e, "no_opt_without_edns", compute)
-
-
-# RFC 6891 6.1.2: option codes a responder does not understand are ignored: the unassigned codes of sent queries are never answered
-# with FORMERR by a responder that implements EDNS (shown by an OPT in this or an earlier reply)
-def unknown_options_ignored(e):
-    def compute():
-        facts = facts_now(e)
-        for rq, rp in pairs(e):
-            if rq is None or rp is None or not rq["questions"] or rq["questions"][0][2] != 1 or rq["questions"][0][1] >= 128:
-                continue   # (other QCLASS values and the TYPE range 128-255 reserved for query/meta types draw FORMERR/REFUSED/NOTIMP at some servers)
-            if unsupported_version(rq) or rp["rcode"] != 1 or not (opt_of(rp) or facts.opt):
-                continue
-            msg = rq["msg"]
-            for r in opt_of(rq):
-                off, end = r["rdoff"], r["rdoff"] + r["rdlen"]
-                while off + 4 <= end:
-                    code, length = struct.unpack(">HH", msg[off:off + 4])
-                    if 100 <= code <= 20000 or 27000 <= code <= 65534:
-                        return False
-                    off += 4 + length
-        return True
-    return memo(e, "unknown_options_ignored", compute)
-
-
-# RFC 4343 3: names are compared case-insensitively, so a name that an earlier authoritative reply of the session answered is not
-# answered with a name error later (whatever the case of the QNAME)
-def qname_case_insensitive(e):
-    def compute():
-        answered = session_state(e)[1].answered
-        for rq, rp in pairs(e):
-            if rq is None or rp is None or rq["opcode"] != 0 or len(rq["questions"]) != 1 or rq["questions"][0][2] != 1:
-                continue
-            if rp["aa"] and rp["rcode"] == 3 and rp["an"] == 0 and rq["questions"][0][0] in answered:
-                return False
-        return True
-    return memo(e, "qname_case_insensitive", compute)
-
-
-# RFC 1034 4.3.4 / RFC 2181 7.1: an SOA added to a reply belongs in the authority section (the Answer section for SOA/ANY queries); it is the SOA of the
-# zone the data or the name error comes from: an ancestor of the name the answer ends on (after the CNAME chain of the reply)
-def soa_placement(rq, rp):
-    if rq["opcode"] != 0 or not rq["questions"]:
-        return True
-    qtype = rq["questions"][0][1]
-    final = final_name(rq, rp)[0]
-    for r in rp["rrs"]:
-        if r["type"] == 6:
-            if r["section"] == "ar":
-                return False
-            if r["section"] == "an" and qtype not in (6, 255, 252, 251):
-                return False
-            if r["section"] == "ns" and not under(final, r["name"]):
-                return False
-    return True
-
-
-# RFC 1034 4.3.4: the SOA of a negative answer is that of the most specific zone the session shows for the name (no SOA of an enclosing zone where an
-# earlier authoritative reply showed the apex of a zone below it that contains the name)
-def soa_zone(e):
-    def compute():
-        apexes = facts_now(e).apexes   # (the replies of this exchange too: a pipelined pair shows the apex in either reply)
-        for rq, rp in pairs(e):
-            if rq is None or rp is None or rq["opcode"] != 0 or len(rq["questions"]) != 1 or not rp["aa"]:
-                continue
-            final = final_name(rq, rp)[0]
-            ds_query = rq["questions"][0][1] == 43
-            for r in rp["rrs"]:
-                # (RFC 4035 3.1.4.1: the DS RRset of a zone lives on the parent side of the cut: a DS query for the apex of a zone the
-                # session shows is answered from the parent zone, whose SOA is not that of the child)
-                if r["type"] == 6 and r["section"] == "ns" and any(
-                        under(final, a) and label_count(a) > label_count(r["name"]) and not (ds_query and a == final)
-                        for a in apexes):
-                    return False
-        return True
-    return memo(e, "soa_zone", compute)
-
-
-# RFC 2181 10.1: a name that owns a CNAME owns no other data (except RRSIG, NSEC, KEY): across the replies of the session, not only within one reply
-def cname_session(e):
-    def compute():
-        return not any(5 in t and t - {5, 25, 46, 47} for t in facts_now(e).types.values())
-    return memo(e, "cname_session", compute)
-
-
-# RFC 6604 3: the RCODE of a reply with a CNAME chain is that of the final query cycle: NOERROR when the chain ends in data of the queried type, and
-# the answer of the session about the name the chain ends on otherwise: NXDOMAIN where an earlier authoritative reply showed it does not exist,
-# NOERROR where one showed it exists (the chain is followed in the reply itself)
-def xname_final(e):
-    def compute():
-        hist = session_state(e)[1]
-        for rq, rp in pairs(e):
-            if rq is None or rp is None or rq["opcode"] != 0 or not rq["questions"] or rp["tc"] or not rp["aa"]:
-                continue
-            name, hops = final_name(rq, rp)
-            if not hops or any(r["section"] == "an" and r["name"] == name and r["type"] != 5 for r in rp["rrs"]):
-                continue
-            if (rp["rcode"] == 0 and name in hist.absent) or (rp["rcode"] == 3 and name in hist.answered):
-                return False
-        return True
-    return memo(e, "xname_final", compute)
-
-
-# RFC 6604 3: the RCODE of a reply with a CNAME chain is that of the final query cycle: NOERROR when the chain ends in data of the
-# queried type
-def final_name(rq, rp):
-    """(the name after the CNAME chain of the answer, the number of CNAMEs followed)"""
-    name = rq["questions"][0][0]
-    if rq["questions"][0][1] in (5, 255):
-        return name, 0   # a CNAME query and an ANY query are answered by the CNAME itself: the chain is not followed
-    aliases = {}
-    for r in rp["rrs"]:
-        if r["section"] == "an" and r["type"] == 5:
-            target = decode_name(rp["msg"], r["rdoff"])
-            if target is not None:
-                aliases[r["name"]] = target[0]
-    hops = 0
-    while name in aliases and hops < 20:
-        name = aliases[name]
-        hops += 1
-    return name, hops
-
-
-def xname_rcode(rq, rp):
-    if rq["opcode"] != 0 or not rq["questions"] or rp["tc"]:
-        return True
-    qtype = rq["questions"][0][1]
-    name, hops = final_name(rq, rp)
-    if hops and rp["rcode"] != 0 and any(r["section"] == "an" and r["name"] == name and (r["type"] == qtype or qtype == 255)
-                                         for r in rp["rrs"]):
-        return False
-    return True
-
-
-# RFC 4035 3 / 3.2.2: a security-aware name server MUST copy the CD bit of a query into the response; RFC 4035 3.1.6 says it SHOULD clear CD when
-# composing an authoritative response, the conflict is not settled, so authoritative replies (AA = 1) are not judged.  Every other reply (a referral, a
-# REFUSED, an error) is judged wherever the server is shown security-aware: an OPT with DO in the reply, or an RRSIG RR in the session (a DS or DNSKEY RR alone is zone data a server may serve unaware)
-def cd_copied(e):
-    def compute():
-        facts = facts_now(e)
-        for rq, rp in pairs(e):
-            if rq is None or rp is None or rq["opcode"] != 0 or rp["aa"] or (rq["questions"] and rq["questions"][0][1] == 252):
-                continue   # (the CD bit of an AXFR query is "n/a", RFC 5936 2.1.1; the replies' Z, AD and CD are zero)
-            aware = any((r["ttl"] >> 15) & 1 for r in opt_of(rp)) or facts.rrsig_seen
-            if aware and rq["cd"] != rp["cd"]:
-                return False
-        return True
-    return memo(e, "cd_copied", compute)
-
-
-# --- DNSSEC (RFC 4033-4035): what a reply to a DO query from a signed zone must show.  A zone is shown signed by RRSIG signer names and
-# of the replies of the session (this reply included; a DNSKEY RRset served as plain data shows no signed zone); names below a known zone cut belong to the child zone.
-def do_query(rq):
-    return any((r["ttl"] >> 15) & 1 for r in opt_of(rq))
-
-
-def labels_of(name):
-    return [x for x in name.split(b".") if x]
-
-
-def zone_signed(name, facts):
-    """The zone of name is shown signed: a signer name of the session is above it, and no apex shown below the signer contains it (a zone the session shows without a
-    signer, served below a signed zone).  A name below a cut the session shows belongs to the child zone: it is signed only where the session shows a signer
-    at or below that cut (a signed child zone)."""
-    signers = [z for z in facts.signers if under(name, z)]
-    if not signers:
-        return False
-    best = max(signers, key=label_count)
-    for c in facts.cuts:
-        if name != c and under(name, c) and not under(best, c):
-            return False
-    return not any(under(name, a) and label_count(a) > label_count(best) for a in facts.apexes)
-
-
-def zone_shown(name, facts, rp=None):
-    """The zone of name is shown signed: zone_signed (an RRSIG signer or a zone key DNSKEY above it), an NSEC in the reply being judged, or an NSEC an earlier reply of
-    the session showed in the same zone (a reply to a query without DO shows an NSEC for the NSEC type without any RRSIG), or a DS RRset at or above the name (a secure
-    delegation): the zone is the deepest apex the session
-    shows above the name, and the NSEC owner is in it, not below one of its cuts nor in a zone below it."""
-    if zone_signed(name, facts) or (rp is not None and nsec_shown(rp)):
-        return True
-    if any(under(name, d) for d in facts.ds):
-        return True   # (RFC 4035 2.4: a DS RRset shows the zone below the cut signed, a secure delegation)
-    apexes = [a for a in facts.apexes if under(name, a)]
-    if not apexes or not facts.nsec_owners:
-        return False
-    z = max(apexes, key=label_count)
-    deeper = [a for a in facts.apexes if label_count(a) > label_count(z)]
-    cuts = [c for c in facts.cuts if c != z and under(c, z)]
-    return any(under(o, z) and not any(under(o, a) for a in deeper) and not any(o != c and under(o, c) for c in cuts) for o in facts.nsec_owners)
-
-
-def nsec_shown(rp):
-    """An NSEC RR in a reply shows a signed zone (NSEC RRs exist only there)."""
-    return any(r["type"] == 47 for r in rp["rrs"])
-
-
-def rrsigs_of(rp):
-    """[(section, owner, covered type, algorithm, labels, signer, record)] of the RRSIG RRs of a reply"""
-    c = rp.get("_sigs")
-    if c is None:
-        c = []
-        msg = rp["msg"]
-        for r in rp["rrs"]:
-            if r["type"] == 46 and r["rdlen"] >= 19:
-                o = r["rdoff"]
-                signer = decode_name(msg, o + 18)
-                c.append((r["section"], r["name"], struct.unpack(">H", msg[o:o + 2])[0], msg[o + 2], msg[o + 3],
-                          signer[0] if signer else None, r))
-        rp["_sigs"] = c
-    return c
-
-
-def nsec_records(rp):
-    """[(owner, next domain name, type set or None, record)] of the NSEC RRs of the authority section"""
-    c = rp.get("_nsecs")
-    if c is None:
-        c = []
-        msg = rp["msg"]
-        for r in rp["rrs"]:
-            if r["type"] == 47 and r["section"] == "ns":
-                end = r["rdoff"] + r["rdlen"]
-                nxt = decode_name(msg, r["rdoff"])
-                after = uncompressed_name_end(msg, r["rdoff"], end)
-                types = type_bitmap(msg, after, end) if after is not None else None
-                c.append((r["name"], nxt[0] if nxt else None, types, r))
-        rp["_nsecs"] = c
-    return c
-
-
-def canonical_key(name):
-    return [label for label in reversed(name.split(b".")) if label]
-
-
-# RFC 4034 6.1: canonical name order (labels from the right, lower case); an NSEC covers the names between its owner and its next domain
-# name, the last NSEC wraps around to the apex
-def nsec_covers(owner, nxt, name):
-    o, n, q = canonical_key(owner), canonical_key(nxt), canonical_key(name)
-    return (o < q < n) or (n <= o and (q > o or q < n))
-
-
-def closest_encloser(name, nsecs):
-    """RFC 4035 3.1.3.2: the closest encloser, from the NSEC that covers the name"""
-    best = []
-    la = labels_of(name)
-    for owner, nxt, types, r in nsecs:
-        if nxt is not None and nsec_covers(owner, nxt, name):
-            for other in (owner, nxt):
-                lb = labels_of(other)
-                n = 0
-                while n < min(len(la), len(lb)) and la[-1 - n] == lb[-1 - n]:
-                    n += 1
-                if n > len(best):
-                    best = la[len(la) - n:]
-    return b".".join(best)
-
-
-# RFC 4035 3.1.1: in a signed zone the RRsets of the Answer section of a DO reply come with their RRSIGs in that section
-def signed_answers(e):
-    def compute():
-        facts = facts_now(e)
-        for rq, rp in pairs(e):
-            if (rq is None or rp is None or rp["tc"] or not rp["aa"] or not rq["questions"] or not do_query(rq)
-                    or rq["questions"][0][1] in (251, 252)):
-                continue   # (RFC 4035 3.1.5: DNSSEC does not change the zone transfer process, IXFR included)
-            covered = {(x[1], x[2]) for x in rrsigs_of(rp) if x[0] == "an"}
-            covered_ar = {(x[1], x[2]) for x in rrsigs_of(rp) if x[0] == "ar"}
-            limit = 65535
-            if TRANSPORT == "udp":
-                limit = 512
-                for o in opt_of(rq):
-                    limit = max(512, o["class"])
-            for r in rp["rrs"]:
-                # RFC 4035 3.1.1: a signed RRset placed in the Additional section comes with its RRSIGs there; where space does not permit both the RRset and its
-                # RRSIGs the RRSIGs may be dropped (an RRSIG RR takes at least 32 octets)
-                if (r["section"] == "ar" and r["type"] not in (41, 46) and (r["name"], r["type"]) not in covered_ar and zone_signed(r["name"], facts)
-                        and rp["len"] + 32 <= min(limit, facts.maxlen)):
-                    return False
-            dnames = {r["name"] for r in rp["rrs"] if r["section"] == "an" and r["type"] == 39}
-            for r in rp["rrs"]:
-                if r["type"] == 5 and any(r["name"] != d and under(r["name"], d) for d in dnames):
-                    continue   # RFC 4035 3: a CNAME synthesized from a DNAME is not signed (SHOULD NOT)
-                # (RFC 4035 2.4: a DS RRset is always signed)
-                if (r["section"] == "an" and r["type"] not in (41, 46) and (r["name"], r["type"]) not in covered
-                        and (r["type"] == 43 or zone_shown(r["name"], facts, rp))):
-                    return False
-        return True
-    return memo(e, "signed_answers", compute)
-
-
-# RFC 4035 3.1.1 / 3.1.4: the SOA, NS, DS and NSEC RRsets of the Authority section of a DO reply come with their RRSIGs: the RRsets of
-# the signed zone of an authoritative reply; the DS and NSEC RRsets of a referral (whose NS RRset is not signed, RFC 4035 2.2)
-def authority_signed(e):
-    def compute():
-        facts = facts_now(e)
-        for rq, rp in pairs(e):
-            if (rq is None or rp is None or rp["tc"] or rq["opcode"] != 0 or rp["opcode"] != 0 or not do_query(rq)
-                    or any(q[1] in (251, 252) for q in rq["questions"])):
-                continue   # (RFC 4035 3.1.5: DNSSEC does not change the zone transfer process)
-            sigs = {(x[1], x[2]) for x in rrsigs_of(rp) if x[0] == "ns"}
-            for r in rp["rrs"]:
-                if r["section"] != "ns":
-                    continue
-                if rp["aa"]:
-                    if (r["type"] in (2, 6, 43, 47) and (r["type"] == 43 or zone_shown(r["name"], facts, rp))
-                            and (r["name"], r["type"]) not in sigs):
-                        return False
-                elif r["type"] in (43, 47) and (r["name"], r["type"]) not in sigs:
-                    return False
-        return True
-    return memo(e, "authority_signed", compute)
-
-
-# RFC 4035 3.1.3 / 3.1.3.1 / 3.1.3.2 / 3.1.3.4: an authoritative negative answer to a DO query from a signed zone: the SOA and the NSECs
-# with their RRSIGs; no data: the NSEC of the name whose type bit map lacks the type (for an empty non-terminal the NSEC covering it; for a
-# wildcard the NSEC of the wildcard and the NSEC covering the next closer name); name error: the NSEC covering the name and the NSEC
-# covering the wildcard at the closest encloser.  NSEC3 (RFC 5155, left out by the manifest) is accepted without these rules.
-def negative_proofs(e):
-    def compute():
-        facts = facts_now(e)
-        for rq, rp in pairs(e):
-            if (rq is None or rp is None or rp["tc"] or not rp["aa"] or rq["opcode"] != 0 or rp["opcode"] != 0
-                    or len(rq["questions"]) != 1 or not do_query(rq) or rp["rcode"] not in (0, 3) or full_rcode(rp) != rp["rcode"]):
-                continue   # (an extended RCODE in the OPT of the reply makes it no NOERROR / NXDOMAIN answer)
-            qname, qtype, qclass = rq["questions"][0][:3]
-            if qtype in (251, 252) or qclass != 1:
-                continue   # (a transfer query has no negative answer of this kind)
-            name, hops = final_name(rq, rp)
-            authority = [r for r in rp["rrs"] if r["section"] == "ns"]
-            if any(r["type"] == 50 for r in authority) or not zone_shown(name, facts, rp):
-                continue
-            if rp["rcode"] == 0 and (any(r["section"] == "an" and r["name"] == name and (r["type"] != 46 or qtype == 46) for r in rp["rrs"])
-                                     or (any(r["type"] == 2 for r in authority) and not any(r["type"] == 6 for r in authority))):
-                continue   # (a referral: NS and no SOA; an NS RRset next to the SOA is a no-data answer, RFC 2308 2.2)
-            nsecs = nsec_records(rp)
-            sigs = {(x[1], x[2]) for x in rrsigs_of(rp) if x[0] == "ns"}
-            soa = [r for r in authority if r["type"] == 6]
-            if not soa or (soa[0]["name"], 6) not in sigs or not nsecs:
-                return False
-            if any(x[1] is None or x[2] is None or (x[0], 47) not in sigs for x in nsecs):
-                return False
-            if rp["rcode"] == 3:
-                if not any(nsec_covers(x[0], x[1], name) for x in nsecs):
-                    return False
-                ce = closest_encloser(name, nsecs)
-                wildcard = b"*." + ce if ce else b"*"
-                if not any(nsec_covers(x[0], x[1], wildcard) for x in nsecs):
-                    return False
-                continue
-            ok = False
-            for x in nsecs:
-                if x[0] == name:
-                    ok = qtype not in x[2]
-                    break
-            else:
-                for y in nsecs:
-                    if nsec_covers(y[0], y[1], name) and under(y[1], name):
-                        ok = True   # empty non-terminal
-                    lab = labels_of(y[0])
-                    if lab and lab[0] == b"*":
-                        zone = b".".join(lab[1:])
-                        if name != zone and under(name, zone):
-                            ln = labels_of(name)
-                            nc = b".".join(ln[len(ln) - len(lab):])   # next closer name
-                            if qtype not in y[2] and any(nsec_covers(z[0], z[1], nc) for z in nsecs):
-                                ok = True
-            if not ok:
-                return False
-        return True
-    return memo(e, "negative_proofs", compute)
-
-
-# RFC 4035 3.1.3.3: a wildcard-expanded answer (an RRSIG whose Labels field is smaller than the label count of its owner) to a DO query
-# comes with the NSEC (and its RRSIG) proving that no closer match exists
-def wildcard_answer(e):
-    def compute():
-        for rq, rp in pairs(e):
-            if rq is None or rp is None or rp["tc"] or not rp["aa"] or rp["rcode"] != 0 or not do_query(rq) or rq["opcode"] != 0:
-                continue
-            if any(r["type"] == 50 for r in rp["rrs"] if r["section"] == "ns") or any(
-                    q[1] in (46, 47) for q in rq["questions"]):
-                continue   # (a query for the NSEC or RRSIG type asks for the DNSSEC RRs themselves, which carry no proof of their own expansion)
-            nsecs = nsec_records(rp)
-            sigs = {(x[1], x[2]) for x in rrsigs_of(rp) if x[0] == "ns"}
-            for x in rrsigs_of(rp):
-                if x[0] != "an":
-                    continue
-                owner_labels = labels_of(x[1])
-                count = len(owner_labels) - (1 if owner_labels[:1] == [b"*"] else 0)
-                if x[4] < count:
-                    nc = b".".join(owner_labels[-(x[4] + 1):])
-                    if not any(nsec_covers(z[0], z[1], nc) and (z[0], 47) in sigs for z in nsecs):
-                        return False
-        return True
-    return memo(e, "wildcard_answer", compute)
-
-
-# RFC 4035 3.1.4: a referral to a DO query from a signed zone carries the DS RRset with its RRSIG, or the NSEC (with its RRSIG, its type bit
-# map lacking DS) proving there is none, and then the NS RRset comes first; the NS RRset and the glue are not signed (RFC 4035 2.2)
-def referral_signed(e):
-    def compute():
-        facts = facts_now(e)
-        for rq, rp in pairs(e):
-            if (rq is None or rp is None or rp["tc"] or rq["opcode"] != 0 or not do_query(rq) or rp["aa"] or rp["rcode"] != 0
-                    or rp["an"] != 0):
-                continue
-            authority = [r for r in rp["rrs"] if r["section"] == "ns"]
-            ns = [r for r in authority if r["type"] == 2]
-            if not ns or any(r["type"] == 6 for r in authority):
-                continue
-            cut = ns[0]["name"]
-            types = [r["type"] for r in authority]
-            if not (zone_signed(cut, facts) or any(t in (43, 46, 47) for t in types)):
-                continue
-            sigs = {(x[1], x[2]) for x in rrsigs_of(rp) if x[0] == "ns"}
-            if (cut, 2) in sigs:
-                return False
-            for x in rrsigs_of(rp):
-                if x[0] == "ar" and x[2] in (1, 28) and x[1] != cut and under(x[1], cut):
-                    return False
-            if 50 in types:
-                continue
-            nsec = [x for x in nsec_records(rp) if x[0] == cut]
-            if any(r["type"] == 43 and r["name"] == cut for r in authority):
-                if (cut, 43) not in sigs:
-                    return False
-            elif nsec:
-                if nsec[0][2] is None or 43 in nsec[0][2] or 2 not in nsec[0][2] or (cut, 47) not in sigs:
-                    return False
-                last_ns = max(i for i, r in enumerate(authority) if r["type"] == 2)
-                first_nsec = min(i for i, r in enumerate(authority)
-                                 if r["type"] == 47 or (r["type"] == 46 and (r["name"], 47) in sigs and r["rdlen"] >= 2
-                                                        and struct.unpack(">H", rp["msg"][r["rdoff"]:r["rdoff"] + 2])[0] == 47))
-                if last_ns > first_nsec:
-                    return False
-            else:
-                return False
-        return True
-    return memo(e, "referral_signed", compute)
-
-
-# RFC 4034 3 / RFC 4035 2.2: an RRSIG has the class and TTL of the RRset it covers, its Original TTL is not below that TTL, its Labels field does not
-# exceed the owner's label count (without a leading wildcard label), RRSIG RRsets are not signed; its Signer's Name is the name of the zone of the covered
-# RRset: the owner itself for an SOA, DNSKEY or NS RRset (an RRSIG over an NS RRset exists only at the apex: the NS RRset of a delegation is not signed),
-# the closest apex the session shows above the owner otherwise (the parent's for a DS RRset and an NSEC at a cut); where the session shows the DNSKEY
-# RRset of the signer, Algorithm and Key Tag name a zone key with protocol 3 in it (several keys may share a tag: one of them must match)
-def rrsig_rules(e):
-    def compute():
-        facts = facts_now(e)
-        zones = facts.apexes | facts.signers
-        for rq, rp in pairs(e):
-            if rp is None:
-                continue
-            msg = rp["msg"]
-            by_set = {}
-            for r in rp["rrs"]:
-                by_set.setdefault((r["name"], r["type"], r["class"]), []).append(r)
-            for section, owner, covered, alg, labels, signer, r in rrsigs_of(rp):
-                o = r["rdoff"]
-                if covered == 46 or signer is None:
-                    return False
-                original_ttl = struct.unpack(">I", msg[o + 4:o + 8])[0]
-                tag = struct.unpack(">H", msg[o + 16:o + 18])[0]
-                owner_labels = labels_of(owner)
-                if owner_labels[:1] == [b"*"]:
-                    owner_labels = owner_labels[1:]
-                if labels > len(owner_labels) or not under(owner, signer):
-                    return False
-                if covered in (2, 6, 48) and signer != owner:
-                    return False
-                if covered == 2 and owner in facts.cuts:
-                    return False
-                parent_side = covered == 43 or (covered == 47 and owner in facts.cuts)
-                candidates = [z for z in zones if z != b"" and under(owner, z) and not (parent_side and z == owner)]
-                if candidates and signer != max(candidates, key=label_count):
-                    return False
-                if parent_side and signer == owner:
-                    return False
-                for key, group in by_set.items():
-                    if key[0] == owner and key[1] == covered:
-                        for c in group:
-                            # (the RRset TTL is the Original TTL, or lower where the server lowered it, e.g. BIND's TTL 0 for the SOA of a negative
-                            # answer to an SOA query: RFC 4034 3.1.4 defines Original TTL as the TTL in the zone, RFC 4034 3 requires the RRSIG's TTL
-                            # to equal the TTL of the RRset it covers)
-                            if c["class"] != r["class"] or eff_ttl(c["ttl"]) != eff_ttl(r["ttl"]) or eff_ttl(c["ttl"]) > eff_ttl(original_ttl):
-                                return False
-        # (RFC 4035 2.2: the NS RRset at a cut and glue address RRsets below it are not signed: no RRSIG of the session covers them, whichever exchange showed it)
-        for owner, covered in facts.sigcover:
-            if covered == 2 and owner in facts.cuts and owner not in facts.apexes:
-                return False
-            if covered in (1, 28) and any(owner != c and under(owner, c) and c not in facts.apexes for c in facts.cuts):
-                return False
-        # (RFC 4034 B / RFC 4035 5.3.1: the Key Tag of every RRSIG of the session, from whichever exchange, against the DNSKEY RRset the session shows for its signer,
-        # whichever came first)
-        for signer, tag, alg in facts.sigkeys:
-            keys = facts.dnskeys.get(signer)
-            if keys and not any(k[2] == alg and k[1] == 3 and k[0] & 0x100 for k in keys.get(tag, ())):
-                return False
-        return True
-    return memo(e, "rrsig_rules", compute)
-
-
-# RFC 4034 3.1.8 / RFC 4035 5.3.1: the Signature of an RRSIG is a signature over the RRSIG RDATA (without the signature) and the canonical form
-# (RFC 4034 6.2, 6.3) of the covered RRset, made with the DNSKEY the Key Tag, Algorithm and Signer's Name name.  Verified where the session shows
-# that DNSKEY: ECDSAP256SHA256 (13) and RSA/SHA-1, RSA/SHA-256, RSA/SHA-512 (5, 7, 8, 10); other algorithms are not checked.
-P256 = (2 ** 256 - 2 ** 224 + 2 ** 192 + 2 ** 96 - 1, -3, 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b,
-        0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551,
-        0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296, 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5)
-
-
-def ec_add(P, Q, curve):
-    if P is None:
-        return Q
-    if Q is None:
-        return P
-    p, a = curve[0], curve[1]
-    x1, y1 = P
-    x2, y2 = Q
-    if x1 == x2:
-        if (y1 + y2) % p == 0:
-            return None
-        lam = (3 * x1 * x1 + a) * pow(2 * y1, -1, p) % p
-    else:
-        lam = (y2 - y1) * pow(x2 - x1, -1, p) % p
-    x3 = (lam * lam - x1 - x2) % p
-    return (x3, (lam * (x1 - x3) - y1) % p)
-
-
-def ec_mul(k, P, curve):
-    result = None
-    while k:
-        if k & 1:
-            result = ec_add(result, P, curve)
-        P = ec_add(P, P, curve)
-        k >>= 1
-    return result
-
-
-def ecdsa_verify(curve, public, digest, r, s):
-    p, a, b, n, gx, gy = curve
-    x, y = public
-    if not (0 < r < n and 0 < s < n) or (y * y - (x * x * x + a * x + b)) % p != 0:
-        return False
-    w = pow(s, -1, n)
-    e = int.from_bytes(digest, "big")
-    point = ec_add(ec_mul(e * w % n, (gx, gy), curve), ec_mul(r * w % n, (x, y), curve), curve)
-    return point is not None and point[0] % n == r
-
-
-RSA_PREFIX = {"sha1": bytes.fromhex("3021300906052b0e03021a05000414"),
-              "sha256": bytes.fromhex("3031300d060960864801650304020105000420"),
-              "sha512": bytes.fromhex("3051300d060960864801650304020305000440")}
-
-
-def rsa_verify(public, signature, hash_name, digest):
-    if len(public) < 3:
-        return False
-    if public[0] == 0:
-        elen, off = int.from_bytes(public[1:3], "big"), 3
-    else:
-        elen, off = public[0], 1
-    exponent, modulus = int.from_bytes(public[off:off + elen], "big"), int.from_bytes(public[off + elen:], "big")
-    if modulus == 0:
-        return False
-    k = (modulus.bit_length() + 7) // 8
-    t = RSA_PREFIX[hash_name] + digest
-    expected = b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t
-    return pow(int.from_bytes(signature, "big"), exponent, modulus).to_bytes(k, "big") == expected
-
-
-NAME_TYPES = (2, 3, 4, 5, 7, 8, 9, 12)
-
-
-def canonical_rdata(rp, r):
-    """RDATA in canonical form (RFC 4034 6.2: names inside lower-cased and uncompressed), None where this grammar cannot tell it."""
-    msg, o, n, t = rp["msg"], r["rdoff"], r["rdlen"], r["type"]
-    if t in NAME_TYPES:
-        d = decode_name(msg, o)
-        return wire_name(d[0]) if d else None
-    if t == 15:
-        d = decode_name(msg, o + 2)
-        return msg[o:o + 2] + wire_name(d[0]) if d else None
-    if t in (6, 14):
-        d1 = decode_name(msg, o)
-        d2 = decode_name(msg, d1[1]) if d1 else None
-        return wire_name(d1[0]) + wire_name(d2[0]) + msg[d2[1]:o + n] if d2 else None
-    if t in (17, 18, 21, 24, 26, 30, 33, 35, 36, 38, 39):
-        return None   # RDATA with names this grammar does not parse
-    return msg[o:o + n]
-
-
-def signature_input(rp, sig, group):
-    """Data an RRSIG signs, or None; sig is an item of rrsigs_of, group the RRs of the covered RRset."""
-    section, owner, covered, alg, labels, signer, r = sig
-    msg, o = rp["msg"], r["rdoff"]
-    signer_end = uncompressed_name_end(msg, o + 18, o + r["rdlen"])
-    if signer_end is None:
-        return None, None
-    owner_labels = labels_of(owner)
-    count = len(owner_labels) - (1 if owner_labels[:1] == [b"*"] else 0)
-    owner_wire = wire_name(owner) if labels >= count else wire_name(b".".join([b"*"] + owner_labels[len(owner_labels) - labels:]))
-    original_ttl = msg[o + 4:o + 8]
-    items = set()
-    for g in group:
-        rdata = canonical_rdata(rp, g)
-        if rdata is None:
-            return None, None
-        items.add((rdata, owner_wire + struct.pack(">HH", g["type"], g["class"]) + original_ttl + struct.pack(">H", len(rdata)) + rdata))
-    data = msg[o:o + 18] + wire_name(signer) + b"".join(x[1] for x in sorted(items))
-    return data, msg[signer_end:o + r["rdlen"]]
-
-
-def signatures_valid(e):
-    def compute():
-        facts = facts_now(e)
-        for rq, rp in pairs(e):
-            if rp is None or rp["tc"]:
-                continue
-            for sig in rrsigs_of(rp):
-                section, owner, covered, alg, labels, signer, r = sig
-                keys = facts.dnskeys.get(signer)
-                if not keys or alg not in (5, 7, 8, 10, 13):
-                    continue
-                tag = struct.unpack(">H", rp["msg"][r["rdoff"] + 16:r["rdoff"] + 18])[0]
-                candidates = [k for k in keys.get(tag, ()) if k[2] == alg]
-                if not candidates:
-                    continue
-                group = [g for g in rp["rrs"] if g["section"] == section and g["name"] == owner and g["type"] == covered and g["class"] == r["class"]]
-                if not group:
-                    continue
-                data, signature = signature_input(rp, sig, group)
-                if data is None:
-                    continue
-                ok = False
-                for key in candidates:
-                    public = key[3][4:]
-                    if alg == 13:
-                        if len(public) == 64 and len(signature) == 64:
-                            ok = ecdsa_verify(P256, (int.from_bytes(public[:32], "big"), int.from_bytes(public[32:], "big")),
-                                              hashlib.sha256(data).digest(), int.from_bytes(signature[:32], "big"), int.from_bytes(signature[32:], "big"))
-                    else:
-                        name = {5: "sha1", 7: "sha1", 8: "sha256", 10: "sha512"}[alg]
-                        ok = rsa_verify(public, signature, name, hashlib.new(name, data).digest())
-                    if ok:
-                        break
-                if not ok:
-                    return False
-        return True
-    return memo(e, "signatures_valid", compute)
-
-
-# RFC 4034 5 / RFC 4035 2.4: a DS RRset is never at a zone apex (an SOA owner the session shows, in whatever order); every DS RR of the session, whichever
-# exchange showed it, is compared with the DNSKEYs of its owner the session shows (in whatever order): the DS matches one of them: Key Tag and Algorithm are the key's and the Digest is the digest of owner name and DNSKEY RDATA
-# (digest types 1, 2 and 4), found by the digest as well as by the claimed tag
-def ds_rules(e):
-    def compute():
-        facts = facts_now(e)
-        # RFC 4035 2.4: a DS RRset is never at the apex of the zone it lives in: its RRSIG is not made by the zone that owns the name (a server
-        # that is authoritative for the parent and the child shows the same name as DS owner of the parent and as SOA owner of the child)
-        if any(owner == signer for owner, signer in facts.ds_signers):
-            return False
-        for owner, entries in facts.ds.items():
-            keys = facts.dnskeys.get(owner, {})
-            if not keys:
-                continue   # RFC 4035 2.4: a DS SHOULD name a DNSKEY of the child apex; none shown, nothing to compare
-            for tag, alg, dtype, digest in entries:
-                hash_name = {1: "sha1", 2: "sha256", 4: "sha384"}.get(dtype)
-                named = []
-                if hash_name is not None:
-                    named = [(t, k) for t, ks in keys.items() for k in ks
-                             if hashlib.new(hash_name, wire_name(owner) + k[3]).digest() == digest]
-                if named:
-                    if not any(t == tag and k[2] == alg for t, k in named):
-                        return False   # the digest names a DNSKEY whose tag or algorithm the DS does not carry
-                    continue
-                if any(k[2] == alg for k in keys.get(tag, ())):
-                    if hash_name is not None:
-                        return False   # the DNSKEY the tag and algorithm name has another digest
-                elif keys.get(tag):
-                    return False       # a DNSKEY of that tag is shown, none of that algorithm
-        return True
-    return memo(e, "ds_rules", compute)
-
-
-# RFC 4035 2.2: each signed RRset of any section of a reply (authoritative or a referral, Additional section included) has an RRSIG with each algorithm of the
-# apex DNSKEY RRset of its signer shown in the session; the apex DNSKEY RRset has one for each algorithm of the DS RRset shown for it
-def signing_algorithms(e):
-    def compute():
-        facts = facts_now(e)
-        for rq, rp in pairs(e):
-            if rq is None or rp is None or rp["tc"] or rq["opcode"] != 0 or not do_query(rq):
-                continue
-            sigs = rrsigs_of(rp)
-            for section in ("an", "ns", "ar"):
-                for name, rtype in {(r["name"], r["type"]) for r in rp["rrs"] if r["section"] == section and r["type"] not in (41, 46)}:
-                    mine = [x for x in sigs if x[0] == section and x[1] == name and x[2] == rtype]
-                    if not mine:
-                        continue
-                    got = {x[3] for x in mine}
-                    need = {k[2] for ks in facts.dnskeys.get(mine[0][5], {}).values() for k in ks}
-                    if need and not need <= got:
-                        return False
-                    if rtype == 48:
-                        ds_algs = {d[1] for d in facts.ds.get(name, [])}
-                        if ds_algs and not ds_algs <= got:
-                            return False
-        return True
-    return memo(e, "signing_algorithms", compute)
-
-
-# RFC 4035 3.1.4.1: a server authoritative for a child zone but (shown by a REFUSED for the parent) not for the parent, without recursion,
-# answers a DS query for the child's apex with an authoritative no-data answer (a query with two OPT RRs or an OPT that is not owned by the root is malformed,
-# RFC 6891 6.1.1 / 6.1.2: the reply to it is judged by formerr_reply, not here)
-def ds_at_child_apex(e):
-    def compute():
-        hist = session_state(e)[1]
-        if hist.ra:
-            return True
-        for rq, rp in pairs(e):
-            if rq is None or rp is None or rq.get("odd_opt") or rq["opcode"] != 0 or len(rq["questions"]) != 1 or rq["questions"][0][1] != 43 or rq["questions"][0][2] != 1:
-                continue
-            qname = rq["questions"][0][0]
-            if rp["tc"] or qname not in hist.apexes or b".".join(labels_of(qname)[1:]) not in hist.refused:
-                continue
-            if not (rp["aa"] and rp["rcode"] == 0 and rp["an"] == 0 and any(r["type"] == 6 for r in rp["rrs"] if r["section"] == "ns")):
-                return False
-        return True
-    return memo(e, "ds_at_child_apex", compute)
-
-
-# RFC 4034 4.1.1 / RFC 4035 2.3: glue-only names (names below a zone cut the session shows: a referral, a DS RRset, an NSEC bit map with NS and no SOA) have no NSEC
-# and are no next domain name: the NSEC RRs of every reply of the session (any section), compared with the cuts shown so far
-def nsec_glue(e):
-    def compute():
-        facts = facts_now(e)
-        return not any(n != c and under(n, c) for n in facts.nsec_names for c in facts.cuts if c not in facts.apexes)
-    return memo(e, "nsec_glue", compute)
-
-
-def zone_of(name, facts):
-    """The deepest apex or signer the session shows above name (None when it shows none)."""
-    zones = [z for z in facts.apexes | facts.signers if under(name, z)]
-    return max(zones, key=label_count) if zones else None
-
-
-# RFC 4034 4.1.1 / RFC 4035 2.3: the Next Domain Name of an NSEC is the next owner name in canonical order that has authoritative data or a delegation, and
-# every such name has an NSEC: no NSEC of the session skips a name the session shows to hold authoritative data (an RRSIG showing it is no wildcard
-# expansion) or a delegation in the same zone, and no NSEC owner or next domain name is a name the session shows does not exist (NXDOMAIN)
-def nsec_chain(e):
-    def compute():
-        facts = facts_now(e)
-        if not facts.nsec_pairs:
-            return True
-        names = [n for n in facts.datanames | facts.cuts if not any(n != c and under(n, c) for c in facts.cuts)]
-        zones = {}
-        for a, c in facts.nsec_pairs:
-            if a in facts.absent or c in facts.absent:
-                return False
-            za = zones.get(a, 0)
-            if za == 0:
-                za = zones[a] = zone_of(a, facts)
-            if za is None:
-                continue
-            for b in names:
-                if b == a or b == c or not under(b, za) or not nsec_covers(a, c, b):
-                    continue
-                zb = zones.get(b, 0)
-                if zb == 0:
-                    zb = zones[b] = zone_of(b, facts)
-                if zb == za:
-                    return False
-        return True
-    return memo(e, "nsec_chain", compute)
-
-
-# RFC 4035 2.3 / RFC 4034 4.1.2: the type bit map of an NSEC is the set of the types present at its owner: it names every type the session shows at its owner
-# (authoritative data, the NS RRset at a cut) and none the session shows absent (an authoritative no-data answer for it); the NSEC at a delegation has the NS bit.
-# Every NSEC the session shows, whichever exchange showed it first.
-def nsec_bitmaps(e):
-    def compute():
-        facts = facts_now(e)
-        for owner, maps in facts.nsec_maps.items():
-            have = facts.types.get(owner, set())
-            absent = facts.nodata.get(owner, set()) - {46, 47, 251, 252, 255}
-            for bitmap in maps:
-                if not have <= bitmap or absent & bitmap:
-                    return False
-                if owner in facts.cuts and owner not in facts.apexes and 2 not in bitmap:
-                    return False
-        return True
-    return memo(e, "nsec_bitmaps", compute)
-
-
-# RFC 4035 2.3 / 2.5: every name that holds authoritative data in a signed zone (a CNAME owner included) has an NSEC (and RRSIG) RRset: the NSEC query,
-# to a DO query of the signed zone, for a name the session shows to hold authoritative data is answered with the NSEC
-def cname_nsec(e):
-    def compute():
-        facts = facts_now(e)
-        for rq, rp in pairs(e):
-            if (rq is None or rp is None or rp["tc"] or not rp["aa"] or rp["rcode"] != 0 or not do_query(rq) or rq["opcode"] != 0
-                    or len(rq["questions"]) != 1 or rq["questions"][0][1] != 47 or rq["questions"][0][2] != 1):
-                continue
-            name = rq["questions"][0][0]
-            holds = name in facts.aliases or (name in facts.types and facts.types[name] - {46, 47})
-            if holds and zone_signed(name, facts) and not any(
-                    r["section"] == "an" and r["type"] == 47 and r["name"] == name for r in rp["rrs"]):
-                return False
-        return True
-    return memo(e, "cname_nsec", compute)
-
-
-# RFC 4035 2.1: a signed zone shown to be a secure entry point (a DS RRset for its apex appeared in the session) or signed (an RRSIG names it as signer)
-# has a DNSKEY RRset at its apex
-def dnskey_at_apex(e):
-    def compute():
-        facts = facts_now(e)
-        for rq, rp in pairs(e):
-            if (rq is None or rp is None or rp["tc"] or not rp["aa"] or rp["rcode"] != 0 or rq["opcode"] != 0 or len(rq["questions"]) != 1
-                    or rq["questions"][0][1] != 48 or rq["questions"][0][2] != 1):
-                continue
-            name = rq["questions"][0][0]
-            if (name in facts.ds or name in facts.signers) and name in facts.apexes and not any(r["section"] == "an" and r["type"] == 48 and r["name"] == name for r in rp["rrs"]):
-                return False
-        return True
-    return memo(e, "dnskey_at_apex", compute)
-
-
-# RFC 4035 3.1.5: DNSSEC does not change the zone transfer process; a server "is not required to verify that a zone is properly signed before sending or
-# accepting a zone transfer" (it MAY reject an improperly signed zone), so a transfer is NOT audited for how the zone is signed (RFC 4035 2.2-2.4 bind the
-# signer).  What is mandatory: "the RRSIG, NSEC and DS RRs ... MUST be included in zone transfers of the zone in which they are authoritative data".  A complete
-# transfer (SOA first and last) therefore includes every RRset, and every RRSIG over one, that the replies of the session showed as authoritative data of the
-# zone (RFC 5936 2.2: the transfer is the zone content; a name a wildcard of the transfer may have synthesized is left out).  Only this inclusion check runs.
-def axfr_dnssec(e):
-    def compute():
-        reqs, reps = exchange_messages(e)
-        drs = [decode(r) for r in reps]
-        if not drs or any(d is None for d in drs) or drs[0]["rcode"] != 0:
-            return True
-        owners = {}
-        covered = {}
-        soas = []
-        for d in drs:
-            for r in d["rrs"]:
-                if r["type"] == 41:
-                    continue
-                owners.setdefault(r["name"], set()).add(r["type"])
-                if r["type"] == 6:
-                    soas.append(r["name"])
-                elif r["type"] == 46 and r["rdlen"] >= 2:
-                    covered.setdefault(r["name"], set()).add(struct.unpack(">H", d["msg"][r["rdoff"]:r["rdoff"] + 2])[0])
-        if len(soas) < 2:
-            return True
-        apex = soas[0]
-        facts = facts_now(e)
-        def in_zone(n):
-            deeper = zone_of(n, facts)
-            return under(n, apex) and not (deeper is not None and deeper != apex and label_count(deeper) > label_count(apex)) and not any(
-                n != c and under(n, c) for c in facts.cuts)
-
-        def synthesized(n):
-            labels = labels_of(n)
-            return any(b"*." + b".".join(labels[i:]) in owners for i in range(1, len(labels)))   # (possibly synthesized from a wildcard)
-        for n, ts in facts.types.items():
-            if not in_zone(n):
-                continue
-            if n not in owners:
-                if synthesized(n):
-                    continue
-                return False
-            if not ts <= owners[n]:
-                return False
-        for n, t in facts.sigcover:
-            if n in facts.datanames and n in facts.types and in_zone(n) and not synthesized(n) and t not in covered.get(n, set()):
-                return False   # an RRSIG the session showed for an RRset of the zone is part of the zone
-        return True
-    return memo(e, "axfr_dnssec", compute)
-
-
-where forall <e> in <exchange>: reply_decodes(<e>)
-where forall <e> in <exchange>: qname_case_insensitive(<e>)
-where forall <e> in <exchange>: reply_check(<e>, soa_placement)
-where forall <e> in <exchange>: reply_check(<e>, dnssec_rdata_formats)
-where forall <e> in <exchange>: rrsig_rules(<e>)
-where forall <e> in <exchange>: ds_rules(<e>)
-where forall <e> in <exchange>: signatures_valid(<e>)
-where forall <e> in <exchange>: signed_answers(<e>)
-where forall <e> in <exchange>: signing_algorithms(<e>)
-where forall <e> in <exchange>: authority_signed(<e>)
-where forall <e> in <exchange>: negative_proofs(<e>)
-where forall <e> in <exchange>: wildcard_answer(<e>)
-where forall <e> in <exchange>: referral_signed(<e>)
-where forall <e> in <exchange>: ds_at_child_apex(<e>)
-where forall <e> in <exchange>: nsec_glue(<e>)
-where forall <e> in <exchange>: nsec_bitmaps(<e>)
-where forall <e> in <exchange>: nsec_chain(<e>)
-where forall <e> in <exchange>: cname_nsec(<e>)
-where forall <e> in <exchange>: dnskey_at_apex(<e>)
-where forall <e> in <exchange>: reply_check(<e>, xname_rcode)
-where forall <e> in <exchange>: xname_final(<e>)
-where forall <e> in <exchange>: cname_session(<e>)
-where forall <e> in <exchange>: soa_zone(<e>)
-where forall <e> in <exchange>: reply_check_all(<e>, question_matches)
-where forall <e> in <exchange>: reply_check(<e>, edns_version_limited)
-where forall <e> in <exchange>: cd_copied(<e>)
-where forall <e> in <exchange>: referral_glue(<e>)
-where forall <e> in <exchange>: targets_not_aliases(<e>)
-where forall <e> in <exchange>: no_answer_below_cut(<e>)
-where forall <e> in <exchange>: targets_have_addresses(<e>)
-where forall <e> in <exchange>: additional_addresses(<e>)
-where forall <e> in <exchange>: edns_formerr_has_opt(<e>)
-where forall <e> in <exchange>: no_opt_without_edns(<e>)
-where forall <e> in <exchange>: unknown_options_ignored(<e>)
-where forall <e> in <exchange>: reply_check_all(<e>, reply_qdcount_one)
-where forall <e> in <exchange>: reply_check_all(<e>, id_matches)
-where forall <e> in <exchange>: reply_check_all(<e>, opcode_matches)
-where forall <e> in <exchange>: reply_check(<e>, rd_matches)
-where forall <e> in <exchange>: reply_check(<e>, opt_presence)
-where forall <e> in <exchange>: reply_check(<e>, single_opt)
-where forall <e> in <exchange>: reply_check(<e>, do_copied)
-where forall <e> in <exchange>: reply_check(<e>, udp_size_limit)
-where forall <e> in <exchange>: reply_check(<e>, pointers_backwards)
-where forall <e> in <exchange>: reply_check(<e>, negative_has_soa)
-where forall <e> in <exchange>: reply_check(<e>, rrset_ttl_equal)
-where forall <e> in <exchange>: reply_check(<e>, cname_exclusive)
-where forall <e> in <exchange>: reply_check(<e>, no_dnssec_without_do)
-
-
-where forall <e> in <exchange_pipelined>: <e>..<h_id_second> == next_id(<e>)
-where forall <e> in <exchange_pipelined_same_id>: <e>..<h_id_same> == first_id(<e>)
-where forall <r> in <request_retry>: <r> == retry_request(<r>)
-where forall <r> in <request_retry_second>: <r> == retry_second_request(<r>)
-where forall <r> in <request_retry_iquery>: <r> == retry_request(<r>)
-where forall <r> in <request_retry_status>: <r> == retry_request(<r>)
-where forall <r> in <request_retry_qdcount_zero>: <r> == retry_request(<r>)
-where forall <r> in <request_retry_qdcount_many>: <r> == retry_request(<r>)
-where forall <r> in <request_retry_query_other>: <r> == retry_request(<r>)
-where forall <r> in <request_retry_axfr>: <r> == retry_request(<r>)
-where forall <r> in <request_retry_axfr_other>: <r> == retry_request(<r>)
-# the dependent request: the QNAME is a name an earlier reply of the session named
-where forall <e> in <exchange_follow>: <e>..<qname_follow> == follow_name(<e>)
-
-
-# RFC 5936 2.2: the first message of a transfer copies the question of the query; an error message copies it too (RFC 5936 2.2:
-# "QDCOUNT MUST be 1 if RCODE indicates an error"); the transfer ends with the SOA it began with
-def axfr_checks(e):
-    reqs, reps = exchange_messages(e)
-    if not reqs or not reps:
-        return True
-    rq = decode(reqs[0])
-    drs = [decode(r) for r in reps]
-    if rq is None or any(d is None for d in drs) or not rq["questions"]:
-        return True
-    first = drs[0]
-    if first["rcode"] == 0 and first["questions"] and first["questions"][0][:3] != rq["questions"][0][:3]:
-        return False
-    # RFC 5936 2.2.1 d): the CD bit of a transfer message "MUST" be 0 (mbz); RFC 4035 3.2.2 says the CD bit of the query MUST be copied.  The two MUSTs
-    # conflict only where the query sets CD, so a message sets CD only when the query did.
-    if not rq["msg"][3] & 0x10 and any(r[3] & 0x10 for r in reps):
-        return False
-    for d in drs:
-        if d["rcode"] != 0 and (len(d["questions"]) != 1 or d["questions"][0][:3] != rq["questions"][0][:3]):
-            return False
-    return True
-
-
-def axfr_soa_matches(e):
-    reqs, reps = exchange_messages(e)
-    drs = [decode(r) for r in reps]
-    if not drs or any(d is None for d in drs) or drs[0]["rcode"] != 0:
-        return True
-    soas = [(d, r) for d in drs for r in d["rrs"] if r["type"] == 6]
-    rq = decode(reqs[0])
-    if rq is not None and rq["questions"] and soas and soas[0][1]["name"] != rq["questions"][0][0]:
-        return False   # RFC 5936 2.2: the transfer begins with the SOA of the zone named in the query
-    if len(soas) < 2:
-        return True
-    # compare the class, the decoded names and the five 32-bit fields (names may be compressed differently per message)
-    def canon(d, r):
-        n1 = decode_name(d["msg"], r["rdoff"])
-        n2 = decode_name(d["msg"], n1[1])
-        return (r["name"], r["class"], r["ttl"], n1[0], n2[0], d["msg"][n2[1]:n2[1] + 20])
-    return canon(*soas[0]) == canon(*soas[-1])
-
-
-where forall <e> in <exchange_axfr>: axfr_checks(<e>)
-where forall <e> in <exchange_axfr>: axfr_soa_matches(<e>)
-where forall <e> in <exchange_axfr>: axfr_dnssec(<e>)
-where forall <e> in <exchange_axfr_z_set>: axfr_checks(<e>)
-where forall <e> in <exchange_axfr_z_set>: axfr_soa_matches(<e>)
-where forall <e> in <exchange_axfr_z_set>: axfr_dnssec(<e>)
-
-
-# RFC 6891 6.1.1 / RFC 9619 4: a query with more than one OPT RR, or with OPCODE 0 and QDCOUNT > 1, MUST be answered with RCODE 1 (FORMERR)
-def formerr_reply(e):
-    def compute():
-        return all(rp["rcode"] == 1 for rq, rp in pairs(e) if rq is not None and rp is not None)
-    return memo(e, "formerr_reply", compute)
-
-
-# RFC 6891 6.1.3: a VERSION the responder does not implement MUST be answered with BADVERS (extended RCODE 16); a responder that does not
-# implement EDNS answers FORMERR without OPT (RFC 6891 7): BADVERS is required where the reply itself or an earlier reply of the session
-# shows that the responder implements EDNS
-def bad_version_reply(e):
-    def compute():
-        if not facts_now(e).opt:
-            return True
-        return all(full_rcode(rp) == 16 for rq, rp in pairs(e) if rq is not None and rp is not None)
-    return memo(e, "bad_version_reply", compute)
-
-
-where forall <e> in <exchange_bad_version>: bad_version_reply(<e>)
-where forall <e> in <exchange_two_opt>: formerr_reply(<e>)
-where forall <e> in <exchange_qdcount_many>: formerr_reply(<e>)
-where forall <e> in <exchange_axfr_qdcount_two>: formerr_reply(<e>)
+# ======================================================================================================================
+# PRIMITIVES
+# ======================================================================================================================
+<u16> ::= <byte>{2}                                       # unsigned 16-bit integer, network byte order (RFC 1035 2.3.2)
+<u32> ::= <byte>{4}                                       # unsigned 32-bit integer
+# Fixed counts/lengths (the exchange, not the server, requires these specific values)
+<cnt_0> ::= b'\x00\x00'   # PRIMITIVES
+<cnt_1> ::= b'\x00\x01'   # PRIMITIVES
+<cnt_2> ::= b'\x00\x02'   # PRIMITIVES
+<cnt_3> ::= b'\x00\x03'   # PRIMITIVES
+<cnt_4> ::= b'\x00\x04'   # PRIMITIVES
+<cnt_7> ::= b'\x00\x07'   # PRIMITIVES
+<cnt_8> ::= b'\x00\x08'   # PRIMITIVES
+<cnt_10> ::= b'\x00\x0a'   # PRIMITIVES
+<cnt_11> ::= b'\x00\x0b'   # PRIMITIVES
+<cnt_12> ::= b'\x00\x0c'   # PRIMITIVES
+<cnt_14> ::= b'\x00\x0e'   # PRIMITIVES
+<cnt_20> ::= b'\x00\x14'   # PRIMITIVES
+<cnt_24> ::= b'\x00\x18'   # PRIMITIVES
+<cnt_93> ::= b'\x00\x5d'   # PRIMITIVES
+<cnt_77> ::= b'\x00\x4d'   # PRIMITIVES
+<cnt_62> ::= b'\x00\x3e'   # PRIMITIVES
+<cnt_61> ::= b'\x00\x3d'   # PRIMITIVES
+<cnt_58> ::= b'\x00\x3a'   # PRIMITIVES
+<cnt_57> ::= b'\x00\x39'   # PRIMITIVES
+<cnt_47> ::= b'\x00\x2f'   # PRIMITIVES
+<cnt_33> ::= b'\x00\x21'   # PRIMITIVES
+<cnt_45> ::= b'\x00\x2d'   # PRIMITIVES
+<cnt_49> ::= b'\x00\x31'   # PRIMITIVES
+<cnt_53> ::= b'\x00\x35'   # PRIMITIVES
+<cnt_65> ::= b'\x00\x41'   # PRIMITIVES
+<cnt_50> ::= b'\x00\x32'   # PRIMITIVES
+<cnt_6> ::= b'\x00\x06'   # PRIMITIVES
+<cnt_18> ::= b'\x00\x12'   # PRIMITIVES
+<cnt_54> ::= b'\x00\x36'   # PRIMITIVES
+
+# ======================================================================================================================
+# DOMAIN NAMES -- RFC 1035 3.1 (label syntax), 4.1.4 (compression), RFC 2181 11 (any octet in a label)
+# ======================================================================================================================
+<label_len> ::= rb'[\x01-\x3f]'                           # RFC 1035 3.1: length octet 1..63 (two high bits 00)
+<label> ::= <label_len> <byte>{u16(<label_len>)}          # RFC 1035 3.1 + RFC 2181 11: any octet value in a label
+<root_label> ::= b'\x00'                                  # RFC 1035 3.1: the root label, a zero length octet
+<ptr_hi> ::= rb'[\xc0-\xff]'                              # RFC 1035 4.1.4: two high bits 11 + 6 bits of the offset
+<pointer> ::= <ptr_hi> <byte>                             # RFC 1035 4.1.4: compression pointer (14-bit offset)
+<name_uncompressed> ::= <label>* <root_label>             # RFC 1035 3.1: sequence of labels ending in the root label
+<name> ::= <label>* (<root_label> | <pointer>)            # RFC 1035 4.1.4: a name may end in a pointer
+
+
+# ======================================================================================================================
+# TYPES, CLASSES, TTL -- RFC 1035 3.2.2-3.2.4, RFC 2181 8, and the RFCs that define the types
+# ======================================================================================================================
+<type_a> ::= b'\x00\x01'                                  # RFC 1035 3.2.2: A host address
+<type_ns> ::= b'\x00\x02'                                 # NS authoritative name server
+<type_md> ::= b'\x00\x03'                                 # MD mail destination (obsolete)
+<type_mf> ::= b'\x00\x04'                                 # MF mail forwarder (obsolete)
+<type_cname> ::= b'\x00\x05'                              # CNAME canonical name
+<type_soa> ::= b'\x00\x06'                                # SOA start of authority
+<type_mb> ::= b'\x00\x07'                                 # MB mailbox (experimental)
+<type_mg> ::= b'\x00\x08'                                 # MG mail group member (experimental)
+<type_mr> ::= b'\x00\x09'                                 # MR mail rename (experimental)
+<type_null> ::= b'\x00\x0a'                               # NULL (experimental)
+<type_wks> ::= b'\x00\x0b'                                # WKS well known service
+<type_ptr> ::= b'\x00\x0c'                                # PTR domain name pointer
+<type_hinfo> ::= b'\x00\x0d'                              # HINFO host information
+<type_minfo> ::= b'\x00\x0e'                              # MINFO mailbox information (experimental)
+<type_mx> ::= b'\x00\x0f'                                 # MX mail exchange
+<type_txt> ::= b'\x00\x10'                                # TXT text strings
+<type_aaaa> ::= b'\x00\x1c'                               # RFC 3596 2.1: AAAA
+<type_srv> ::= b'\x00\x21'                                # RFC 2782: SRV
+<type_naptr> ::= b'\x00\x23'                              # RFC 3403 4: NAPTR
+<type_kx> ::= b'\x00\x24'                                 # RFC 2230 2: KX
+<type_cert> ::= b'\x00\x25'                               # RFC 4398 2: CERT
+<type_dname> ::= b'\x00\x27'                              # RFC 6672 2.1: DNAME
+<type_opt> ::= b'\x00\x29'                                # RFC 6891 6.1.2: OPT pseudo-RR
+<type_sshfp> ::= b'\x00\x2c'                              # RFC 4255 3.1: SSHFP
+<type_ipseckey> ::= b'\x00\x2d'                           # RFC 4025 2.1: IPSECKEY
+<type_dhcid> ::= b'\x00\x31'                              # RFC 4701 3: DHCID
+<type_csync> ::= b'\x00\x3e'                              # RFC 7477 2.1: CSYNC
+<type_zonemd> ::= b'\x00\x3f'                             # RFC 8976 2: ZONEMD
+<type_eui48> ::= b'\x00\x6c'                              # RFC 7043 3: EUI48
+<type_eui64> ::= b'\x00\x6d'                              # RFC 7043 4: EUI64
+<type_ixfr> ::= b'\x00\xfb'                               # RFC 1995 2: IXFR (QTYPE only)
+<type_axfr> ::= b'\x00\xfc'                               # RFC 1035 3.2.3: AXFR (QTYPE only)
+<type_mailb> ::= b'\x00\xfd'                              # MAILB (QTYPE only)
+<type_maila> ::= b'\x00\xfe'                              # MAILA (QTYPE only)
+<type_any> ::= b'\x00\xff'                                # * (QTYPE only)
+<type_uri> ::= b'\x01\x00'                                # RFC 7553 4: URI
+<type_caa> ::= b'\x01\x01'                                # RFC 8659 4.1: CAA
+<type_resinfo> ::= b'\x01\x05'                            # RFC 9606 3: RESINFO
+# QTYPE unknown to this grammar (RFC 3597 3: unknown types are valid)
+<qtype_unknown> ::= b'\x00' <qtype_lo_unknown> | b'\x01' <qtype_hi1_unknown> | <type_hi_other> <byte>   # RFC 1035 3.2.2-3.2.4, RFC 2181 8, and the RFCs that define the types
+<qtype_lo_unknown> ::= rb'[\x00\x11-\x1b\x1d-\x20\x22\x26\x28\x2a-\x2b\x2e-\x30\x32-\x3d\x40-\x6b\x6e-\xf9]'   # RFC 1035 3.2.2-3.2.4, RFC 2181 8, and the RFCs that define the types
+<qtype_hi1_unknown> ::= rb'[\x02-\x04\x06-\xff]'   # RFC 1035 3.2.2-3.2.4, RFC 2181 8, and the RFCs that define the types
+<type_hi_other> ::= rb'[\x02-\xff]'   # RFC 1035 3.2.2-3.2.4, RFC 2181 8, and the RFCs that define the types
+# RR type of a received RR that this grammar parses opaquely (RFC 3597 5; all types it has no typed RDATA rule for)
+<type_other> ::= b'\x00' <type_other_lo> | <type_other_hi> <byte>   # RFC 1035 3.2.2-3.2.4, RFC 2181 8, and the RFCs that define the types
+<type_other_lo> ::= rb'[\x00\x0a-\x0b\x11-\x1b\x1d-\x20\x22\x25-\x26\x28\x2a-\x6b\x6e-\xff]'   # RFC 1035 3.2.2-3.2.4, RFC 2181 8, and the RFCs that define the types
+<type_other_hi> ::= rb'[\x01-\xff]'   # RFC 1035 3.2.2-3.2.4, RFC 2181 8, and the RFCs that define the types
+<qtype> ::= <type_a> | <type_ns> | <type_md> | <type_mf> | <type_cname> | <type_soa> | <type_mb> | <type_mg> | <type_mr> | <type_null> | <type_wks> | <type_ptr> | <type_hinfo> | <type_minfo> | <type_mx> | <type_txt> | <type_aaaa> | <type_srv> | <type_naptr> | <type_kx> | <type_cert> | <type_dname> | <type_sshfp> | <type_ipseckey> | <type_dhcid> | <type_csync> | <type_zonemd> | <type_eui48> | <type_eui64> | <type_ixfr> | <type_axfr> | <type_mailb> | <type_maila> | <type_any> | <type_uri> | <type_caa> | <type_resinfo> | <qtype_unknown>   # RFC 1035 3.2.3: received QTYPEs
+<qtype_nosoa> ::= <type_a> | <type_ns> | <type_md> | <type_mf> | <type_cname> | <type_mb> | <type_mg> | <type_mr> | <type_null> | <type_wks> | <type_ptr> | <type_hinfo> | <type_minfo> | <type_mx> | <type_txt> | <type_aaaa> | <type_srv> | <type_naptr> | <type_kx> | <type_cert> | <type_dname> | <type_sshfp> | <type_ipseckey> | <type_dhcid> | <type_csync> | <type_zonemd> | <type_eui48> | <type_eui64> | <type_ixfr> | <type_axfr> | <type_mailb> | <type_maila> | <type_any> | <type_uri> | <type_caa> | <qtype_unknown>   # the QTYPEs of the general queries except SOA (RFC 1035 3.2.2): a plain query with RD=0 and QTYPE SOA has a rule of its own, <req_query>
+<qtype_query> ::= <qtype_nosoa> | <type_soa>   # QTYPEs of the general queries (RESINFO is queried by its own exchange: RFC 9606 5: RD=0)
+
+<class_in> ::= b'\x00\x01'                                # RFC 1035 3.2.4: IN
+<class_cs> ::= b'\x00\x02'                                # CS
+<class_ch> ::= b'\x00\x03'                                # CH
+<class_hs> ::= b'\x00\x04'                                # HS
+<class_none> ::= b'\x00\xfe'                              # RFC 2136 2.4: NONE
+<class_any> ::= b'\x00\xff'                               # RFC 1035 3.2.5: * (ANY)
+<class_unknown> ::= b'\x00' rb'[\x00\x05-\xfd]' | rb'[\x01-\xff]' <byte>   # RFC 1035 3.2.2-3.2.4, RFC 2181 8, and the RFCs that define the types
+<rr_class> ::= <class_in> | <class_cs> | <class_ch> | <class_hs> | <class_none> | <class_any> | <class_unknown>   # RFC 1035 3.2.2-3.2.4, RFC 2181 8, and the RFCs that define the types
+<qclass> ::= <rr_class>                                   # RFC 1035 3.2.5: QCLASS = CLASS values + *
+<ttl> ::= rb'[\x00-\x7f]' <byte>{3}                       # RFC 2181 8: TTL 0..2^31-1, most significant bit zero
+
+# ======================================================================================================================
+# RESOURCE RECORDS -- RFC 1035 4.1.3 and 3.3, one rule per type
+# ======================================================================================================================
+<rdlen> ::= <u16>                                         # RFC 1035 4.1.3: RDLENGTH
+<cstr_len> ::= <byte>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<cstr> ::= <cstr_len> <byte>{u16(<cstr_len>)}             # RFC 1035 3.3: <character-string> (length octet + text)
+<rdata_a> ::= <byte>{4}                                   # RFC 1035 3.4.1: 32-bit Internet address
+<rdata_name> ::= <name>                                   # RFC 1035 3.3.1/3.3.11/3.3.12 (+MD/MF/MB/MG/MR): a domain name; RFC 3597 4: well-known types may be compressed
+<rdata_soa> ::= <name> <name> <u32>{5}                    # RFC 1035 3.3.13: MNAME RNAME SERIAL REFRESH RETRY EXPIRE MINIMUM
+<rdata_hinfo> ::= <cstr> <cstr>                           # RFC 1035 3.3.2: CPU OS
+<rdata_minfo> ::= <name> <name>                           # RFC 1035 3.3.7: RMAILBX EMAILBX
+<rdata_mx> ::= <u16> <name>                               # RFC 1035 3.3.9: PREFERENCE EXCHANGE
+<rdata_txt> ::= <byte>{u16(<rdlen>)}                      # RFC 1035 3.3.14: one or more <character-string>s (bounded by RDLENGTH; structure checked by a where below)
+<rdata_aaaa> ::= <byte>{16}                               # RFC 3596 2.2: 128-bit IPv6 address
+<rdata_srv> ::= <u16> <u16> <u16> <name_uncompressed>     # RFC 2782, RFC 3597 4: Priority Weight Port Target; the Target is not compressed (a server that compresses it breaks the MUST NOT)
+<rdata_naptr> ::= <u16> <u16> <cstr> <cstr> <cstr> <name_uncompressed>   # RFC 3403 4.1: ORDER PREFERENCE FLAGS SERVICES REGEXP REPLACEMENT (not compressed)
+<rdata_kx> ::= <u16> <name_uncompressed>                  # RFC 2230 3.1: PREFERENCE EXCHANGER (not compressed)
+<rdata_dname> ::= <name_uncompressed>                     # RFC 6672 2.1: TARGET (not compressed)
+<rdata_eui48> ::= <byte>{6}                               # RFC 7043 3.1: 48-bit address
+<rdata_eui64> ::= <byte>{8}                               # RFC 7043 4.1: 64-bit address
+<rdata_opaque> ::= <byte>{u16(<rdlen>)}                   # RFC 3597 5: RDATA of other types, opaque
+
+<rr_a> ::= <name> <type_a> <rr_class> <ttl> <rdlen> <rdata_a>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_ns> ::= <name> <type_ns> <rr_class> <ttl> <rdlen> <rdata_name>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_md> ::= <name> <type_md> <rr_class> <ttl> <rdlen> <rdata_name>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_mf> ::= <name> <type_mf> <rr_class> <ttl> <rdlen> <rdata_name>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_cname> ::= <name> <type_cname> <rr_class> <ttl> <rdlen> <rdata_name>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_soa> ::= <name> <type_soa> <rr_class> <ttl> <rdlen> <rdata_soa>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_mb> ::= <name> <type_mb> <rr_class> <ttl> <rdlen> <rdata_name>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_mg> ::= <name> <type_mg> <rr_class> <ttl> <rdlen> <rdata_name>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_mr> ::= <name> <type_mr> <rr_class> <ttl> <rdlen> <rdata_name>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_ptr> ::= <name> <type_ptr> <rr_class> <ttl> <rdlen> <rdata_name>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_hinfo> ::= <name> <type_hinfo> <rr_class> <ttl> <rdlen> <rdata_hinfo>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_minfo> ::= <name> <type_minfo> <rr_class> <ttl> <rdlen> <rdata_minfo>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_mx> ::= <name> <type_mx> <rr_class> <ttl> <rdlen> <rdata_mx>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_txt> ::= <name> <type_txt> <rr_class> <ttl> <rdlen> <rdata_txt>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_aaaa> ::= <name> <type_aaaa> <rr_class> <ttl> <rdlen> <rdata_aaaa>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_srv> ::= <name> <type_srv> <rr_class> <ttl> <rdlen> <rdata_srv>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_naptr> ::= <name> <type_naptr> <rr_class> <ttl> <rdlen> <rdata_naptr>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_kx> ::= <name> <type_kx> <rr_class> <ttl> <rdlen> <rdata_kx>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_dname> ::= <name> <type_dname> <rr_class> <ttl> <rdlen> <rdata_dname>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_eui48> ::= <name> <type_eui48> <rr_class> <ttl> <rdlen> <rdata_eui48>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<rr_eui64> ::= <name> <type_eui64> <rr_class> <ttl> <rdlen> <rdata_eui64>   # RFC 1035 4.1.3 and 3.3, one rule per type
+<type_empty> ::= <type_a> | <type_ns> | <type_md> | <type_mf> | <type_cname> | <type_soa> | <type_mb> | <type_mg> | <type_mr> | <type_ptr> | <type_hinfo> | <type_minfo> | <type_mx> | <type_txt> | <type_aaaa> | <type_srv> | <type_naptr> | <type_kx> | <type_dname> | <type_eui48> | <type_eui64>   # RFC 2136 2.4-2.5: types of the RRs an UPDATE response may copy back with an empty RDATA
+<class_anynone> ::= <class_any> | <class_none>   # RFC 2136 2.4.1, 2.4.3, 2.5.2: ANY and NONE RRs have RDLENGTH 0
+<rr_empty> ::= <name> <type_empty> <class_anynone> <ttl> <cnt_0>   # RFC 2136 3.8: the sections of the request copied into the response, RDATA empty (RDLENGTH 0)
+<rr_other> ::= <name> <type_other> <rr_class> <ttl> <rdlen> <rdata_opaque>    # RFC 3597: everything else
+<rr> ::= <rr_a> | <rr_ns> | <rr_md> | <rr_mf> | <rr_cname> | <rr_soa> | <rr_mb> | <rr_mg> | <rr_mr> | <rr_ptr> | <rr_hinfo> | <rr_minfo> | <rr_mx> | <rr_txt> | <rr_aaaa> | <rr_srv> | <rr_naptr> | <rr_kx> | <rr_dname> | <rr_eui48> | <rr_eui64> | <rr_empty> | <rr_other>   # RFC 1035 4.1.3 and 3.3, one rule per type
+
+# RFC 1035 4.1.3: RDLENGTH is the length of RDATA
+where forall <r> in <rr_txt>: strings_ok(<r>)   # RFC 1035 4.1.3 and 3.3, one rule per type
+where forall <r> in <rr>: rdlen_ok(<r>)   # RFC 1035 4.1.3 and 3.3, one rule per type
+
+# ======================================================================================================================
+# EDNS(0) -- RFC 6891
+# ======================================================================================================================
+<udp_size> ::= <u16>                                      # RFC 6891 6.1.2/6.2.3: CLASS field = requestor's/responder's UDP payload size
+<ext_rcode> ::= <byte>                                    # RFC 6891 6.1.3: upper 8 bits of the extended RCODE
+<edns_version> ::= <byte>                                 # RFC 6891 6.1.3: VERSION
+<opt_flags_do0> ::= b'\x00\x00'                           # RFC 6891 6.1.4: DO=0; the other 15 flag bits MUST be zero when sent
+<opt_flags_do1> ::= b'\x80\x00'                           # RFC 6891 6.1.4: DO=1
+<opt_flags> ::= <opt_flags_do0> | <opt_flags_do1>   # RFC 6891
+<opt_flags_recv> ::= <byte>{2}                              # RFC 6891 6.1.4: DO and 15 Z bits; receivers ignore Z, so every value is accepted
+<opt_ttl> ::= <ext_rcode> <edns_version> <opt_flags_recv>      # RFC 6891 6.1.3: extended RCODE, VERSION, flags
+<code_nsid> ::= b'\x00\x03'                               # RFC 5001 2.3: NSID
+<code_ecs> ::= b'\x00\x08'                                # RFC 7871 6: edns-client-subnet
+<code_padding> ::= b'\x00\x0c'                            # RFC 7830 3: Padding
+<code_ede> ::= b'\x00\x0f'                                # RFC 8914 2: Extended DNS Error
+<code_unknown> ::= b'\xfd' rb'[\xe9-\xff]' | b'\xfe' <byte> | b'\xff' rb'[\x00-\xfe]'   # RFC 6891 6.1.2: other codes
+<opt_rdata> ::= <byte>{u16(<rdlen>)}                    # RFC 6891 6.1.2: {attribute,value} pairs, bounded by RDLENGTH; the TLV structure is checked by a where below
+<rr_opt> ::= <root_label> <type_opt> <udp_size> <opt_ttl> <rdlen> <opt_rdata>     # RFC 6891 6.1.2: NAME is the root
+where forall <o> in <rr_opt>: rdlen_ok_plain(<o>) and opt_tlv_ok(<o>)   # RFC 6891
+where forall <o> in <rr_opt>: padding_once_ok(<o>)   # RFC 7830 3: at most one Padding option per OPT RR
+
+# ======================================================================================================================
+# HEADER -- RFC 1035 4.1.1
+# ======================================================================================================================
+<h_id> ::= <u16>                                          # ID: chosen by the requester, copied to the response
+# The flag byte pairs are byte-aligned terminals (Fandango's session profiler cannot handle single-bit terminals).
+# First flag byte = QR OPCODE(4) AA TC RD; AA, TC and RD are free (one bit each) inside every OPCODE class.
+# TODO: RFC 1035 4.1.1 / 3.2: AA and TC are response fields ("valid in responses"); queries are sent with AA=0 and TC=0 only.
+# The forms with TC=1 (and AA=1) are left out in <f1_query_op0>, <f1_query_op1>, <f1_query_op2>: PowerDNS drops every query with TC=1 without
+# any reply (nothing the spec defines as a reply), which ends the session at once.
+<f1_query_op0> ::= <f1_query_rd0> | <f1_query_rd1>   # QR=0, OPCODE 0 QUERY, AA=0, TC=0, RD free (RFC 1035 4.1.1)
+<f1_query_rd0> ::= b'\x00'                                  # QR=0, OPCODE 0, AA=0, TC=0, RD=0 (RFC 1035 4.1.1)
+<f1_query_rd1> ::= b'\x01'                                  # QR=0, OPCODE 0, AA=0, TC=0, RD=1
+<f1_query_op1> ::= rb'[\x08\x09]'                          # QR=0, OPCODE 1 IQUERY
+<f1_query_op2> ::= rb'[\x10\x11]'                          # QR=0, OPCODE 2 STATUS
+<f1_query_op3> ::= rb'[\x18\x19]'                          # QR=0, OPCODE 3 (reserved)
+<f1_query_op4> ::= b'\x24'                                  # RFC 1996 3.2: QR=0, OPCODE 4 NOTIFY, AA=1, TC=0, RD=0
+<f1_query_op5> ::= b'\x28'                                  # RFC 2136 2.2: QR=0, OPCODE 5 UPDATE (other flags zero)
+<f1_query_opx> ::= rb'[\x30\x38\x40\x48\x50\x58\x60\x68\x70\x78]'   # QR=0, OPCODE 6-15 (reserved), AA=TC=RD=0
+<f1_resp_op0> ::= rb'[\x80-\x87]'                          # QR=1, OPCODE 0
+<f1_resp_op1> ::= rb'[\x88-\x8f]'                          # QR=1, OPCODE 1
+<f1_resp_op2> ::= rb'[\x90-\x97]'                          # QR=1, OPCODE 2
+<f1_resp_op3> ::= rb'[\x98-\x9f]'                          # QR=1, OPCODE 3
+<f1_resp_op4> ::= rb'[\xa0-\xa7]'                          # QR=1, OPCODE 4
+<f1_resp_op5> ::= rb'[\xa8-\xaf]'                          # QR=1, OPCODE 5
+<f1_resp_opx> ::= rb'[\xb0-\xff]'                          # QR=1, OPCODE 6-15
+# Second flag byte = RA Z AD CD RCODE(4). Z is always zero (RFC 1035 4.1.1); RA, AD, CD are free in responses.
+<f2_request> ::= b'\x00'                                    # RA=0 Z=0 AD=0 CD=0 RCODE=0 in requests (RFC 1035 4.1.1: RA/RCODE are response fields)
+<f2_request_z> ::= b'\x40'                                  # Z=1: breaks RFC 1035 4.1.1 "Z must be zero in all queries"
+<rc_noerror> ::= rb'[\x00\x10\x20\x30\x80\x90\xa0\xb0]'   # RCODE 0 No error condition
+<rc_formerr> ::= rb'[\x01\x11\x21\x31\x81\x91\xa1\xb1]'   # RCODE 1 Format error
+<rc_servfail> ::= rb'[\x02\x12\x22\x32\x82\x92\xa2\xb2]'  # RCODE 2 Server failure
+<rc_nxdomain> ::= rb'[\x03\x13\x23\x33\x83\x93\xa3\xb3]'  # RCODE 3 Name error
+<rc_notimp> ::= rb'[\x04\x14\x24\x34\x84\x94\xa4\xb4]'    # RCODE 4 Not implemented
+<rc_refused> ::= rb'[\x05\x15\x25\x35\x85\x95\xa5\xb5]'   # RCODE 5 Refused
+<rc_yxdomain> ::= rb'[\x06\x16\x26\x36\x86\x96\xa6\xb6]'  # RFC 2136 1.3: RCODE 6 YXDOMAIN
+<rc_yxrrset> ::= rb'[\x07\x17\x27\x37\x87\x97\xa7\xb7]'   # RCODE 7 YXRRSET
+<rc_nxrrset> ::= rb'[\x08\x18\x28\x38\x88\x98\xa8\xb8]'   # RCODE 8 NXRRSET
+<rc_notauth> ::= rb'[\x09\x19\x29\x39\x89\x99\xa9\xb9]'   # RCODE 9 NOTAUTH
+<rc_notzone> ::= rb'[\x0a\x1a\x2a\x3a\x8a\x9a\xaa\xba]'   # RCODE 10 NOTZONE
+<rc_other> ::= rb'[\x0b-\x0f\x1b-\x1f\x2b-\x2f\x3b-\x3f\x8b-\x8f\x9b-\x9f\xab-\xaf\xbb-\xbf]'   # RCODE 11-15
+<rcode_error> ::= <rc_formerr> | <rc_servfail> | <rc_nxdomain> | <rc_notimp> | <rc_refused> | <rc_yxdomain> | <rc_yxrrset> | <rc_nxrrset> | <rc_notauth> | <rc_notzone> | <rc_other>   # RFC 1035 4.1.1: every RCODE but NOERROR
+<rcode> ::= <rc_noerror> | <rc_formerr> | <rc_servfail> | <rc_nxdomain> | <rc_notimp> | <rc_refused> | <rc_yxdomain> | <rc_yxrrset> | <rc_nxrrset> | <rc_notauth> | <rc_notzone> | <rc_other>   # RFC 1035 4.1.1
+<flags_query> ::= <f1_query_op0> <f2_request>   # RFC 1035 4.1.1
+<flags_resp_query> ::= <f1_resp_op0> <rcode>   # RFC 1035 4.1.1
+<qdcount> ::= <u16>                                       # QDCOUNT: number of entries in the question section
+<ancount> ::= <u16>   # RFC 1035 4.1.1
+<nscount> ::= <u16>   # RFC 1035 4.1.1
+<arcount> ::= <u16>   # RFC 1035 4.1.1
+<question> ::= <name> <qtype> <qclass>                    # RFC 1035 4.1.2: QNAME QTYPE QCLASS
+<rr_add> ::= <rr_opt> | <rr>                              # RFC 6891 6.1.1: the OPT RR lives in the additional section
+<resp_body> ::= <qdcount> <ancount> <nscount> <arcount> <question>{u16(<qdcount>)} <rr>{u16(<ancount>)} <rr>{u16(<nscount>)} <rr_add>{u16(<arcount>)}   # RFC 1035 4.1.1: the counts drive the sections
+<resp_query> ::= <h_id> <flags_resp_query> <resp_body>   # RFC 1035 4.1.1
+
+# ======================================================================================================================
+# REQUESTS -- RFC 1035 4.1
+# ======================================================================================================================
+<qd_one> ::= <cnt_1>   # RFC 1035 4.1
+<qname_target> ::= <label>+ <root_label> := pick_name(DNS_NAMES)             # a name the servers' zones contain (target resource)
+<qname_foreign> ::= <label>+ <root_label> := pick_name(DNS_FOREIGN_NAMES)    # a name outside every served zone (target resource)
+<qname_zone> ::= <label>+ <root_label> := pick_name(DNS_ZONES)               # a served zone apex (target resource)
+<qname_zone_update> ::= <label>+ <root_label> := pick_name(DNS_UPDATE_ZONES)               # the apex of a zone the UPDATE requests with the names of DNS_UPDATE_NAMES address (target resource)
+<qname_random> ::= <label>{1,3} <root_label>                                 # RFC 1035 3.1: any label sequence
+<qname_root> ::= <root_label>                                                # the root name
+<rev_octet> ::= b'\x01' <dec> | b'\x02' <dec> <dec> | b'\x03' <dec> <dec> <dec>   # RFC 1035 4.1
+<dec> ::= rb'[0-9]'   # RFC 1035 4.1
+<rev_nibble> ::= b'\x01' rb'[0-9a-f]'   # RFC 1035 4.1
+<in_addr_arpa> ::= b'\x07in-addr\x04arpa\x00' | b'\x07IN-ADDR\x04ARPA\x00'   # RFC 1035 3.5: the IN-ADDR.ARPA domain, any case (RFC 4343)
+<qname_reverse_v4> ::= <rev_octet>{1,4} <in_addr_arpa>               # RFC 1035 3.5: up to four octet labels below IN-ADDR.ARPA (network nodes and hosts)
+<qname_reverse_v6> ::= <rev_nibble>{32} b'\x03ip6\x04arpa\x00'                 # RFC 3596 2.5: IP6.ARPA reverse mapping names
+<qname_dangling> ::= <label>+ <root_label> := pick_name(DNS_DANGLING)   # a CNAME whose target does not exist (RFC 6604 3; target resource)
+<qname> ::= <qname_target> | <qname_dangling> | <qname_foreign> | <qname_zone> | <qname_random> | <qname_root> | <qname_reverse_v4> | <qname_reverse_v6>   # RFC 1035 4.1
+<question_s> ::= <qname> <qtype_query> <qclass>   # RFC 1035 4.1
+<qname_target_noprobe> ::= <label>+ <root_label> := pick_name(DNS_NAMES_NOPROBE)    # a name the servers' zones contain, except the apexes the SOA probe asks for (target resource)
+<qname_zone_noprobe> ::= <label>+ <root_label> := pick_name(DNS_ZONES_NOPROBE)       # a served zone apex that the SOA probe does not ask for (target resource)
+<byte_hi> ::= rb'[\x80-\xff]'                                   # RFC 2181 11: an octet above 7F (no letter, digit or hyphen of a configured zone name)
+<label_hi> ::= b'\x01' <byte_hi> | b'\x02' <byte_hi> <byte> | b'\x03' <byte_hi> <byte> <byte>   # RFC 1035 3.1: a label of 1 to 3 octets whose first octet is above 7F
+<qname_random_noprobe> ::= <label_hi>{1,3} <root_label>             # RFC 1035 3.1: a random label sequence that is the apex of no zone (a label starting with an octet above 7F is no label of a configured zone name)
+# TODO: RFC 1035 3.1 / <qname_random_noprobe>: the random names of the RD=0 SOA query keep to labels of 1 to 3 octets that start above 7F. The shared rule <qname_random> (any
+# label sequence) is not used there because it derives the QNAME of <req_soa_probe> (\x07example\x03com\x00). A where on the shared rule costs 25 to 40 ms of the request delay (measured: medians 371/356/352 ms without it, 396/394/407 ms with it), so the rule is narrowed by its structure instead. RD=1 queries and RD=0 queries of other types keep <qname_random>.
+<qname_noprobe> ::= <qname_target_noprobe> | <qname_dangling> | <qname_foreign> | <qname_zone_noprobe> | <qname_random_noprobe> | <qname_root> | <qname_reverse_v4> | <qname_reverse_v6>   # RFC 1035 4.1: <qname> without the apexes of the probe
+# A plain query splits by RD and QTYPE so that no alternative derives the bytes of <req_soa_probe> (RD=0, QTYPE SOA, the apex of an UPDATE zone, IN):
+# RD=1 takes every QTYPE, RD=0 every QTYPE but SOA, and RD=0 with SOA every name but those apexes. The probe is the only request with those bytes,
+# so an error reply to the probe parses only as the error alternative of <ex_soa_probe> (the same split holds for <req_query_follow>).
+<req_query> ::= <h_id> <f1_query_rd1> <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <question_s> | <h_id> <f1_query_rd0> <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <qname> <qtype_nosoa> <qclass> | <h_id> <f1_query_rd0> <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <qname_noprobe> <type_soa> <qclass>   # RFC 1035 4.1
+<ex_query> ::= <Client:req_query> <Server:resp_query>   # RFC 1035 4.1
+<qname_zone_dep> ::= <label>+ <root_label>   # the apex of the zone of the probe before this SOA update (a `where` equality below): the update names the zone whose serial the probe showed
+where forall <q> in <qname_zone_dep>: <q> == dep_zone(<q>)   # RFC 2136 4.2: probe and SOA update address the same zone
+<req_soa_probe> ::= <h_id> <f1_query_rd0> <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <qname_zone_update> <type_soa> <class_in>   # RFC 1035 4.1: the SOA of the zone the next SOA update addresses (its serial)
+# The probe has two reply classes that select the next state (RFC 2136 4.2): a reply that shows the zone's serial (NOERROR, not truncated, a
+# non-empty answer section: <resp_probe_ok>) is followed by the SOA update that builds on it (<exchange_dep>); every other reply (SERVFAIL,
+# REFUSED, NXDOMAIN, TC=1, an empty answer ...: <resp_probe_err>) is accepted and goes back to <idle> without an update.
+# Both classes are alternatives of ONE exchange, because Fandango's driver forecasts the reply from the request nonterminal it sent (the node
+# <req_soa_probe> of the session tree): a reply that is not forecast there (a REFUSED probe, parsed by an <ex_query> alternative that reads the
+# same request bytes) ends the session with `syntax <resp_probe_ok>` (measured in turn 7: the server's REFUSED, a conforming reply, became a violation).
+<f1_resp_op0_whole> ::= rb'[\x80\x81\x84\x85]'   # QR=1, OPCODE 0, TC=0 (RFC 1035 4.1.1)
+<ancount_some> ::= b'\x00' rb'[\x01-\xff]' | rb'[\x01-\xff]' <byte>   # ANCOUNT of at least one answer RR
+<resp_body_answered> ::= <qdcount> <ancount_some> <nscount> <arcount> <question>{u16(<qdcount>)} <rr>{u16(<ancount_some>)} <rr>{u16(<nscount>)} <rr_add>{u16(<arcount>)}   # RFC 1035 4.1.1
+<resp_probe_ok> ::= <h_id> <f1_resp_op0_whole> <rc_noerror> <resp_body_answered>   # RFC 1034 4.3.2: the answer of a SOA query for a zone apex
+<f1_resp_op0_part> ::= rb'[\x82\x83\x86\x87]'   # QR=1, OPCODE 0, TC=1 (RFC 1035 4.1.1)
+<ancount_none> ::= b'\x00\x00'   # ANCOUNT 0
+<resp_body_unanswered> ::= <qdcount> <ancount_none> <nscount> <arcount> <question>{u16(<qdcount>)} <rr>{u16(<ancount_none>)} <rr>{u16(<nscount>)} <rr_add>{u16(<arcount>)}   # RFC 1035 4.1.1
+<resp_probe_err> ::= <h_id> <f1_resp_op0_whole> <rcode_error> <resp_body> | <h_id> <f1_resp_op0_part> <rcode> <resp_body> | <h_id> <f1_resp_op0_whole> <rc_noerror> <resp_body_unanswered>   # RFC 1035 4.1.1: every reply of the probe that <resp_probe_ok> does not take (an error, TC=1, NOERROR without answers): no SOA update followss
+<ex_soa_probe> ::= <Client:req_soa_probe> <Server:resp_probe_ok> <exchange_dep> | <Client:req_soa_probe> <Server:resp_probe_err>   # RFC 1035 4.1, RFC 2136 4.2: the reply that shows the serial is followed by the SOA update that depends on it; any other reply is not
+# A query for a name an earlier reply of the session names: the name is repeated from that reply
+<qname_follow> ::= <name_uncompressed>   # RFC 1035 4.1
+<req_query_follow> ::= <h_id> <f1_query_rd1> <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <qname_follow> <qtype_query> <qclass> | <h_id> <f1_query_rd0> <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <qname_follow> <qtype_nosoa> <qclass> | <h_id> <f1_query_rd0> <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <qname_follow> <type_soa> <qclass>   # RFC 1035 4.1: split by RD and QTYPE like <req_query>; follow_name never returns an apex of the probe for RD=0 and SOA
+where forall <q> in <req_query_follow>: <q>.<qname_follow> == follow_name(<q>)   # RFC 1035 4.1
+<ex_query_follow> ::= <Client:req_query_follow> <Server:resp_query>   # RFC 1035 4.1
+<qname_resinfo> ::= <label>+ <root_label> := pick_name(DNS_RESINFO_NAMES)                        # where resolvers publish their information (target resource)
+<req_query_resinfo> ::= <h_id> <f1_query_rd0> <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <qname_resinfo> <type_resinfo> <class_in>   # RFC 9606 5: RD=0
+<ex_query_resinfo> ::= <Client:req_query_resinfo> <Server:resp_query>   # RFC 1035 4.1
+
+# ======================================================================================================================
+# REQUEST NAMES FOR UPDATE / NOTIFY / IXFR (zone section at offset 12 enables compression pointers to it)
+# ======================================================================================================================
+<ttl_zero> ::= b'\x00\x00\x00\x00'                        # TTL 0 (RFC 2136 2.4/2.5: prerequisites and some updates)
+<pointer_zone> ::= b'\xc0\x0c'                            # RFC 1035 4.1.4: pointer to offset 12 = the name of the zone section entry
+<upd_name_target> ::= <label>+ <root_label> := pick_name(DNS_UPDATE_NAMES)          # an existing owner name of the zones the update requests address (target resource)
+<upd_name_new> ::= <label>{1,2} <pointer_zone>                               # a (new) name below the zone, compressed against the zone name
+<upd_name_foreign> ::= <label>+ <root_label> := pick_name(DNS_FOREIGN_NAMES) # a name outside the zone (NOTZONE target)
+<upd_name_zone> ::= <pointer_zone>                                           # the zone apex
+<upd_name> ::= <upd_name_target> | <upd_name_new> | <upd_name_zone>   # REQUEST NAMES FOR UPDATE / NOTIFY / IXFR (zone section at offset 12 enables compression pointers to it)
+<zone_entry_dep> ::= <qname_zone_dep> <type_soa> <class_in>        # RFC 2136 2.3: ZNAME (the zone of the probe before it), ZTYPE=SOA, ZCLASS: the zone entry of the SOA updates that depend on the zone serial (<exchange_probe> with the <exchange_dep> inside it)
+<zone_entry> ::= <qname_zone_update> <type_soa> <class_in>        # RFC 2136 2.3: ZNAME, ZTYPE=SOA, ZCLASS (message offset 12)
+
+# ======================================================================================================================
+# RESPONSES BY OPCODE -- RFC 1035 4.1.1 (the opcode is copied into the response)
+# ======================================================================================================================
+<flags_resp_iquery> ::= <f1_resp_op1> <rcode>   # RFC 1035 4.1.1 (the opcode is copied into the response)
+<flags_resp_status> ::= <f1_resp_op2> <rcode>   # RFC 1035 4.1.1 (the opcode is copied into the response)
+<flags_resp_op3> ::= <f1_resp_op3> <rcode>   # RFC 1035 4.1.1 (the opcode is copied into the response)
+<flags_resp_opx> ::= <f1_resp_opx> <rcode>   # RFC 1035 4.1.1 (the opcode is copied into the response)
+<flags_resp_notify> ::= <f1_resp_op4> <rcode>             # RFC 1996 4.7: NOTIFY response
+<flags_resp_update> ::= <f1_resp_op5> <rcode>             # RFC 2136 3.8: UPDATE response
+<resp_iquery> ::= <h_id> <flags_resp_iquery> <resp_body>   # RFC 1035 4.1.1 (the opcode is copied into the response)
+<resp_status> ::= <h_id> <flags_resp_status> <resp_body>   # RFC 1035 4.1.1 (the opcode is copied into the response)
+<resp_op3> ::= <h_id> <flags_resp_op3> <resp_body>   # RFC 1035 4.1.1 (the opcode is copied into the response)
+<resp_opx> ::= <h_id> <flags_resp_opx> <resp_body>   # RFC 1035 4.1.1 (the opcode is copied into the response)
+<resp_notify> ::= <h_id> <flags_resp_notify> <resp_body>   # RFC 1035 4.1.1 (the opcode is copied into the response)
+<resp_update> ::= <h_id> <flags_resp_update> <resp_body>   # RFC 1035 4.1.1 (the opcode is copied into the response)
+
+# ======================================================================================================================
+# EDNS(0) REQUESTS -- RFC 6891, RFC 5001, RFC 7830, RFC 7871
+# ======================================================================================================================
+<ext_rcode_0> ::= b'\x00'                                 # RFC 6891 6.1.3: requests carry extended RCODE 0
+<edns_version_0> ::= b'\x00'                              # RFC 6891 6.1.3: VERSION 0 is the version this spec defines
+<edns_version_bad> ::= rb'[\x01-\xff]'                    # a version the responder does not implement -> BADVERS (RFC 6891 6.1.3)
+<opt_ttl_v0> ::= <ext_rcode_0> <edns_version_0> <opt_flags>   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<opt_ttl_vbad> ::= <ext_rcode_0> <edns_version_bad> <opt_flags>   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<opt_head> ::= <root_label> <type_opt> <udp_size> <opt_ttl_v0>        # OPT RR up to RDLENGTH (NAME is the root)
+<opt_head_vbad> ::= <root_label> <type_opt> <udp_size> <opt_ttl_vbad>   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+# RDLENGTH + options. One option per OPT RR in each of the following alternatives.
+<opt_body_none> ::= <cnt_0>                                                # no options: EDNS negotiation alone
+<opt_body_nsid> ::= <cnt_4> <code_nsid> <cnt_0>                            # RFC 5001 2.1: NSID with empty payload in a query
+<opt_body_padding_0> ::= <cnt_4> <code_padding> <cnt_0>                    # RFC 7830 3: Padding, 0 octets
+<opt_body_padding_8> ::= <cnt_12> <code_padding> <cnt_8> <byte>{8}         # Padding, 8 octets, any values (RFC 7830 3)
+<opt_body_unknown_one> ::= <cnt_7> <code_unknown> <cnt_3> <byte>{3}       # RFC 6891 6.1.2: unknown option codes are ignored
+<opt_body_unknown_empty> ::= <cnt_4> <code_unknown> <cnt_0>                # an unknown option without data
+<opt_body_unknown_nsid> ::= <cnt_11> <code_unknown> <cnt_3> <byte>{3} <code_nsid> <cnt_0>   # an unknown option before a known one: skipped, the others still apply
+<opt_body_nsid_unknown> ::= <cnt_11> <code_nsid> <cnt_0> <code_unknown> <cnt_3> <byte>{3}   # an unknown option after a known one
+<opt_body_unknown_ecs> ::= <cnt_18> <code_unknown> <cnt_3> <byte>{3} <code_ecs> <cnt_7> <ecs_fam_v4> <pfx_24> <pfx_0> <byte>{3}   # an unknown option before ECS
+<opt_body_unknown> ::= <opt_body_unknown_one> | <opt_body_unknown_empty> | <opt_body_unknown_nsid> | <opt_body_nsid_unknown> | <opt_body_unknown_ecs>   # RFC 6891 6.1.2: OPT RDATA holds options in any order
+<opt_body_ecs_v4_0> ::= <cnt_8> <code_ecs> <cnt_4> <ecs_fam_v4> <pfx_0> <pfx_0>             # RFC 7871 7.1.2: SOURCE PREFIX-LENGTH 0, no address (privacy opt-out)
+<opt_body_ecs_v4_24> ::= <cnt_11> <code_ecs> <cnt_7> <ecs_fam_v4> <pfx_24> <pfx_0> <byte>{3}   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<opt_body_ecs_v4_20> ::= <cnt_11> <code_ecs> <cnt_7> <ecs_fam_v4> <pfx_20> <pfx_0> <byte> <byte> <byte_nibble>  # RFC 7871 6: ADDRESS padded with zero bits
+<opt_body_ecs_v4_32> ::= <cnt_12> <code_ecs> <cnt_8> <ecs_fam_v4> <pfx_32> <pfx_0> <byte>{4}   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<opt_body_ecs_v6_0> ::= <cnt_8> <code_ecs> <cnt_4> <ecs_fam_v6> <pfx_0> <pfx_0>   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<opt_body_ecs_v6_48> ::= <cnt_14> <code_ecs> <cnt_10> <ecs_fam_v6> <pfx_48> <pfx_0> <byte>{6}   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<opt_body_ecs_v6_128> ::= <cnt_24> <code_ecs> <cnt_20> <ecs_fam_v6> <pfx_128> <pfx_0> <byte>{16}   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<ecs_fam_v4> ::= b'\x00\x01'                              # RFC 7871 6: FAMILY 1 = IPv4
+<ecs_fam_v6> ::= b'\x00\x02'                              # FAMILY 2 = IPv6
+<pfx_0> ::= b'\x00'   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<pfx_20> ::= b'\x14'   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<pfx_24> ::= b'\x18'   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<pfx_32> ::= b'\x20'   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<pfx_48> ::= b'\x30'   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<pfx_128> ::= b'\x80'   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<byte_nibble> ::= rb'[\x00\x10\x20\x30\x40\x50\x60\x70\x80\x90\xa0\xb0\xc0\xd0\xe0\xf0]'   # last ADDRESS octet of a /20: low 4 bits zero
+<req_edns_none> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_s> <opt_head> <opt_body_none>   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<req_edns_nsid> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_s> <opt_head> <opt_body_nsid>   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<req_edns_padding> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_s> <opt_head> (<opt_body_padding_0> | <opt_body_padding_8>)   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<req_edns_unknown_opt> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <opt_head> <opt_body_unknown>   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<req_edns_ecs> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_s> <opt_head> (<opt_body_ecs_v4_0> | <opt_body_ecs_v4_24> | <opt_body_ecs_v4_20> | <opt_body_ecs_v4_32> | <opt_body_ecs_v6_0> | <opt_body_ecs_v6_48> | <opt_body_ecs_v6_128>)   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<req_edns_badver> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_s> <opt_head_vbad> <opt_body_none>   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<ex_edns_none> ::= <Client:req_edns_none> <Server:resp_query>   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<ex_edns_nsid> ::= <Client:req_edns_nsid> <Server:resp_query>   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<ex_edns_padding> ::= <Client:req_edns_padding> <query_or_silence>   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<ex_edns_unknown_opt> ::= <Client:req_edns_unknown_opt> <Server:resp_query>   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<ex_edns_ecs> ::= <Client:req_edns_ecs> <Server:resp_query>   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+<ex_edns_badver> ::= <Client:req_edns_badver> <Server:resp_query>   # RFC 6891, RFC 5001, RFC 7830, RFC 7871
+
+# ======================================================================================================================
+# OTHER OPCODES -- STATUS, IQUERY, reserved opcodes (RFC 1035 4.1.1, 6.4; RFC 3425)
+# ======================================================================================================================
+# RFC 3425 obsoletes IQUERY (servers SHOULD answer NOTIMP), RFC 1035 4.1.1 lists STATUS and the reserved OPCODEs without a server behaviour:
+# the spec makes no reply mandatory, so the client waits with a timer (RFC 1035 4.2.1) and accepts the silence (expiry) as well as any reply.
+<wait_start> ::= <timer_start>   # RFC 1035 4.2.1: the client waits for a reply that the spec does not require
+<wait_cancel> ::= <timer_cancel>   # RFC 1035 4.2.1
+<wait_expired> ::= <timer_expired>   # RFC 1035 4.2.1
+# The reply comes at once or not at all. The client sends the request and awaits the reply; if none comes (the driver's response timeout), it starts the
+# timer (RFC 1035 4.2.1: retransmit after 2-5 seconds) and waits for the reply or the expiry; the expiry ends the exchange in the same state.
+# Where a reaction is mandatory (once the server showed the property: update_reaction_ok, tsig_formerr_ok, ...) the expiry is a violation.
+<query_or_silence> ::= <Server:resp_query> | <TimerControl:wait_start> <query_late>   # RFC 1035 4.2.1
+<query_late> ::= <Server:resp_query> <TimerControl:wait_cancel> | <TimerEvent:wait_expired>   # RFC 1035 4.2.1
+<update_or_silence> ::= <Server:resp_update> | <TimerControl:wait_start> <update_late>   # RFC 2136 3.8
+<update_late> ::= <Server:resp_update> <TimerControl:wait_cancel> | <TimerEvent:wait_expired>   # RFC 2136 3.8
+<status_or_silence> ::= <Server:resp_status> | <TimerControl:wait_start> <status_late>   # RFC 1035 4.1.1
+<status_late> ::= <Server:resp_status> <TimerControl:wait_cancel> | <TimerEvent:wait_expired>   # RFC 1035 4.1.1
+<iquery_or_silence> ::= <Server:resp_iquery> | <TimerControl:wait_start> <iquery_late>   # RFC 1035 6.4
+<iquery_late> ::= <Server:resp_iquery> <TimerControl:wait_cancel> | <TimerEvent:wait_expired>   # RFC 1035 6.4
+<op3_or_silence> ::= <Server:resp_op3> | <TimerControl:wait_start> <op3_late>   # RFC 1035 4.1.1
+<op3_late> ::= <Server:resp_op3> <TimerControl:wait_cancel> | <TimerEvent:wait_expired>   # RFC 1035 4.1.1
+<opx_or_silence> ::= <Server:resp_opx> | <TimerControl:wait_start> <opx_late>   # RFC 1035 4.1.1
+<opx_late> ::= <Server:resp_opx> <TimerControl:wait_cancel> | <TimerEvent:wait_expired>   # RFC 1035 4.1.1
+where forall <t> in <wait_start>: <t>..<timer_id> == '2' and <t>..<timer_timeout> == DNS_SILENCE_WAIT   # RFC 1035 4.2.1: 2-5 seconds
+where forall <t> in <wait_cancel>: <t>..<timer_id> == '2'   # RFC 1035 4.2.1
+where forall <t> in <wait_expired>: <t>..<timer_id> == '2'   # RFC 1035 4.2.1
+<req_status> ::= <h_id> <f1_query_op2> <f2_request> <cnt_0> <cnt_0> <cnt_0> <cnt_0>   # RFC 1035 4.1.1: STATUS, a server status request
+<ex_status> ::= <Client:req_status> <status_or_silence>   # RFC 1035 4.1.1
+# RFC 1035 6.4.1: an inverse query carries one RR of any resource type in the answer section (owner name and TTL are not significant)
+<iquery_owner> ::= <root_label> | <upd_name_target>   # RFC 1035 6.4.1: the owner name is not significant
+<req_iquery> ::= <h_id> <f1_query_op1> <f2_request> <cnt_0> <cnt_1> <cnt_0> <cnt_0> <iquery_owner> <sb>   # RFC 1035 6.4.1: one RR in the answer section, empty question
+<ex_iquery> ::= <Client:req_iquery> <iquery_or_silence>   # RFC 1035 6.4
+<req_op3> ::= <h_id> <f1_query_op3> <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <question_s>   # RFC 1035 4.1.1: OPCODE 3 is reserved for future use
+<ex_op3> ::= <Client:req_op3> <op3_or_silence>   # RFC 1035 4.1.1
+<req_opx> ::= <h_id> <f1_query_opx> <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <question_s>   # RFC 1035 4.1.1: OPCODEs 6-15 are reserved
+<ex_opx> ::= <Client:req_opx> <opx_or_silence>   # RFC 1035 4.1.1
+
+# ======================================================================================================================
+# NOTIFY -- RFC 1996 3
+# ======================================================================================================================
+<notify_soa_rr> ::= <pointer_zone> <type_soa> <class_in> <ttl> <rdlen> <rdata_soa_s>   # RFC 1996 3.7: optional SOA RR of the zone in the answer section
+<req_notify> ::= <h_id> <f1_query_op4> <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <zone_entry_notify>   # RFC 1996 3
+where forall <m> in <req_notify_soa>: <m>..<soa_serial> == notify_serial(<m>)       # RFC 1996 3.7: the SOA hint carries the new serial
+<req_notify_extra> ::= <h_id> <f1_query_op4> <f2_request> <qd_one> <cnt_0> <cnt_1> <cnt_1> <zone_entry_notify> <notify_ns_rr> <notify_a_rr>   # RFC 1996 3.9: authority and additional sections are ignored, not the message
+<notify_ns_rr> ::= <pointer_zone> <type_ns> <class_in> <ttl> <cnt_2> <pointer_zone>   # RFC 1996 3
+<notify_a_rr> ::= <pointer_zone> <type_a> <class_in> <ttl> <cnt_4> <rdata_a>   # RFC 1996 3
+<req_notify_soa> ::= <h_id> <f1_query_op4> <f2_request> <qd_one> <cnt_1> <cnt_0> <cnt_0> <zone_entry_notify> <notify_soa_rr>   # RFC 1996 3
+<zone_entry_notify> ::= <qname_zone> <type_soa> <class_in>   # RFC 1996 3.7: question = zone name, QTYPE SOA, QCLASS
+# RFC 1996 3.10: a server that does not accept the NOTIFY "should ignore the request": the reply may be missing, the client waits
+# for it with a timer (RFC 1035 4.2.1: retransmission after a few seconds) and the expiry ends the exchange in the same state
+<notify_start> ::= <timer_start>   # RFC 1996 3
+<notify_cancel> ::= <timer_cancel>   # RFC 1996 3
+<notify_expired> ::= <timer_expired>   # RFC 1996 3
+<notify_reply> ::= <Server:resp_notify> <TimerControl:notify_cancel> | <TimerEvent:notify_expired>   # RFC 1996 3
+<ex_notify> ::= <TimerControl:notify_start> <Client:req_notify> <notify_reply> | <TimerControl:notify_start> <Client:req_notify_soa> <notify_reply>   # RFC 1996 3
+<ex_notify_extra> ::= <TimerControl:notify_start> <Client:req_notify_extra> <notify_reply>   # RFC 1996 3.9: the extra sections are ignored, the NOTIFY is processed
+where forall <e> in <ex_notify_extra>: notify_processed_ok(<e>)   # RFC 1996 3.9
+where forall <t> in <notify_start>: <t>..<timer_id> == '1' and <t>..<timer_timeout> == DNS_SILENCE_WAIT   # RFC 1996 3
+where forall <t> in <notify_cancel>: <t>..<timer_id> == '1'   # RFC 1996 3
+where forall <t> in <notify_expired>: <t>..<timer_id> == '1'   # RFC 1996 3
+where forall <r> in <notify_soa_rr>: <r>.<rdlen> == len_bytes(<r>.<rdata_soa_s>)   # RFC 1996 3
+
+# ======================================================================================================================
+# ZONE TRANSFER QUERIES over UDP -- RFC 1995 (IXFR), RFC 5936 (AXFR is TCP only)
+# ======================================================================================================================
+<ixfr_soa_rr> ::= <pointer_zone> <type_soa> <class_in> <ttl> <rdlen> <rdata_soa_s>         # RFC 1995 3: the client's current SOA in the authority section
+<req_ixfr_current> ::= <h_id> <f1_query_op0> <f2_request> <qd_one> <cnt_0> <cnt_1> <cnt_0> <zone_entry_ixfr> <ixfr_soa_rr>     # the client has the current version: RFC 1995 2: single-SOA answer
+<req_ixfr_old> ::= <h_id> <f1_query_op0> <f2_request> <qd_one> <cnt_0> <cnt_1> <cnt_0> <zone_entry_ixfr> <ixfr_soa_rr>         # the client's version is older: incremental or full-zone answer
+where forall <m> in <req_ixfr_current>: <m>..<soa_serial> == current_serial(<m>)   # RFC 1995 (IXFR), RFC 5936 (AXFR is TCP only)
+where forall <m> in <req_ixfr_old>: <m>..<soa_serial> == older_serial(<m>)   # RFC 1995 (IXFR), RFC 5936 (AXFR is TCP only)
+<req_ixfr_newer> ::= <h_id> <f1_query_op0> <f2_request> <qd_one> <cnt_0> <cnt_1> <cnt_0> <zone_entry_ixfr> <ixfr_soa_rr>      # RFC 1995 2: the client's version is newer than the server's: single-SOA answer
+<req_ixfr_farnewer> ::= <h_id> <f1_query_op0> <f2_request> <qd_one> <cnt_0> <cnt_1> <cnt_0> <zone_entry_ixfr> <ixfr_soa_rr>   # RFC 1982 2: newer by 2^31 - 1, the largest step
+<req_ixfr_wrap> ::= <h_id> <f1_query_op0> <f2_request> <qd_one> <cnt_0> <cnt_1> <cnt_0> <zone_entry_ixfr> <ixfr_soa_rr>      # RFC 1982 2: numerically larger but arithmetically older
+where forall <m> in <req_ixfr_newer>: <m>..<soa_serial> == newer_serial(<m>)   # RFC 1982 3.2
+where forall <m> in <req_ixfr_farnewer>: <m>..<soa_serial> == far_newer_serial(<m>)   # RFC 1982 3.2
+where forall <m> in <req_ixfr_wrap>: <m>..<soa_serial> == wrapped_older_serial(<m>)   # RFC 1982 3.2
+<zone_entry_ixfr> ::= <qname_zone> <type_ixfr> <class_in>   # RFC 1995 (IXFR), RFC 5936 (AXFR is TCP only)
+<ex_ixfr> ::= <Client:req_ixfr_current> <Server:resp_query> | <Client:req_ixfr_old> <Server:resp_query> | <Client:req_ixfr_newer> <Server:resp_query> | <Client:req_ixfr_farnewer> <Server:resp_query> | <Client:req_ixfr_wrap> <Server:resp_query>   # RFC 1995 (IXFR), RFC 5936 (AXFR is TCP only)
+where forall <r> in <ixfr_soa_rr>: <r>.<rdlen> == len_bytes(<r>.<rdata_soa_s>)   # RFC 1995 (IXFR), RFC 5936 (AXFR is TCP only)
+<zone_entry_axfr> ::= <qname_zone> <type_axfr> <class_in>   # RFC 1995 (IXFR), RFC 5936 (AXFR is TCP only)
+<req_axfr> ::= <h_id> <f1_query_rd0> <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <zone_entry_axfr>   # RFC 5936 2.1: AXFR query (sent over UDP: the test transport)
+<ex_axfr_udp> ::= <Client:req_axfr> <Server:resp_query>   # RFC 1995 (IXFR), RFC 5936 (AXFR is TCP only)
+
+# ======================================================================================================================
+# DYNAMIC UPDATE -- RFC 2136
+# ======================================================================================================================
+# TODO: RFC 1035 3.3-3.4, RFC 2782, 3403, 4025, 4255, 4398, 4701, 7477, 7553, 8659, 8976, 9606, nearest <sb_data>: the sent RDATA forms below narrow the shared
+#       received forms to bounded, well-formed values: <character-string>s of up to 16 octets (at most 3 per TXT), certificate/key/fingerprint/digest octets of
+#       the lengths the RFCs fix or of 1-12 octets, names only from the target lists or as short random label sequences, NAPTR/IPSECKEY only in their
+#       registered flag/service/algorithm combinations. Left out are longer strings, RDATA of tens of kilobytes, free NAPTR regexps and flags, algorithm numbers
+#       other than 0-2 for IPSECKEY and fingerprint lengths other than SHA-1/SHA-256: the servers refuse such RDATA with FORMERR (BIND: IPSECKEY algorithm 0
+#       without key, NAPTR with a malformed regexp) and an UPDATE has to fit the 512-octet UDP datagram.
+# --- RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<cstr_len_s> ::= rb'[\x00-\x10]'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<cstr_s> ::= <cstr_len_s> <byte>{u16(<cstr_len_s>)}      # RFC 1035 3.3: <character-string>
+<name_unc_s> ::= <upd_name_target> | <label>{1,3} <root_label>   # a name without compression pointer (RFC 3597 4)
+<soa_serial> ::= <u32>                                    # SOA SERIAL (RFC 1035 3.3.13); set per message by the equalities below
+<host_name> ::= <label>+ <root_label> := pick_name(DNS_HOSTS)             # a host with address records that is no alias (RFC 2181 10.2, 10.3; RFC 2782; RFC 2230 3)
+<rdata_name_s> ::= <upd_name>                                                # CNAME target: any name
+<rdata_host_s> ::= <host_name>                                               # NS, PTR, MD, MF, MB, MG, MR: a host name
+<rdata_soa_s> ::= <upd_name> <upd_name> <soa_serial> <u32>{4}   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<rdata_hinfo_s> ::= <cstr_s> <cstr_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<rdata_minfo_s> ::= <upd_name> <upd_name>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<rdata_mx_s> ::= <u16> <host_name>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<rdata_txt_s> ::= <cstr_s>{1,3}   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<rdata_srv_s> ::= <u16> <u16> <u16> <host_name>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<naptr_flags_none> ::= b'\x00'                           # RFC 3403 4.1: FLAGS empty
+<naptr_flags_s> ::= b'\x01S'                              # RFC 3403 4.1: S, A, U, P flags
+<naptr_flags_a> ::= b'\x01A'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<naptr_flags_u> ::= b'\x01U'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<naptr_flags_p> ::= b'\x01P'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<naptr_flags> ::= <naptr_flags_none> | <naptr_flags_s> | <naptr_flags_a> | <naptr_flags_u> | <naptr_flags_p>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<naptr_service_none> ::= b'\x00'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<naptr_service_sip> ::= b'\x07E2U+sip'                    # RFC 3403 4.1: SERVICES, "ENUM" style
+<naptr_service_d2u> ::= b'\x07SIP+D2U'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<naptr_service> ::= <naptr_service_none> | <naptr_service_sip> | <naptr_service_d2u>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<naptr_regexp_none> ::= b'\x00'                           # RFC 3403 4.1: REGEXP empty (then REPLACEMENT is used)
+<naptr_regexp_sub> ::= b'\x0e!^.*$!sip:x@y!'              # a substitution expression (then REPLACEMENT is the root ".")
+<rdata_naptr_s> ::= <u16> <u16> <naptr_flags> <naptr_service> <naptr_regexp_sub> <root_label> | <u16> <u16> <naptr_flags> <naptr_service> <naptr_regexp_none> <name_unc_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<rdata_kx_s> ::= <u16> <host_name>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<rdata_dname_s> ::= <name_unc_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<rdata_null_s> ::= <byte>{0,8}                            # RFC 1035 3.3.10
+<rdata_wks_s> ::= <byte>{4} <byte> <byte>{0,4}            # RFC 1035 3.4.2: address, protocol, bit map (whole octets: a multiple of 8 bits)
+<cert_type_pkix> ::= b'\x00\x01'                           # RFC 4398 2.1: CERT types (PKIX, PGP, IPKIX indirect, URI)
+<cert_type_pgp> ::= b'\x00\x03'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<cert_type_ipkix> ::= b'\x00\x04'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<cert_type_uri> ::= b'\x00\xfd'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<cert_alg_zero> ::= b'\x00'                               # RFC 4398 2.1: the algorithm is zero when the key is not DNSSEC-applicable
+<uri_char> ::= rb'[a-z]'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<cert_type_spki> ::= b'\x00\x02'   # RFC 4398 2.1: SPKI certificate
+<cert_type_ispki> ::= b'\x00\x05'   # indirect SPKI
+<cert_type_ipgp> ::= b'\x00\x06'   # indirect PGP
+<cert_type_acpkix> ::= b'\x00\x07'   # attribute certificate
+<cert_type_iacpkix> ::= b'\x00\x08'   # indirect attribute certificate
+<cert_type_oid> ::= b'\x00\xfe'   # OID-named certificate
+<cert_url> ::= b'https://' <uri_char>{4,10}   # RFC 4398 2.1: an absolute URI (scheme and hierarchical part)
+<rdata_cert_s> ::= (<cert_type_pkix> | <cert_type_pgp> | <cert_type_spki> | <cert_type_acpkix>) <u16> <cert_alg_zero> <byte>{1,8} | (<cert_type_ipkix> | <cert_type_ispki> | <cert_type_iacpkix>) <u16> <cert_alg_zero> <cert_url> | <cert_type_uri> <u16> <cert_alg_zero> <cert_url> b'\x00' <byte>{0,4} | <cert_type_ipgp> <u16> <cert_alg_zero> b'\x04' <byte>{4} <cert_url> | <cert_type_oid> <u16> <cert_alg_zero> <byte>{2,8}   # binary (not ASCII-armoured) data; an indirect type holds a URL; the URI type begins with a null-terminated URI
+<sshfp_alg_rsa> ::= b'\x01'                               # RFC 4255 3.1.1
+<sshfp_alg_dsa> ::= b'\x02'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sshfp_alg_ecdsa> ::= b'\x03'                             # RFC 6594 4
+<sshfp_alg_ed25519> ::= b'\x04'                           # RFC 7479 3
+<sshfp_fp_sha1> ::= b'\x01'                               # RFC 4255 3.1.2: SHA-1, 20 octets
+<sshfp_fp_sha256> ::= b'\x02'                             # RFC 6594 3.1.1: SHA-256, 32 octets
+<sshfp_alg> ::= <sshfp_alg_rsa> | <sshfp_alg_dsa> | <sshfp_alg_ecdsa> | <sshfp_alg_ed25519>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<rdata_sshfp_s> ::= <sshfp_alg> <sshfp_fp_sha1> <byte>{20} | <sshfp_alg> <sshfp_fp_sha256> <byte>{32}   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<ipsec_gw_none> ::= b'\x00'                               # RFC 4025 2.5: gateway type 0, no gateway (written ".")
+<ipsec_gw_v4> ::= b'\x01'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<ipsec_gw_v6> ::= b'\x02'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<ipsec_gw_name> ::= b'\x03'                               # gateway type 3: a wire-encoded domain name, not compressed (RFC 4025 2.5)
+<ipsec_alg_0> ::= b'\x00'                                # RFC 4025 2.4: algorithm 0, no public key present
+<ipsec_alg_dsa> ::= b'\x01'                               # algorithm 1 (DSA)
+<ipsec_alg_rsa> ::= b'\x02'                               # algorithm 2 (RSA)
+<ipsec_key> ::= <byte>{8}   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<rdata_ipseckey_s> ::= <byte> <ipsec_gw_none> <ipsec_alg_0> | <byte> <ipsec_gw_none> (<ipsec_alg_dsa> | <ipsec_alg_rsa>) <ipsec_key> | <byte> <ipsec_gw_v4> <ipsec_alg_0> <byte>{4} | <byte> <ipsec_gw_v4> (<ipsec_alg_dsa> | <ipsec_alg_rsa>) <byte>{4} <ipsec_key> | <byte> <ipsec_gw_v6> <ipsec_alg_0> <byte>{16} | <byte> <ipsec_gw_v6> (<ipsec_alg_dsa> | <ipsec_alg_rsa>) <byte>{16} <ipsec_key> | <byte> <ipsec_gw_name> <ipsec_alg_0> <name_unc_s> | <byte> <ipsec_gw_name> (<ipsec_alg_dsa> | <ipsec_alg_rsa>) <name_unc_s> <ipsec_key>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<dhcid_id_0> ::= b'\x00\x00'                              # RFC 4701 3.3: identifier type 0x0000 (link-layer address)
+<dhcid_id_1> ::= b'\x00\x01'                              # 0x0001 (DHCPv4 client identifier)
+<dhcid_id_2> ::= b'\x00\x02'                              # 0x0002 (DHCPv6 DUID)
+<dhcid_digest_sha256> ::= b'\x01'                         # digest type 1: SHA-256
+<rdata_dhcid_s> ::= (<dhcid_id_0> | <dhcid_id_1> | <dhcid_id_2>) <dhcid_digest_sha256> <byte>{32}   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<csync_flags> ::= b'\x00\x00' | b'\x00\x01' | b'\x00\x02' | b'\x00\x03'      # RFC 7477 2.1.1.2: immediate, soaminimum; undefined flags are zero
+<rdata_csync_s> ::= <u32> <csync_flags> (b'\x00\x01' rb'[\x01-\xff]' | b'\x00\x02' rb'[\x01-\xff]' <byte>)   # RFC 7477 2.1.1: SOA serial, flags, type bit map (window 0)
+<zonemd_scheme_simple> ::= b'\x01'                        # RFC 8976 2.2.2: SIMPLE
+<zonemd_hash_sha384> ::= b'\x01'                          # RFC 8976 2.2.3: SHA384 (48 octets)
+<zonemd_hash_sha512> ::= b'\x02'                          # SHA512 (64 octets)
+<rdata_zonemd_s> ::= <u32> <zonemd_scheme_simple> <zonemd_hash_sha384> <byte>{48} | <u32> <zonemd_scheme_simple> <zonemd_hash_sha512> <byte>{64}   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<rdata_uri_s> ::= <u16> <u16> <byte>{1,12}                # RFC 7553 4: priority, weight, non-empty target
+<caa_flags_0> ::= b'\x00'                                 # RFC 8659 4.1.1: reserved bits zero
+<caa_flags_critical> ::= b'\x80'                          # RFC 8659 4.1: Issuer Critical flag
+<caa_tag_issue> ::= b'\x05issue'                          # RFC 8659 4.2
+<caa_tag_issuewild> ::= b'\x09issuewild'                  # RFC 8659 4.3
+<caa_tag_iodef> ::= b'\x05iodef'                          # RFC 8659 4.4
+<alnum> ::= rb'[A-Za-z0-9]'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<caa_tag_other> ::= b'\x03' <alnum>{3}                      # RFC 8659 4.1.1: a tag of ASCII letters and digits (length >= 1)
+<caa_flags> ::= <caa_flags_0> | <caa_flags_critical>   # RFC 8659 4.1.1
+<caa_ldh> ::= <alnum> | <alnum>{2,5} | <alnum> b'-' <alnum>   # RFC 8659 4.2: an LDH label
+<caa_issuer_name> ::= <caa_ldh> b'.' <caa_ldh> | <caa_ldh> b'.' <caa_ldh> b'.' <caa_ldh>   # RFC 8659 4.2: issuer-domain-name
+<caa_param> ::= <caa_ldh> b'=' <alnum>{1,6}   # RFC 8659 4.2: parameter = tag "=" value
+<caa_val_issue> ::= <caa_issuer_name> | b';' | <caa_issuer_name> b';' | <caa_issuer_name> b'; ' <caa_param> | <caa_issuer_name> b'; ' <caa_param> b'; ' <caa_param> | b' ' <caa_issuer_name> b' '   # RFC 8659 4.2, 4.3: issue-value (the empty value is the RDATA without value)
+<caa_val_iodef> ::= b'mailto:' <alnum>{1,6} b'@' <caa_issuer_name> | b'https://' <caa_issuer_name> b'/' | b'http://' <caa_issuer_name> b'/iodef'   # RFC 8659 4.4: a URL (mailto:, http, https)
+<rdata_caa_s> ::= <caa_flags> <caa_tag_issue> | <caa_flags> <caa_tag_issue> <caa_val_issue> | <caa_flags> <caa_tag_issuewild> | <caa_flags> <caa_tag_issuewild> <caa_val_issue> | <caa_flags> <caa_tag_iodef> <caa_val_iodef> | <caa_flags> <caa_tag_other> <byte>{0,12}   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<rdata_resinfo_s> ::= <cstr_qnamemin> | <cstr_exterr> | <cstr_infourl> | <cstr_qnamemin> <cstr_exterr> <cstr_infourl> | <cstr_exterr> <cstr_infourl> | <cstr_temp>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<cstr_qnamemin> ::= b'\x08qnamemin'                       # RFC 9606 5.1: qnamemin key
+<cstr_exterr> ::= b'\x09exterr=15' | b'\x0cexterr=15-17' | b'\x0fexterr=15,17,20' | b'\x10exterr=1-3,15-17'   # exterr key: EDE codes, a range with "-", a comma separated list (RFC 9606 5.3)
+<cstr_temp> ::= b'\x0atemp-x=abc'   # RFC 9606 5.1: private keys begin with temp-
+<cstr_infourl> ::= b'\x1cinfourl=https://example.com/' | b'\x24infourl=https://resolver.example.org' | b'\x2einfourl=https://example.net/resolver-info.html'   # infourl key: a URL (RFC 9606 5.2)
+
+# --- sent RR bodies: TYPE CLASS TTL RDLENGTH RDATA (class/ttl/RDLENGTH are tied below) ---
+<sb_a> ::= <type_a> <rr_class> <ttl> <rdlen> <rdata_a>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_plain> ::= <type_a> <class_in> <ttl> <cnt_4> <rdata_a>             # an address record whose RDLENGTH is fixed (the RDATA has a fixed length)
+<sb_ns> ::= <type_ns> <rr_class> <ttl> <rdlen> <rdata_host_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_md> ::= <type_md> <rr_class> <ttl> <rdlen> <rdata_host_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_mf> ::= <type_mf> <rr_class> <ttl> <rdlen> <rdata_host_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_cname> ::= <type_cname> <rr_class> <ttl> <rdlen> <rdata_name_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_soa> ::= <type_soa> <rr_class> <ttl> <rdlen> <rdata_soa_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_mb> ::= <type_mb> <rr_class> <ttl> <rdlen> <rdata_host_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_mg> ::= <type_mg> <rr_class> <ttl> <rdlen> <rdata_host_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_mr> ::= <type_mr> <rr_class> <ttl> <rdlen> <rdata_host_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_null> ::= <type_null> <rr_class> <ttl> <rdlen> <rdata_null_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_wks> ::= <type_wks> <rr_class> <ttl> <rdlen> <rdata_wks_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_ptr> ::= <type_ptr> <rr_class> <ttl> <rdlen> <rdata_host_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_hinfo> ::= <type_hinfo> <rr_class> <ttl> <rdlen> <rdata_hinfo_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_minfo> ::= <type_minfo> <rr_class> <ttl> <rdlen> <rdata_minfo_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_mx> ::= <type_mx> <rr_class> <ttl> <rdlen> <rdata_mx_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_txt> ::= <type_txt> <rr_class> <ttl> <rdlen> <rdata_txt_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_aaaa> ::= <type_aaaa> <rr_class> <ttl> <rdlen> <rdata_aaaa>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_srv> ::= <type_srv> <rr_class> <ttl> <rdlen> <rdata_srv_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_naptr> ::= <type_naptr> <rr_class> <ttl> <rdlen> <rdata_naptr_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_kx> ::= <type_kx> <rr_class> <ttl> <rdlen> <rdata_kx_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_cert> ::= <type_cert> <rr_class> <ttl> <rdlen> <rdata_cert_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_dname> ::= <type_dname> <rr_class> <ttl> <rdlen> <rdata_dname_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_sshfp> ::= <type_sshfp> <rr_class> <ttl> <rdlen> <rdata_sshfp_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_ipseckey> ::= <type_ipseckey> <rr_class> <ttl> <rdlen> <rdata_ipseckey_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_dhcid> ::= <type_dhcid> <rr_class> <ttl> <rdlen> <rdata_dhcid_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_csync> ::= <type_csync> <rr_class> <ttl> <rdlen> <rdata_csync_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_zonemd> ::= <type_zonemd> <rr_class> <ttl> <rdlen> <rdata_zonemd_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_eui48> ::= <type_eui48> <rr_class> <ttl> <rdlen> <rdata_eui48>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_eui64> ::= <type_eui64> <rr_class> <ttl> <rdlen> <rdata_eui64>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_uri> ::= <type_uri> <rr_class> <ttl> <rdlen> <rdata_uri_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_caa> ::= <type_caa> <rr_class> <ttl> <rdlen> <rdata_caa_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_resinfo> ::= <type_resinfo> <rr_class> <ttl> <rdlen> <rdata_resinfo_s>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_unknown> ::= <type_unknown_data> <rr_class> <ttl> <rdlen> <rdata_null_s>   # RFC 3597 5: RDATA of an unknown type is opaque
+<sb> ::= <sb_a> | <sb_ns> | <sb_md> | <sb_mf> | <sb_cname> | <sb_mb> | <sb_mg> | <sb_mr> | <sb_null> | <sb_wks> | <sb_ptr> | <sb_hinfo> | <sb_minfo> | <sb_mx> | <sb_txt> | <sb_aaaa> | <sb_srv> | <sb_naptr> | <sb_kx> | <sb_cert> | <sb_dname> | <sb_sshfp> | <sb_ipseckey> | <sb_dhcid> | <sb_csync> | <sb_zonemd> | <sb_eui48> | <sb_eui64> | <sb_uri> | <sb_caa> | <sb_resinfo> | <sb_unknown>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<sb_dns> ::= <sb_a> | <sb_ns> | <sb_md> | <sb_mf> | <sb_mb> | <sb_mg> | <sb_mr> | <sb_null> | <sb_wks> | <sb_ptr> | <sb_hinfo> | <sb_minfo> | <sb_mx> | <sb_txt> | <sb_aaaa> | <sb_srv> | <sb_naptr> | <sb_kx> | <sb_eui48> | <sb_eui64> | <sb_unknown>   # RR bodies of the DNS core types (RFC 1035 3.3, 3.4 and the RFCs of the types)
+<sb_security> ::= <sb_cert> | <sb_sshfp> | <sb_ipseckey> | <sb_dhcid> | <sb_uri> | <sb_caa>   # RR bodies of the key/fingerprint/policy types (RFC 4255, 8659, 4398, 4025, 4701, 7553); RESINFO (RFC 9606 3: exactly one record per RRset) is published only by <req_update_resinfo>, which replaces the RRset
+<sb_data> ::= <sb_dns> | <sb_security>   # RR bodies we add to a name: no alias types (RFC 2181 10.1, RFC 6672 2.3-2.4), no apex-only types
+<sb_alias> ::= <sb_cname> | <sb_dname>                                      # alias RRs: only added at new names
+<rrtype_data> ::= <type_a> | <type_ns> | <type_cname> | <type_soa> | <type_ptr> | <type_hinfo> | <type_mx> | <type_txt> | <type_aaaa> | <type_srv> | <type_naptr> | <type_kx> | <type_cert> | <type_dname> | <type_sshfp> | <type_ipseckey> | <type_dhcid> | <type_csync> | <type_zonemd> | <type_eui48> | <type_eui64> | <type_uri> | <type_caa> | <type_resinfo> | <type_unknown_data>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<type_unknown_data> ::= <type_private>                          # RFC 3597: an unknown TYPE that no server knows (private use 65280-65534)
+<type_private> ::= rb'[\xff]' rb'[\x00-\xfe]'                           # RFC 6895-style private-use TYPE 65280-65534: never added by this grammar
+
+# --- prerequisite section (RFC 2136 2.4) ---
+<pr_rrset_exists> ::= <upd_name> <rrtype_data> <class_any> <ttl_zero> <cnt_0>             # 2.4.1: RRset exists (value independent)
+<pr_rrset_exists_value> ::= <upd_name> <sb>                                               # 2.4.2: RRset exists (value dependent): ZCLASS, TTL 0
+<pr_rrset_absent> ::= <upd_name> <rrtype_data> <class_none> <ttl_zero> <cnt_0>            # 2.4.3: RRset does not exist
+<pr_name_in_use> ::= <upd_name> <type_any> <class_any> <ttl_zero> <cnt_0>                 # 2.4.4: name is in use
+<pr_name_not_in_use> ::= <upd_name> <type_any> <class_none> <ttl_zero> <cnt_0>            # 2.4.5: name is not in use
+<prereq> ::= <pr_rrset_exists> | <pr_rrset_exists_value> | <pr_rrset_absent> | <pr_name_in_use> | <pr_name_not_in_use>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+# --- update section (RFC 2136 2.5) ---
+<up_add> ::= <upd_name_data> <sb_data> | <upd_name_new> <sb_alias>                       # 2.5.1: add to an RRset (ZCLASS)
+<up_del_rrset> ::= <upd_name> <rrtype_data> <class_any> <ttl_zero> <cnt_0>                # 2.5.2: delete an RRset
+<up_del_name> ::= <upd_name> <type_any> <class_any> <ttl_zero> <cnt_0>                    # 2.5.3: delete all RRsets from a name
+<up_del_rr> ::= <upd_name> <sb>                                                           # 2.5.4: delete an RR from an RRset (NONE, TTL 0)
+<up_add_soa> ::= <upd_name_zone> <sb_soa>                                                 # RFC 2136 3.4.2.2: SOA update at the apex (increased, nonzero serial)
+<upd_name_data_target> ::= <label>+ <root_label> := pick_name(DNS_DATA_NAMES)   # an owner name of data (target resource)
+<upd_name_data> ::= <upd_name_data_target> | <upd_name_zone>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<up_del> ::= <up_del_rrset> | <up_del_name> | <up_del_rr>   # RFC 2136 2.5.2-2.5.4: the delete operations
+<update_op> ::= <up_add> | <up_del>   # RFC 2136 2.5: the update section holds additions and deletions (the SOA update is <ex_update_soa>)
+<upd_additional> ::= <upd_name> <sb_plain>                                                    # 2.6: additional data section (an address record)
+# classes/TTLs required by the sections (RFC 2136 2.4.2, 2.5.1, 2.5.4): equalities set the fields
+where forall <p> in <pr_rrset_exists_value>: <p>..<rr_class> == b'\x00\x01'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+where forall <p> in <pr_rrset_exists_value>: <p>..<ttl> == b'\x00\x00\x00\x00'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+where forall <p> in <up_add>: <p>..<rr_class> == b'\x00\x01'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+where forall <p> in <up_add_soa>: <p>..<rr_class> == b'\x00\x01'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+where forall <p> in <up_add_soa>: <p>..<rdlen> == last_len(<p>.<sb_soa>)   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+where forall <p> in <up_del_rr>: <p>..<rr_class> == b'\x00\xfe'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+where forall <p> in <up_del_rr>: <p>..<ttl> == b'\x00\x00\x00\x00'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+# RDLENGTH of every RR we send equals the length of its RDATA (RFC 1035 4.1.3)
+where forall <p> in <sb>: <p>..<rdlen> == sb_rdlen(<p>)   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+where forall <p> in <sb_data>: <p>..<rdlen> == sb_rdlen(<p>)   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+where forall <p> in <sb_alias>: <p>..<rdlen> == sb_rdlen(<p>)   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+where forall <p> in <up_add_soa>: <p>..<soa_serial> == next_serial(<p>)                     # RFC 2136 4.2: the serial increases (RFC 1982), never zero
+
+# --- RRset operations: value-dependent prerequisites of several RRs, duplicates, exact-match deletes (RFC 2136 2.4.2, 2.5.1, 2.5.4) ---
+<pr_a_apex> ::= <pointer_zone> <type_a> <class_in> <ttl_zero> <cnt_4> <rdata_a>   # RFC 2136 2.4.2: one RR of the value-dependent prerequisite RRset (ZCLASS, TTL 0)
+<pr_ns1> ::= <pointer_zone> <type_ns> <class_in> <ttl_zero> <cnt_6> b'\x03ns1' <pointer_zone>   # RFC 2136 2.4.2: a member of the apex NS RRset of the test zone
+<pr_ns2> ::= <pointer_zone> <type_ns> <class_in> <ttl_zero> <cnt_6> b'\x03ns2' <pointer_zone>   # RFC 2136 2.4.2: the other member
+<up_txt_x> ::= <pointer_zone> <type_txt> <class_in> <ttl> <cnt_2> b'\x01x'   # RFC 2136 2.5.1: add a TXT RR
+<up_txt_x_del> ::= <pointer_zone> <type_txt> <class_none> <ttl_zero> <cnt_2> b'\x01x'   # RFC 2136 2.5.4: delete exactly that RR
+<up_ns1_del> ::= <pointer_zone> <type_ns> <class_none> <ttl_zero> <cnt_6> b'\x03ns1' <pointer_zone>   # RFC 2136 2.5.4: delete a member of the apex NS RRset
+<up_ns2_del> ::= <pointer_zone> <type_ns> <class_none> <ttl_zero> <cnt_6> b'\x03ns2' <pointer_zone>
+<req_update_prereq_set_a> ::= <hdr_update> <cnt_1> <cnt_2> <cnt_1> <cnt_0> <zone_entry> <pr_a_apex> <pr_a_apex> <update_op>   # RFC 2136 2.4.2: a value-dependent prerequisite RRset of two RRs
+<req_update_prereq_set_ns> ::= <hdr_update> <cnt_1> <cnt_2> <cnt_1> <cnt_0> <zone_entry> <pr_ns1> <pr_ns2> <update_op>   # RFC 2136 3.2.3: the whole RRset (same members, no more, no less)
+<req_update_prereq_set_ns_part> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_1> <cnt_0> <zone_entry> <pr_ns1> <update_op>   # RFC 2136 3.2.3: a subset is not the RRset: NXRRSET
+<req_update_dup_add> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry> <up_txt_x> <up_txt_x>   # RFC 2136 3.4.2.2: adding an RR that exists replaces it (the TTL may differ)
+<req_update_del_exact> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry> <up_txt_x> <up_txt_x_del>   # RFC 2136 3.4.2.4: the RR with equal NAME, TYPE and RDATA is deleted
+<req_update_del_ns> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <up_ns1_del>   # RFC 2136 3.4.2.4: an apex NS RR is deleted while others remain
+<req_update_del_ns_all> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry> <up_ns1_del> <up_ns2_del>   # RFC 2136 3.4.2.4: the last apex NS RR is not deleted
+<req_update_prereq_exists> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_1> <cnt_0> <zone_entry> <pr_rrset_exists> <update_op>   # RFC 2136 2.4.1: RRset exists (value independent)
+<req_update_prereq_absent> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_1> <cnt_0> <zone_entry> <pr_rrset_absent> <update_op>   # RFC 2136 2.4.3: RRset does not exist
+<req_update_prereq_inuse> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_1> <cnt_0> <zone_entry> <pr_name_in_use> <update_op>   # RFC 2136 2.4.4: name is in use
+<req_update_prereq_notinuse> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_1> <cnt_0> <zone_entry> <pr_name_not_in_use> <update_op>   # RFC 2136 2.4.5: name is not in use
+<req_update_additional> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_1> <zone_entry> <update_op> <upd_additional>   # RFC 2136 2.6: additional data section
+<ex_update_rrset_ops> ::= <Client:req_update_prereq_set_a> <Server:resp_update> | <Client:req_update_prereq_set_ns> <Server:resp_update> | <Client:req_update_prereq_set_ns_part> <Server:resp_update> | <Client:req_update_dup_add> <Server:resp_update> | <Client:req_update_del_exact> <Server:resp_update> | <Client:req_update_del_ns> <Server:resp_update> | <Client:req_update_del_ns_all> <Server:resp_update> | <Client:req_update_prereq_exists> <Server:resp_update> | <Client:req_update_prereq_absent> <Server:resp_update> | <Client:req_update_prereq_inuse> <Server:resp_update> | <Client:req_update_prereq_notinuse> <Server:resp_update> | <Client:req_update_additional> <Server:resp_update> | <Client:req_update_dup_wks> <Server:resp_update> | <Client:req_update_cname_replace> <Server:resp_update> | <Client:req_update_del_soa> <Server:resp_update> | <Client:req_update_prereq_sets> <Server:resp_update>   # RFC 2136 2.4.1-2.4.5, 2.5.1, 2.5.4, 2.6
+
+# --- RRsets that may exist only once per zone: replaced (delete, then add) at the apex in one update ---------------------
+<up_del_csync> ::= <pointer_zone> <type_csync> <class_any> <ttl_zero> <cnt_0>              # RFC 7477 2.1: at most one CSYNC RR, published at the apex
+<up_add_csync> ::= <pointer_zone> <sb_csync>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<up_del_zonemd> ::= <pointer_zone> <type_zonemd> <class_any> <ttl_zero> <cnt_0>            # RFC 8976 2.5: unique (Scheme, Hash Algorithm) per zone
+<up_add_zonemd> ::= <pointer_zone> <sb_zonemd>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<req_update_csync> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry> <up_del_csync> <up_add_csync>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<req_update_zonemd> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry> <up_del_zonemd> <up_add_zonemd>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+<up_del_resinfo> ::= <pointer_zone> <type_resinfo> <class_any> <ttl_zero> <cnt_0>              # RFC 9606 3: the RRset has exactly one record: delete the RRset, then add one RR
+<up_add_resinfo> ::= <pointer_zone> <sb_resinfo>   # RFC 9606 3, 5: one RESINFO RR (qnamemin, exterr, infourl, temp- keys)
+<req_update_resinfo> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry> <up_del_resinfo> <up_add_resinfo>   # RFC 9606 3: the RESINFO RRset is replaced by a single record
+<ex_update_apex_rrset> ::= <Client:req_update_csync> <Server:resp_update> | <Client:req_update_zonemd> <Server:resp_update> | <Client:req_update_resinfo> <Server:resp_update>   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+where forall <p> in <up_add_resinfo>: <p>..<rr_class> == b'\x00\x01'   # RFC 2136 2.5.1
+where forall <p> in <up_add_resinfo>: <p>..<rdlen> == last_len(<p>.<sb_resinfo>)   # RFC 1035 4.1.3
+where forall <p> in <up_add_csync>: <p>..<rr_class> == b'\x00\x01'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+where forall <p> in <up_add_csync>: <p>..<rdlen> == last_len(<p>.<sb_csync>)   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+where forall <p> in <up_add_zonemd>: <p>..<rr_class> == b'\x00\x01'   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+where forall <p> in <up_add_zonemd>: <p>..<rdlen> == last_len(<p>.<sb_zonemd>)   # - RDATA of the RRs a client sends (sent forms; the lengths follow from the content) ---
+
+# ======================================================================================================================
+# TSIG -- RFC 8945 (transaction authentication), RFC 3007 (secure update)
+# The valid-key request needs the current time (Time Signed) and the key's secret for the MAC; the grammar can read neither
+# a clock nor compute a MAC that a server accepts at an arbitrary time, so only requests with a wrong value are sent.
+# TODO: RFC 8945 4.3, 5.1, 5.2.3, 5.3, 5.3.1, 5.4: the request signed with the configured key and the current time (Time Signed, MAC),
+# the signed responses and their MAC verification, BADTIME/BADTRUNC and TSIG on multi-message responses: Constraints, generators and
+# converters never read the time, and no MAC this test setup could verify exists without it (todo 6), nearest <tsig_rr_wrong_mac>.
+# ======================================================================================================================
+<type_tsig> ::= b'\x00\xfa'                               # RFC 8945 4.2: TYPE 250 (TSIG)
+<tsig_fixed> ::= <type_tsig> <class_any> <ttl_zero>       # RFC 8945 4.2: TYPE TSIG, CLASS ANY, TTL 0
+<tsig_name_known> ::= <label>+ <root_label> := pick_name(DNS_TSIG_KEYS)      # a key name configured in the servers (target resource)
+<tsig_name_unknown> ::= <label>{1,3} <root_label>                           # a key name no server has configured
+<tsig_alg_sha256> ::= b'\x0bhmac-sha256\x00'              # RFC 8945 6: algorithm names, never compressed (RFC 8945 4.2)
+<tsig_alg_sha1> ::= b'\x09hmac-sha1\x00'   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_alg_sha224> ::= b'\x0bhmac-sha224\x00'   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_alg_sha384> ::= b'\x0bhmac-sha384\x00'   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_alg_sha512> ::= b'\x0bhmac-sha512\x00'   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_alg_md5> ::= b'\x08hmac-md5\x07sig-alg\x03reg\x03int\x00'   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_alg_gss> ::= b'\x08gss-tsig\x00'   # RFC 8945 6: gss-tsig
+<tsig_alg_sha256_128> ::= b'\x0fhmac-sha256-128\x00'   # RFC 8945 6: truncated to 128 bits
+<tsig_alg_sha384_192> ::= b'\x0fhmac-sha384-192\x00'   # RFC 8945 6: truncated to 192 bits
+<tsig_alg_sha512_256> ::= b'\x0fhmac-sha512-256\x00'   # RFC 8945 6: truncated to 256 bits
+<tsig_mac_24> ::= b'\x00\x18' <byte>{24}   # RFC 8945 5.2.2.1: a truncated MAC (192 bits)
+<tsig_alg_unknown> ::= <label>{1,2} <root_label>                            # an algorithm name that is not registered
+<tsig_time> ::= <byte>{6}                                 # RFC 8945 4.2: Time Signed (48 bits); no valid time is available to the grammar
+<tsig_fudge> ::= b'\x01\x2c'                              # Fudge 300 (RFC 8945 5.2.3)
+<tsig_orig_id> ::= <u16>                                  # RFC 8945 4.2: Original ID (tied to the message ID below)
+<tsig_error_zero> ::= <cnt_0>                             # RFC 8945 4.2: Error is zero in requests
+<tsig_error_nonzero> ::= rb'[\x00-\xff]' rb'[\x01-\xff]'   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_other_none> ::= <cnt_0>                             # Other Len 0
+<tsig_mac_32> ::= b'\x00\x20' <byte>{32}                  # MAC Size 32 (full HMAC-SHA256 output)
+<tsig_mac_33> ::= b'\x00\x21' <byte>{33}                  # MAC Size 33 > hash length (RFC 8945 5.2.2.1)
+<tsig_mac_4> ::= b'\x00\x04' <byte>{4}                    # MAC Size 4 < max(10, hash length/2) (RFC 8945 5.2.2.1)
+<tsig_mac_16> ::= b'\x00\x10' <byte>{16}                  # MAC sizes equal to the hash length of each algorithm
+<tsig_mac_20> ::= b'\x00\x14' <byte>{20}   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_mac_28> ::= b'\x00\x1c' <byte>{28}   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_mac_48> ::= b'\x00\x30' <byte>{48}   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_mac_64> ::= b'\x00\x40' <byte>{64}   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_tail> ::= <tsig_orig_id> <tsig_error_zero> <tsig_other_none>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_rd_wrong_mac> ::= <cnt_61> <tsig_alg_sha256> <tsig_time> <tsig_fudge> <tsig_mac_32> <tsig_tail> | <cnt_47> <tsig_alg_sha1> <tsig_time> <tsig_fudge> <tsig_mac_20> <tsig_tail> | <cnt_57> <tsig_alg_sha224> <tsig_time> <tsig_fudge> <tsig_mac_28> <tsig_tail> | <cnt_77> <tsig_alg_sha384> <tsig_time> <tsig_fudge> <tsig_mac_48> <tsig_tail> | <cnt_93> <tsig_alg_sha512> <tsig_time> <tsig_fudge> <tsig_mac_64> <tsig_tail> | <cnt_58> <tsig_alg_md5> <tsig_time> <tsig_fudge> <tsig_mac_16> <tsig_tail> | <cnt_58> <tsig_alg_gss> <tsig_time> <tsig_fudge> <tsig_mac_32> <tsig_tail> | <cnt_49> <tsig_alg_sha256_128> <tsig_time> <tsig_fudge> <tsig_mac_16> <tsig_tail> | <cnt_57> <tsig_alg_sha384_192> <tsig_time> <tsig_fudge> <tsig_mac_24> <tsig_tail> | <cnt_65> <tsig_alg_sha512_256> <tsig_time> <tsig_fudge> <tsig_mac_32> <tsig_tail> | <cnt_45> <tsig_alg_sha256> <tsig_time> <tsig_fudge> <tsig_mac_16> <tsig_tail> | <cnt_53> <tsig_alg_sha256> <tsig_time> <tsig_fudge> <tsig_mac_24> <tsig_tail>   # RFC 8945 5.2.2.1, 6: every registered algorithm identifier, with full and truncated MAC sizes   # RDLENGTH first (fixed per algorithm)
+<tsig_rd_sha256> ::= <cnt_61> <tsig_alg_sha256> <tsig_time> <tsig_fudge> <tsig_mac_32> <tsig_tail>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_rd_unknown_alg> ::= <rdlen> <tsig_alg_unknown> <tsig_time> <tsig_fudge> <tsig_mac_32> <tsig_orig_id> <tsig_error_zero> <tsig_other_none>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_rd_mac_long> ::= <cnt_62> <tsig_alg_sha256> <tsig_time> <tsig_fudge> <tsig_mac_33> <tsig_orig_id> <tsig_error_zero> <tsig_other_none>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_rd_mac_short> ::= <cnt_33> <tsig_alg_sha256> <tsig_time> <tsig_fudge> <tsig_mac_4> <tsig_orig_id> <tsig_error_zero> <tsig_other_none>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_rd_error_set> ::= <cnt_61> <tsig_alg_sha256> <tsig_time> <tsig_fudge> <tsig_mac_32> <tsig_orig_id> <tsig_error_nonzero> <tsig_other_none>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_rd_alg_compressed> ::= <cnt_50> <pointer_zone> <tsig_time> <tsig_fudge> <tsig_mac_32> <tsig_orig_id> <tsig_error_zero> <tsig_other_none>   # RFC 8945 4.2: the Algorithm Name is not compressed (broken here)
+<tsig_rr_alg_compressed> ::= <tsig_name_known> <tsig_fixed> <tsig_rd_alg_compressed>   # RFC 8945 4.2
+<tsig_time_far> ::= b'\x00\x00\x00\x00\x00\x00' | b'\xff\xff\xff\xff\xff\xff'   # RFC 8945 5.2.3: a Time Signed far outside every Fudge window (no clock needed)
+<tsig_mac_head_32> ::= b'\x00\x20'   # MAC Size 32
+<tsig_mac_head_16> ::= b'\x00\x10'   # MAC Size 16: a truncated MAC (RFC 8945 5.2.2.1: at least max(10, hash length / 2))
+<tsig_mac_val_32> ::= <byte>{32}   # the MAC itself (set by the equality below)
+<tsig_mac_val_16> ::= <byte>{16}   # the truncated MAC
+<tsig_rr_badtime> ::= <tsig_name_known> <tsig_fixed> <cnt_61> <tsig_alg_sha256> <tsig_time_far> <tsig_fudge> <tsig_mac_head_32> <tsig_mac_val_32> <tsig_tail>   # RFC 8945 5.2.3: valid key, valid MAC, Time Signed out of the window
+<tsig_rr_trunc> ::= <tsig_name_known> <tsig_fixed> <cnt_45> <tsig_alg_sha256> <tsig_time_far> <tsig_fudge> <tsig_mac_head_16> <tsig_mac_val_16> <tsig_tail>   # RFC 8945 5.2.2.1: a permitted truncated MAC
+<tsig_rr_unknown_key> ::= <tsig_name_unknown> <tsig_fixed> <tsig_rd_sha256>      # RFC 8945 5.2.1: unknown key -> NOTAUTH + BADKEY
+<tsig_rr_unknown_alg> ::= <tsig_name_known> <tsig_fixed> <tsig_rd_unknown_alg>      # RFC 8945 5.2.1: unknown algorithm -> NOTAUTH + BADKEY
+<tsig_rr_wrong_mac> ::= <tsig_name_known> <tsig_fixed> <tsig_rd_wrong_mac>          # RFC 8945 5.2.2: MAC does not verify -> NOTAUTH + BADSIG
+<tsig_rr_mac_long> ::= <tsig_name_known> <tsig_fixed> <tsig_rd_mac_long>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_rr_mac_short> ::= <tsig_name_known> <tsig_fixed> <tsig_rd_mac_short>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_rr_error_set> ::= <tsig_name_known> <tsig_fixed> <tsig_rd_error_set>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<tsig_rr_class_in> ::= <tsig_name_known> <type_tsig> <class_in> <ttl_zero> <tsig_rd_sha256>   # RFC 8945 4.2: CLASS must be ANY
+<tsig_rr_ttl_set> ::= <tsig_name_known> <type_tsig> <class_any> <ttl_nonzero> <tsig_rd_sha256>  # RFC 8945 4.2: TTL must be 0
+<tsig_rr_truncated> ::= <tsig_name_known> <tsig_fixed> <cnt_4> <byte>{4}                 # RFC 8945 5.2: a TSIG RR that cannot be interpreted -> FORMERR
+# RFC 1035 4.1.3: RDLENGTH of every TSIG RR we send is the length of its RDATA
+where forall <t> in <tsig_rd_unknown_alg>: <t>.<rdlen> == rest_len(<t>)   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+
+# --- requests (RFC 8945 5.1: a TSIG-signed request has exactly one TSIG RR, last in the additional section) ---
+<hdr_q> ::= <h_id> <flags_query>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<req_tsig_unknown_key> ::= <hdr_q> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <tsig_rr_unknown_key>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<req_tsig_unknown_alg> ::= <hdr_q> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <tsig_rr_unknown_alg>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<req_tsig_wrong_mac> ::= <hdr_q> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <tsig_rr_wrong_mac>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<req_update_tsig_unknown_key> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_1> <zone_entry> <upd_name_target> <sb_plain> <tsig_rr_unknown_key>      # RFC 3007 2: a secure update carries TSIG
+<req_tsig_mac_long> ::= <hdr_q> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <tsig_rr_mac_long>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<req_tsig_mac_short> ::= <hdr_q> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <tsig_rr_mac_short>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<req_tsig_two> ::= <hdr_q> <qd_one> <cnt_0> <cnt_0> <cnt_2> <question_plain> <tsig_rr_wrong_mac> <tsig_rr_wrong_mac>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<req_tsig_not_last> ::= <hdr_q> <qd_one> <cnt_0> <cnt_0> <cnt_2> <question_plain> <tsig_rr_wrong_mac> <opt_head> <opt_body_none>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<req_tsig_error_set> ::= <hdr_q> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <tsig_rr_error_set>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<req_tsig_class_in> ::= <hdr_q> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <tsig_rr_class_in>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<req_tsig_truncated> ::= <hdr_q> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <tsig_rr_truncated>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<req_tsig_alg_compressed> ::= <hdr_q> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <tsig_rr_alg_compressed>   # RFC 8945 4.2: Algorithm Name compressed
+<req_tsig_badtime> ::= <hdr_q> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <tsig_rr_badtime>   # RFC 8945 5.2.3: BADTIME request
+<req_tsig_trunc> ::= <hdr_q> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <tsig_rr_trunc>   # RFC 8945 5.2.2.1: truncated MAC
+<req_tsig_ttl_set> ::= <hdr_q> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <tsig_rr_ttl_set>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+# RFC 8945 4.2: Original ID is the ID of the request
+where forall <m> in <req_tsig_unknown_key>: <m>..<tsig_orig_id> == message_id(<m>)   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+where forall <m> in <req_tsig_unknown_alg>: <m>..<tsig_orig_id> == message_id(<m>)   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+where forall <m> in <req_tsig_wrong_mac>: <m>..<tsig_orig_id> == message_id(<m>)   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+where forall <m> in <req_tsig_mac_long>: <m>..<tsig_orig_id> == message_id(<m>)   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+where forall <m> in <req_tsig_mac_short>: <m>..<tsig_orig_id> == message_id(<m>)   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+where forall <m> in <req_tsig_two>: <m>..<tsig_orig_id> == message_id(<m>)   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+where forall <m> in <req_tsig_not_last>: <m>..<tsig_orig_id> == message_id(<m>)   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+where forall <m> in <req_tsig_error_set>: <m>..<tsig_orig_id> == message_id(<m>)   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+where forall <m> in <req_tsig_class_in>: <m>..<tsig_orig_id> == message_id(<m>)   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+where forall <m> in <req_tsig_alg_compressed>: <m>..<tsig_orig_id> == message_id(<m>)   # RFC 8945 4.2
+where forall <m> in <req_tsig_badtime>: <m>..<tsig_orig_id> == message_id(<m>)   # RFC 8945 4.2
+where forall <m> in <req_tsig_trunc>: <m>..<tsig_orig_id> == message_id(<m>)   # RFC 8945 4.2
+where forall <m> in <req_tsig_badtime>: <m>..<tsig_mac_val_32> == tsig_mac(<m>)   # RFC 8945 4.3.3, 5.1: the MAC over the message and the TSIG variables, with the configured secret
+where forall <m> in <req_tsig_trunc>: <m>..<tsig_mac_val_16> == tsig_mac(<m>)   # RFC 8945 5.2.2.1
+where forall <m> in <req_tsig_ttl_set>: <m>..<tsig_orig_id> == message_id(<m>)   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+where forall <m> in <req_update_tsig_unknown_key>: <m>..<tsig_orig_id> == message_id(<m>)   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<ex_tsig_unknown_key> ::= <Client:req_tsig_unknown_key> <query_or_silence>   # RFC 8945 5.2: a server that implements TSIG answers (checked once TSIG support was shown); until then every reply and silence is accepted
+<ex_tsig_unknown_alg> ::= <Client:req_tsig_unknown_alg> <query_or_silence>   # RFC 8945 5.2: a server that implements TSIG answers (checked once TSIG support was shown); until then every reply and silence is accepted
+<ex_tsig_wrong_mac> ::= <Client:req_tsig_wrong_mac> <query_or_silence>   # RFC 8945 5.2: a server that implements TSIG answers (checked once TSIG support was shown); until then every reply and silence is accepted
+<ex_update_tsig_unknown_key> ::= <Client:req_update_tsig_unknown_key> <update_or_silence>   # RFC 8945 5.2: a server that implements TSIG answers (checked once TSIG support was shown); until then every reply and silence is accepted
+<ex_tsig_mac_long> ::= <Client:req_tsig_mac_long> <query_or_silence>   # RFC 8945 5.2: a server that implements TSIG answers (checked once TSIG support was shown); until then every reply and silence is accepted
+<ex_tsig_mac_short> ::= <Client:req_tsig_mac_short> <query_or_silence>   # RFC 8945 5.2: a server that implements TSIG answers (checked once TSIG support was shown); until then every reply and silence is accepted
+<ex_tsig_two> ::= <Client:req_tsig_two> <query_or_silence>   # RFC 8945 5.2: a server that implements TSIG answers (checked once TSIG support was shown); until then every reply and silence is accepted
+<ex_tsig_not_last> ::= <Client:req_tsig_not_last> <query_or_silence>   # RFC 8945 5.2: a server that implements TSIG answers (checked once TSIG support was shown); until then every reply and silence is accepted
+<ex_tsig_error_set> ::= <Client:req_tsig_error_set> <query_or_silence>   # RFC 8945 5.2: a server that implements TSIG answers (checked once TSIG support was shown); until then every reply and silence is accepted
+<ex_tsig_class_in> ::= <Client:req_tsig_class_in> <query_or_silence>   # RFC 8945 5.2: a server that implements TSIG answers (checked once TSIG support was shown); until then every reply and silence is accepted
+<ex_tsig_truncated> ::= <Client:req_tsig_truncated> <query_or_silence>   # RFC 8945 5.2: a server that implements TSIG answers (checked once TSIG support was shown); until then every reply and silence is accepted
+<ex_tsig_ttl_set> ::= <Client:req_tsig_ttl_set> <query_or_silence>   # RFC 8945 5.2: a server that implements TSIG answers (checked once TSIG support was shown); until then every reply and silence is accepted
+<ex_tsig_alg_compressed> ::= <Client:req_tsig_alg_compressed> <query_or_silence>   # RFC 8945 4.2: no reaction is mandatory
+<ex_tsig_badtime> ::= <Client:req_tsig_badtime> <query_or_silence>   # RFC 8945 5.2.3
+<ex_tsig_trunc> ::= <Client:req_tsig_trunc> <query_or_silence>   # RFC 8945 5.2.2.1
+<exchange_tsig> ::= <ex_tsig_unknown_key> | <ex_tsig_unknown_alg> | <ex_tsig_wrong_mac> | <ex_update_tsig_unknown_key> | <ex_tsig_badtime> | <ex_tsig_trunc>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+<exchange_tsig_violation> ::= <ex_tsig_truncated> | <ex_tsig_mac_long> | <ex_tsig_mac_short> | <ex_tsig_two> | <ex_tsig_not_last> | <ex_tsig_error_set> | <ex_tsig_class_in> | <ex_tsig_ttl_set> | <ex_tsig_alg_compressed>   # RFC 8945 (transaction authentication), RFC 3007 (secure update)
+# What a server that implements TSIG MUST answer (RFC 8945 5.2, 5.2.1, 5.2.2, 5.2.2.1, 5.3.2): checked once the session showed TSIG support.
+# BADKEY (17) is the answer whenever the request's algorithm is not the one the key is configured with (the setup names only the keys).
+where forall <e> in <ex_tsig_unknown_key>: tsig_notauth_ok(<e>, (17,))   # RFC 8945 5.2.1
+where forall <e> in <ex_tsig_unknown_alg>: tsig_notauth_ok(<e>, (17,))   # RFC 8945 5.2.1
+where forall <e> in <ex_tsig_wrong_mac>: tsig_notauth_ok(<e>, (16, 17, 22))   # RFC 8945 5.2.1, 5.2.2, 5.2.2.1: BADSIG, BADKEY, or BADTRUNC when the truncated MAC is too short for the policy
+where forall <e> in <ex_update_tsig_unknown_key>: tsig_notauth_ok(<e>, (17,))   # RFC 8945 5.2.1
+where forall <e> in <ex_tsig_badtime>: tsig_badtime_ok(<e>, (18,))   # RFC 8945 5.2.3
+where forall <e> in <ex_tsig_trunc>: tsig_badtime_ok(<e>, (18, 22))   # RFC 8945 5.2.2.1, 5.2.3, 5.2.4
+where forall <e> in <ex_tsig_truncated>: tsig_formerr_ok(<e>)   # RFC 8945 5.2
+where forall <e> in <ex_tsig_mac_long>: tsig_formerr_ok(<e>, True)   # RFC 8945 5.2.2.1
+where forall <e> in <ex_tsig_mac_short>: tsig_formerr_ok(<e>, True)   # RFC 8945 5.2.2.1
+where forall <e> in <ex_tsig_two>: tsig_formerr_ok(<e>)   # RFC 8945 5.2
+where forall <e> in <ex_tsig_not_last>: tsig_formerr_ok(<e>)   # RFC 8945 5.2
+
+# ======================================================================================================================
+# CATALOG ZONES -- RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+# Every property is replaced (RRset deleted, then added) so that the single-RR requirements of the RFC hold.
+# ======================================================================================================================
+<qname_catalog> ::= <label>+ <root_label> := pick_name(DNS_CATALOG_ZONES)            # the catalog zone (target resource)
+<zone_entry_catalog> ::= <qname_catalog> <type_soa> <class_in>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_label_version> ::= b'\x07version'                    # RFC 9432 4.2.1: version.$CATZ
+<cat_label_zones> ::= b'\x05zones'                        # RFC 9432 4.1: <unique-N>.zones.$CATZ
+<cat_label_coo> ::= b'\x03coo'                            # RFC 9432 4.3.1: coo.<unique-N>.zones.$CATZ
+<cat_label_group> ::= b'\x05group'                        # RFC 9432 4.3.2: group.<unique-N>.zones.$CATZ
+<cat_label_ext> ::= b'\x03ext'                            # RFC 9432 4.4: custom properties below "ext"
+<cat_id> ::= <label> := pick_label(DNS_CATALOG_IDS)       # the unique label of a member zone (target resource)
+<cat_id_first> ::= <label> := pick_label(DNS_CATALOG_IDS[:1])   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_id_second> ::= <label> := pick_label(DNS_CATALOG_IDS[1:2])   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_zone_label> ::= <label>{1,2}                              # RFC 9432 4.4: a property prefix of one or more labels   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_name_version> ::= <cat_label_version> <pointer_zone>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_name_member> ::= <cat_id> <cat_label_zones> <pointer_zone>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_name_first> ::= <cat_id_first> <cat_label_zones> <pointer_zone>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_name_second> ::= <cat_id_second> <cat_label_zones> <pointer_zone>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_name_coo_first> ::= <cat_label_coo> <cat_id_first> <cat_label_zones> <pointer_zone>
+<cat_name_coo_second> ::= <cat_label_coo> <cat_id_second> <cat_label_zones> <pointer_zone>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_name_group> ::= <cat_label_group> <cat_id> <cat_label_zones> <pointer_zone>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_name_ext> ::= <cat_zone_label> <cat_label_ext> <pointer_zone> | <cat_zone_label> <cat_label_ext> <cat_id> <cat_label_zones> <pointer_zone>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_member_zone> ::= <label>{1,2} <root_label>           # a member zone name
+<cat_clash_zone> ::= <label>+ <root_label> := pick_name(DNS_CATALOG_CLASH)   # one name two members use (RFC 9432 5.2)
+<cat_txt_2> ::= b'\x012'                                  # RFC 9432 4.2.1: the version TXT value is "2"
+<cat_del_version> ::= <cat_name_version> <type_txt> <class_any> <ttl_zero> <cnt_0>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_add_version> ::= <cat_name_version> <type_txt> <class_in> <ttl> <cnt_2> <cat_txt_2>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_del_member> ::= <cat_name_member> <type_ptr> <class_any> <ttl_zero> <cnt_0>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_add_member_first> ::= <cat_name_first> <type_ptr> <class_in> <ttl> <rdlen> <cat_member_zone>      # RFC 9432 4.1: a single PTR per member (the name the delete before it names)
+<cat_add_member_second> ::= <cat_name_second> <type_ptr> <class_in> <ttl> <rdlen> <cat_member_zone>      # RFC 9432 4.1: a single PTR per member (the name the delete before it names)
+<cat_del_first> ::= <cat_name_first> <type_ptr> <class_any> <ttl_zero> <cnt_0>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_add_first> ::= <cat_name_first> <type_ptr> <class_in> <ttl> <rdlen> <cat_clash_zone>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_del_second> ::= <cat_name_second> <type_ptr> <class_any> <ttl_zero> <cnt_0>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_add_second> ::= <cat_name_second> <type_ptr> <class_in> <ttl> <rdlen> <cat_clash_zone>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_del_coo_first> ::= <cat_name_coo_first> <type_ptr> <class_any> <ttl_zero> <cnt_0>
+<cat_del_coo_second> ::= <cat_name_coo_second> <type_ptr> <class_any> <ttl_zero> <cnt_0>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_add_coo_first> ::= <cat_name_coo_first> <type_ptr> <class_in> <ttl> <rdlen> <cat_member_zone>            # RFC 9432 4.3.1: single PTR
+<cat_add_coo_second> ::= <cat_name_coo_second> <type_ptr> <class_in> <ttl> <rdlen> <cat_member_zone>            # RFC 9432 4.3.1: single PTR
+<cat_del_group> ::= <cat_name_group> <type_txt> <class_any> <ttl_zero> <cnt_0>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_add_group> ::= <cat_name_group> <type_txt> <class_in> <ttl> <rdlen> <rdata_txt_s>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_del_ext> ::= <cat_name_ext> <type_txt> <class_any> <ttl_zero> <cnt_0>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<cat_add_ext> ::= <cat_name_ext> <type_txt> <class_in> <ttl> <rdlen> <rdata_txt_s>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+where forall <p> in <cat_add_member_first>: <p>.<rdlen> == last_len(<p>)
+where forall <p> in <cat_add_member_second>: <p>.<rdlen> == last_len(<p>)   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+where forall <p> in <cat_add_first>: <p>.<rdlen> == last_len(<p>)   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+where forall <p> in <cat_add_second>: <p>.<rdlen> == last_len(<p>)   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+where forall <p> in <cat_add_coo_first>: <p>.<rdlen> == last_len(<p>)
+where forall <p> in <cat_add_coo_second>: <p>.<rdlen> == last_len(<p>)   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+where forall <p> in <cat_add_group>: <p>.<rdlen> == last_len(<p>)   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+where forall <p> in <cat_add_ext>: <p>.<rdlen> == last_len(<p>)   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<req_update_cat_version> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry_catalog> <cat_del_version> <cat_add_version>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<req_update_cat_member> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry_catalog> <cat_del_first> <cat_add_member_first> | <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry_catalog> <cat_del_second> <cat_add_member_second>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<req_update_cat_remove> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry_catalog> <cat_del_member>              # RFC 9432 5.3: member zone removal
+<req_update_cat_clash> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_4> <cnt_0> <zone_entry_catalog> <cat_del_first> <cat_add_first> <cat_del_second> <cat_add_second>   # RFC 9432 5.2: name clash
+<req_update_cat_rename> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_3> <cnt_0> <zone_entry_catalog> <cat_del_first> <cat_del_second> <cat_add_second>   # RFC 9432 5.4: member node name change
+<req_update_cat_coo> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry_catalog> <cat_del_coo_first> <cat_add_coo_first> | <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry_catalog> <cat_del_coo_second> <cat_add_coo_second>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<req_update_cat_group> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry_catalog> <cat_del_group> <cat_add_group>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<req_update_cat_group_more> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry_catalog> <cat_add_group>   # RFC 9432 4.3.2: a member has more than one group property (an RRset of several TXT RRs)
+<req_update_cat_ext> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry_catalog> <cat_del_ext> <cat_add_ext>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+<ex_update_catalog> ::= <Client:req_update_cat_version> <Server:resp_update> | <Client:req_update_cat_member> <Server:resp_update> | <Client:req_update_cat_remove> <Server:resp_update> | <Client:req_update_cat_clash> <Server:resp_update> | <Client:req_update_cat_rename> <Server:resp_update> | <Client:req_update_cat_coo> <Server:resp_update> | <Client:req_update_cat_group> <Server:resp_update> | <Client:req_update_cat_ext> <Server:resp_update> | <Client:req_update_cat_group_more> <Server:resp_update>   # RFC 9432: the catalog zone is built by UPDATE (a catalog producer's zone content)
+# ======================================================================================================================
+# MORE REQUESTS THAT BREAK A MANDATORY REQUIREMENT -- generated by tools/gen_viol.py, one nonterminal each.
+# Where the spec defines no reaction, every reply is accepted, and the silence too (timer <wait_start>); the session goes on in <idle>.
+# ======================================================================================================================
+<hdr_axfr> ::= <h_id> <f1_query_rd0> <f2_request>   # RFC 5936 2.1.1: header values of an AXFR query
+<axfr_rr_junk> ::= <pointer_zone> <type_a> <class_in> <ttl_zero> <cnt_4> <rdata_a>   # an RR where an AXFR query has none
+<zone_entry_axfr_bad> ::= <qname_random> <type_axfr> <class_in> | <qname_zone> <type_axfr> <class_ch>   # RFC 5936 2.1.2: QNAME is the zone, QCLASS the zone's class
+<f1_axfr_opcode> ::= <f1_query_op1> | <f1_query_op2> | <f1_query_op3> | <f1_query_op4> | <f1_query_op5>   # RFC 5936 2.1.1: OPCODE of an AXFR query is zero
+<f2_axfr_rcode> ::= rb'[\x01-\x0f]'   # RFC 5936 2.1.1: RCODE of an AXFR query is zero
+<req_axfr_qr1> ::= <h_id> b'\x80' <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <zone_entry_axfr>   # RFC 5936 2.1.1: QR of an AXFR query is 0
+<ex_axfr_qr1> ::= <Client:req_axfr_qr1> <query_or_silence>   # RFC 5936 2.1.1: QR of an AXFR query is 0: no reaction is mandatory, any reply or silence
+<req_axfr_opcode> ::= <h_id> <f1_axfr_opcode> <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <zone_entry_axfr>   # RFC 5936 2.1.1: OPCODE of an AXFR query is 0
+<ex_axfr_opcode> ::= <Client:req_axfr_opcode> <opany_or_silence>   # RFC 5936 2.1.1: no reaction is mandatory: any reply (with the OPCODE it was sent with), or silence
+<opany_or_silence> ::= <Server:resp_op_any> | <TimerControl:wait_start> <opany_late>   # RFC 1035 4.2.1
+<opany_late> ::= <Server:resp_op_any> <TimerControl:wait_cancel> | <TimerEvent:wait_expired>   # RFC 1035 4.2.1
+<req_axfr_rcode> ::= <h_id> <f1_query_rd0> <f2_axfr_rcode> <qd_one> <cnt_0> <cnt_0> <cnt_0> <zone_entry_axfr>   # RFC 5936 2.1.1: RCODE of an AXFR query is 0
+<ex_axfr_rcode> ::= <Client:req_axfr_rcode> <query_or_silence>   # RFC 5936 2.1.1: RCODE of an AXFR query is 0: no reaction is mandatory, any reply or silence
+<req_axfr_qd_two> ::= <hdr_axfr> <cnt_2> <cnt_0> <cnt_0> <cnt_0> <zone_entry_axfr> <zone_entry_axfr>   # RFC 5936 2.1.1: QDCOUNT of an AXFR query is 1
+<ex_axfr_qd_two> ::= <Client:req_axfr_qd_two> <query_or_silence>   # RFC 5936 2.1.1: QDCOUNT of an AXFR query is 1: no reaction is mandatory, any reply or silence
+<req_axfr_answer> ::= <hdr_axfr> <qd_one> <cnt_1> <cnt_0> <cnt_0> <zone_entry_axfr> <axfr_rr_junk>   # RFC 5936 2.1.1, 2.1.3: ANCOUNT is 0, the Answer section is empty
+<ex_axfr_answer> ::= <Client:req_axfr_answer> <query_or_silence>   # RFC 5936 2.1.1, 2.1.3: ANCOUNT is 0, the Answer section is empty: no reaction is mandatory, any reply or silence
+<req_axfr_authority> ::= <hdr_axfr> <qd_one> <cnt_0> <cnt_1> <cnt_0> <zone_entry_axfr> <axfr_rr_junk>   # RFC 5936 2.1.1, 2.1.4: NSCOUNT is 0, the Authority section is empty
+<ex_axfr_authority> ::= <Client:req_axfr_authority> <query_or_silence>   # RFC 5936 2.1.1, 2.1.4: NSCOUNT is 0, the Authority section is empty: no reaction is mandatory, any reply or silence
+<req_axfr_z> ::= <h_id> <f1_query_rd0> <f2_request_z> <qd_one> <cnt_0> <cnt_0> <cnt_0> <zone_entry_axfr>   # RFC 5936 2.1.1: the Z bit of an AXFR query is 0
+<ex_axfr_z> ::= <Client:req_axfr_z> <query_or_silence>   # RFC 5936 2.1.1: the Z bit of an AXFR query is 0: no reaction is mandatory, any reply or silence
+<req_axfr_arcount> ::= <hdr_axfr> <qd_one> <cnt_0> <cnt_0> <cnt_1> <zone_entry_axfr>   # RFC 5936 2.1.1: ARCOUNT is the number of RRs in the Additional section
+<ex_axfr_arcount> ::= <Client:req_axfr_arcount> <query_or_silence>   # RFC 5936 2.1.1: ARCOUNT is the number of RRs in the Additional section: no reaction is mandatory, any reply or silence
+<req_axfr_question> ::= <hdr_axfr> <qd_one> <cnt_0> <cnt_0> <cnt_0> <zone_entry_axfr_bad>   # RFC 5936 2.1.2: the Question names the zone, AXFR and the zone's class
+<ex_axfr_question> ::= <Client:req_axfr_question> <query_or_silence>   # RFC 5936 2.1.2: the Question names the zone, AXFR and the zone's class: no reaction is mandatory, any reply or silence
+<req_axfr_opt_retry> ::= <hdr_axfr> <qd_one> <cnt_0> <cnt_0> <cnt_1> <zone_entry_axfr> <opt_head> <opt_body_none>   # RFC 5936 2.1.5: a retried AXFR query omits the OPT RR once the server showed it has no EDNS0 (the request is a violation only then)
+<ex_axfr_opt_retry> ::= <Client:req_axfr_opt_retry> <query_or_silence>   # RFC 5936 2.1.5: a retried AXFR query omits the OPT RR once the server showed it has no EDNS0 (the request is a violation only then): no reaction is mandatory, any reply or silence
+<ptr_bad> ::= b'\xc0\x0c' | b'\xc0\xff' | b'\xc3\xff'   # RFC 1035 4.1.4: a pointer to itself, forward, beyond the message (a pointer points to a prior occurrence)
+<req_bad_pointer> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_0> <ptr_bad> <qtype_query> <qclass>   # RFC 1035 4.1.4: a compression pointer points to a prior occurrence of a name
+<ex_bad_pointer> ::= <Client:req_bad_pointer> <query_or_silence>   # RFC 1035 4.1.4: a compression pointer points to a prior occurrence of a name: no reaction is mandatory, any reply or silence
+<byte_nibble_bad> ::= rb'[\x01-\x0f\x11-\x1f\x21-\x2f\x31-\x3f\x41-\x4f\x51-\x5f\x61-\x6f\x71-\x7f\x81-\x8f\x91-\x9f\xa1-\xaf\xb1-\xbf\xc1-\xcf\xd1-\xdf\xe1-\xef\xf1-\xff]'   # last ADDRESS octet of a /20 with bits set beyond the prefix
+<ecs_opt_bad> ::= <cnt_12> <code_ecs> <cnt_8> <ecs_fam_v4> <pfx_24> <pfx_0> <byte>{4} | <cnt_10> <code_ecs> <cnt_6> <ecs_fam_v4> <pfx_24> <pfx_0> <byte>{2} | <cnt_11> <code_ecs> <cnt_7> <ecs_fam_v4> <pfx_20> <pfx_0> <byte> <byte> <byte_nibble_bad>   # RFC 7871 6: ADDRESS with too many octets, too few, or bits beyond SOURCE PREFIX-LENGTH
+<req_ecs_bad_addr> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <opt_head> <ecs_opt_bad>   # RFC 7871 6: ADDRESS is truncated to SOURCE PREFIX-LENGTH bits and zero-padded (the server SHOULD answer FORMERR)
+<ex_ecs_bad_addr> ::= <Client:req_ecs_bad_addr> <query_or_silence>   # RFC 7871 6: ADDRESS is truncated to SOURCE PREFIX-LENGTH bits and zero-padded (the server SHOULD answer FORMERR): no reaction is mandatory, any reply or silence
+<opt_body_padding_two> ::= <cnt_8> <code_padding> <cnt_0> <code_padding> <cnt_0>   # RFC 7830 3: two Padding options
+<req_edns_padding_two> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <opt_head> <opt_body_padding_two>   # RFC 7830 3: Padding occurs at most once per OPT RR
+<ex_edns_padding_two> ::= <Client:req_edns_padding_two> <query_or_silence>   # RFC 7830 3: Padding occurs at most once per OPT RR: no reaction is mandatory, any reply or silence
+<req_query_resinfo_rd1> ::= <h_id> <f1_query_rd1> <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <qname_resinfo> <type_resinfo> <class_in>   # RFC 9606 5: a RESINFO query has RD=0 (broken)
+<ex_query_resinfo_rd1> ::= <Client:req_query_resinfo_rd1> <query_or_silence>   # RFC 9606 5: no reaction is mandatory
+<ttl_top_bit> ::= rb'[\x80-\xff]' <byte>{3}   # RFC 2181 8: a TTL with the most significant bit set
+<host_bad> ::= <label>+ <root_label> := pick_name(DNS_BAD_TARGETS)   # an alias or a name without address records (target resource)
+<host_noaddr> ::= <label>+ <root_label> := pick_name(DNS_NOADDR_NAMES)   # a name without address records (target resource)
+<dname_owner> ::= <label>+ <root_label> := pick_name(DNS_DNAME_OWNERS)   # the owner of a DNAME RR (target resource)
+<deleg_owner> ::= <label>+ <root_label> := pick_name(DNS_DELEGATIONS)   # a delegation point: owner of NS RRs below the apex (target resource)
+<alias_owner> ::= <label>+ <root_label> := pick_name(DNS_ALIAS_NAMES)   # a CNAME owner (target resource)
+<sb_a_ttl_top> ::= <type_a> <class_in> <ttl_top_bit> <cnt_4> <rdata_a>   # RFC 2181 8: TTL with the sign bit set
+<req_update_ttl_top> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_a_ttl_top>   # RFC 2181 8: the most significant bit of the TTL is zero
+<ex_update_ttl_top> ::= <Client:req_update_ttl_top> <update_or_silence>   # RFC 2181 8: the most significant bit of the TTL is zero: no reaction is mandatory, any reply or silence
+<sb_a_rdlen_bad> ::= <type_a> <class_in> <ttl> <cnt_3> <rdata_a>   # RFC 1035 4.1.3: RDLENGTH differs from the length of the RDATA
+<req_update_rdlen_bad> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_a_rdlen_bad>   # RFC 1035 4.1.3: RDLENGTH is the length of the RDATA
+<ex_update_rdlen_bad> ::= <Client:req_update_rdlen_bad> <update_or_silence>   # RFC 1035 4.1.3: RDLENGTH is the length of the RDATA: no reaction is mandatory, any reply or silence
+<rdata_ptr_bad> ::= <host_bad>
+<rdata_ns_bad> ::= <host_bad>
+<rdata_mx_bad> ::= <u16> <host_bad>
+<rdata_srv_bad> ::= <u16> <u16> <u16> <host_bad>
+<rdata_kx_bad> ::= <u16> <host_noaddr>
+<rdata_kx_compressed> ::= <u16> <pointer_zone>   # RFC 2230 3.1: the KX RDATA is compressed (broken)
+<rdata_ipseckey_compressed> ::= <byte> <ipsec_gw_name> <ipsec_alg_0> <pointer_zone>   # RFC 4025 2.5: the gateway name is compressed (broken)
+<rdata_dname_compressed> ::= <pointer_zone>   # RFC 6672 2.5: the DNAME target is compressed (broken)
+<sb_ptr_bad> ::= <type_ptr> <class_in> <ttl> <rdlen> <rdata_ptr_bad>   # RFC 1035 3.3, RFC 2181 10, RFC 2782, RFC 2230, RFC 4025
+where forall <p> in <sb_ptr_bad>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<sb_ns_bad> ::= <type_ns> <class_in> <ttl> <rdlen> <rdata_ns_bad>   # RFC 1035 3.3, RFC 2181 10, RFC 2782, RFC 2230, RFC 4025
+where forall <p> in <sb_ns_bad>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<sb_mx_bad> ::= <type_mx> <class_in> <ttl> <rdlen> <rdata_mx_bad>   # RFC 1035 3.3, RFC 2181 10, RFC 2782, RFC 2230, RFC 4025
+where forall <p> in <sb_mx_bad>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<sb_srv_bad> ::= <type_srv> <class_in> <ttl> <rdlen> <rdata_srv_bad>   # RFC 1035 3.3, RFC 2181 10, RFC 2782, RFC 2230, RFC 4025
+where forall <p> in <sb_srv_bad>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<sb_kx_bad> ::= <type_kx> <class_in> <ttl> <rdlen> <rdata_kx_bad>   # RFC 1035 3.3, RFC 2181 10, RFC 2782, RFC 2230, RFC 4025
+where forall <p> in <sb_kx_bad>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<sb_kx_compressed> ::= <type_kx> <class_in> <ttl> <rdlen> <rdata_kx_compressed>   # RFC 1035 3.3, RFC 2181 10, RFC 2782, RFC 2230, RFC 4025
+where forall <p> in <sb_kx_compressed>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<sb_ipseckey_compressed> ::= <type_ipseckey> <class_in> <ttl> <rdlen> <rdata_ipseckey_compressed>   # RFC 1035 3.3, RFC 2181 10, RFC 2782, RFC 2230, RFC 4025
+where forall <p> in <sb_ipseckey_compressed>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<sb_dname_compressed> ::= <type_dname> <class_in> <ttl> <rdlen> <rdata_dname_compressed>   # RFC 6672 2.5
+where forall <p> in <sb_dname_compressed>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<req_update_ptr_alias> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_ptr_bad>   # RFC 2181 10.2: the PTR target is no alias
+<ex_update_ptr_alias> ::= <Client:req_update_ptr_alias> <update_or_silence>   # RFC 2181 10.2: the PTR target is no alias: no reaction is mandatory, any reply or silence
+<req_update_ns_alias> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_ns_bad>   # RFC 2181 10.3: the NS target is no alias and has address records
+<ex_update_ns_alias> ::= <Client:req_update_ns_alias> <update_or_silence>   # RFC 2181 10.3: the NS target is no alias and has address records: no reaction is mandatory, any reply or silence
+<req_update_mx_alias> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_mx_bad>   # RFC 2181 10.3: the MX exchange is no alias
+<ex_update_mx_alias> ::= <Client:req_update_mx_alias> <update_or_silence>   # RFC 2181 10.3: the MX exchange is no alias: no reaction is mandatory, any reply or silence
+<req_update_srv_target> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_srv_bad>   # RFC 2782: the SRV target has address records and is no alias
+<ex_update_srv_target> ::= <Client:req_update_srv_target> <update_or_silence>   # RFC 2782: the SRV target has address records and is no alias: no reaction is mandatory, any reply or silence
+<req_update_kx_noaddr> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_kx_bad>   # RFC 2230 3: the KX exchanger has a CNAME, A or AAAA record
+<ex_update_kx_noaddr> ::= <Client:req_update_kx_noaddr> <update_or_silence>   # RFC 2230 3: the KX exchanger has a CNAME, A or AAAA record: no reaction is mandatory, any reply or silence
+<req_update_kx_compressed> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_kx_compressed>   # RFC 2230 3.1: the KX RDATA is not compressed
+<ex_update_kx_compressed> ::= <Client:req_update_kx_compressed> <update_or_silence>   # RFC 2230 3.1: the KX RDATA is not compressed: no reaction is mandatory, any reply or silence
+<req_update_dname_compressed> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_new> <sb_dname_compressed>   # RFC 6672 2.5: the DNAME target is not compressed
+<ex_update_dname_compressed> ::= <Client:req_update_dname_compressed> <update_or_silence>   # RFC 6672 2.5: the DNAME target is not compressed: no reaction is mandatory, any reply or silence
+<req_update_ipseckey_compressed> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_ipseckey_compressed>   # RFC 4025 2.5: the IPSECKEY gateway name is not compressed
+<ex_update_ipseckey_compressed> ::= <Client:req_update_ipseckey_compressed> <update_or_silence>   # RFC 4025 2.5: the IPSECKEY gateway name is not compressed: no reaction is mandatory, any reply or silence
+<up_dname_ns> ::= <deleg_owner> <sb_dname>   # RFC 6672 2.3: a DNAME at the owner of NS RRs below the apex (broken)
+where forall <p> in <up_dname_ns>: <p>..<rr_class> == b'\x00\x01'   # RFC 2136 2.5.1
+where forall <p> in <up_dname_ns>: <p>..<rdlen> == last_len(<p>.<sb_dname>)   # RFC 1035 4.1.3
+<req_update_dname_at_ns> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <up_dname_ns>   # RFC 6672 2.3: DNAME does not coexist with NS below the apex
+<ex_update_dname_at_ns> ::= <Client:req_update_dname_at_ns> <update_or_silence>   # RFC 6672 2.3: DNAME does not coexist with NS below the apex: no reaction is mandatory, any reply or silence
+<up_below_dname> ::= <label> <dname_owner> <sb_plain>   # RFC 6672 2.4: an RR below a DNAME owner (broken)
+where forall <p> in <up_below_dname>: <p>..<rr_class> == b'\x00\x01'   # RFC 2136 2.5.1
+<req_update_below_dname> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <up_below_dname>   # RFC 6672 2.4: no RRs exist below the owner of a DNAME
+<ex_update_below_dname> ::= <Client:req_update_below_dname> <update_or_silence>   # RFC 6672 2.4: no RRs exist below the owner of a DNAME: no reaction is mandatory, any reply or silence
+<up_csync_nonapex> ::= <upd_name_new> <sb_csync>   # RFC 7477 3: CSYNC at a name that is no zone apex (broken)
+where forall <p> in <up_csync_nonapex>: <p>..<rr_class> == b'\x00\x01'   # RFC 2136 2.5.1
+where forall <p> in <up_csync_nonapex>: <p>..<rdlen> == last_len(<p>.<sb_csync>)   # RFC 1035 4.1.3
+<req_update_csync_nonapex> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <up_csync_nonapex>   # RFC 7477 3: a CSYNC RR is published at the child zone apex
+<ex_update_csync_nonapex> ::= <Client:req_update_csync_nonapex> <update_or_silence>   # RFC 7477 3: a CSYNC RR is published at the child zone apex: no reaction is mandatory, any reply or silence
+<rdata_csync_badflags> ::= <u32> b'\x00' rb'[\x04-\xff]' b'\x00\x01' rb'[\x01-\xff]'   # RFC 7477 2.1.1.2: undefined flag bits set (broken)
+<sb_csync_badflags> ::= <type_csync> <class_in> <ttl> <rdlen> <rdata_csync_badflags>   # RFC 7477 2.1.1.2
+where forall <p> in <sb_csync_badflags>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<req_update_csync_flags> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_zone> <sb_csync_badflags>   # RFC 7477 2.1.1.2: undefined CSYNC flag bits are zero
+<ex_update_csync_flags> ::= <Client:req_update_csync_flags> <update_or_silence>   # RFC 7477 2.1.1.2: undefined CSYNC flag bits are zero: no reaction is mandatory, any reply or silence
+<rdata_uri_empty> ::= <u16> <u16>   # RFC 7553 4.4: empty Target (broken)
+<sb_uri_empty> ::= <type_uri> <class_in> <ttl> <cnt_4> <rdata_uri_empty>   # RFC 7553 4.5
+<req_update_uri_empty> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_uri_empty>   # RFC 7553 4.4, 4.5: the URI Target is not empty
+<ex_update_uri_empty> ::= <Client:req_update_uri_empty> <update_or_silence>   # RFC 7553 4.4, 4.5: the URI Target is not empty: no reaction is mandatory, any reply or silence
+<rdata_caa_flags_bad> ::= rb'[\x01-\x7f]' <caa_tag_issue> <byte>{0,6}   # RFC 8659 4.1.1: reserved flag bits set (broken)
+<rdata_caa_taglen0> ::= b'\x00\x00' <byte>{0,6}   # RFC 8659 4.1.1: tag length 0 (broken)
+<rdata_caa_tagchars> ::= b'\x00\x03' rb'[\x00-\x2f\x3a-\x40\x5b-\x60\x7b-\xff]' <alnum>{2} <byte>{0,6}   # RFC 8659 4.1.1: a tag character that is no letter or digit (broken)
+<sb_caa_flags_bad> ::= <type_caa> <class_in> <ttl> <rdlen> <rdata_caa_flags_bad>   # RFC 8659 4.1
+where forall <p> in <sb_caa_flags_bad>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<sb_caa_taglen0> ::= <type_caa> <class_in> <ttl> <rdlen> <rdata_caa_taglen0>   # RFC 8659 4.1
+where forall <p> in <sb_caa_taglen0>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<sb_caa_tagchars> ::= <type_caa> <class_in> <ttl> <rdlen> <rdata_caa_tagchars>   # RFC 8659 4.1
+where forall <p> in <sb_caa_tagchars>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<req_update_caa_flags> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_caa_flags_bad>   # RFC 8659 4.1.1: reserved CAA flag bits are cleared
+<ex_update_caa_flags> ::= <Client:req_update_caa_flags> <update_or_silence>   # RFC 8659 4.1.1: reserved CAA flag bits are cleared: no reaction is mandatory, any reply or silence
+<req_update_caa_taglen0> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_caa_taglen0>   # RFC 8659 4.1.1: the CAA tag length is at least 1
+<ex_update_caa_taglen0> ::= <Client:req_update_caa_taglen0> <update_or_silence>   # RFC 8659 4.1.1: the CAA tag length is at least 1: no reaction is mandatory, any reply or silence
+<req_update_caa_tagchars> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_caa_tagchars>   # RFC 8659 4.1.1: a CAA tag has only ASCII letters and digits
+<ex_update_caa_tagchars> ::= <Client:req_update_caa_tagchars> <update_or_silence>   # RFC 8659 4.1.1: a CAA tag has only ASCII letters and digits: no reaction is mandatory, any reply or silence
+<rdata_zonemd_trunc> ::= <u32> <zonemd_scheme_simple> <zonemd_hash_sha384> <byte>{12,47} | <u32> <zonemd_scheme_simple> <zonemd_hash_sha512> <byte>{12,63}   # RFC 8976 2.2.3: a truncated digest (broken)
+<rdata_zonemd_short> ::= <u32> <zonemd_scheme_simple> <zonemd_hash_sha384> <byte>{0,11}   # RFC 8976 2.2.4: a Digest shorter than 12 octets (broken)
+<sb_zonemd_trunc> ::= <type_zonemd> <class_in> <ttl> <rdlen> <rdata_zonemd_trunc>   # RFC 8976 2.2
+where forall <p> in <sb_zonemd_trunc>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<sb_zonemd_short> ::= <type_zonemd> <class_in> <ttl> <rdlen> <rdata_zonemd_short>   # RFC 8976 2.2
+where forall <p> in <sb_zonemd_short>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<req_update_zonemd_trunc> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_zone> <sb_zonemd_trunc>   # RFC 8976 2.2.3: SHA384/SHA512 digests are not truncated
+<ex_update_zonemd_trunc> ::= <Client:req_update_zonemd_trunc> <update_or_silence>   # RFC 8976 2.2.3: SHA384/SHA512 digests are not truncated: no reaction is mandatory, any reply or silence
+<req_update_zonemd_short> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_zone> <sb_zonemd_short>   # RFC 8976 2.2.4: the Digest is at least 12 octets
+<ex_update_zonemd_short> ::= <Client:req_update_zonemd_short> <update_or_silence>   # RFC 8976 2.2.4: the Digest is at least 12 octets: no reaction is mandatory, any reply or silence
+<type_nxt> ::= b'\x00\x1e'   # RFC 3007 3.1.1: NXT (type 30)
+<sb_nxt> ::= <type_nxt> <class_in> <ttl> <rdlen> <rdata_null_s>   # RFC 3007 3.1.1
+where forall <p> in <sb_nxt>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<req_update_nxt_add> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_nxt>   # RFC 3007 3.1.1: NXT RRs are not created by dynamic update
+<ex_update_nxt_add> ::= <Client:req_update_nxt_add> <update_or_silence>   # RFC 3007 3.1.1: NXT RRs are not created by dynamic update: no reaction is mandatory, any reply or silence
+<req_update_nxt_delete> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_target> <type_nxt> <class_any> <ttl_zero> <cnt_0>   # RFC 3007 3.1.1: NXT RRs are not deleted by dynamic update
+<ex_update_nxt_delete> ::= <Client:req_update_nxt_delete> <update_or_silence>   # RFC 3007 3.1.1: NXT RRs are not deleted by dynamic update: no reaction is mandatory, any reply or silence
+<up_add_soa_old> ::= <upd_name_zone> <sb_soa>   # RFC 2136 4.2: the serial does not increase (broken)
+<up_add_soa_zero> ::= <upd_name_zone> <sb_soa>   # RFC 2136 4.2: the serial is zero (broken)
+where forall <p> in <up_add_soa_old>: <p>..<rr_class> == b'\x00\x01'   # RFC 2136 2.5.1
+where forall <p> in <up_add_soa_old>: <p>..<rdlen> == last_len(<p>.<sb_soa>)   # RFC 1035 4.1.3
+where forall <p> in <up_add_soa_old>: <p>..<soa_serial> == older_update_serial(<p>)   # RFC 2136 4.2
+where forall <p> in <up_add_soa_zero>: <p>..<rr_class> == b'\x00\x01'   # RFC 2136 2.5.1
+where forall <p> in <up_add_soa_zero>: <p>..<rdlen> == last_len(<p>.<sb_soa>)   # RFC 1035 4.1.3
+where forall <p> in <up_add_soa_zero>: <p>..<soa_serial> == zero_serial(<p>)   # RFC 2136 4.2
+<req_update_soa_old> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry_dep> <up_add_soa_old>   # RFC 2136 4.2: the SOA SERIAL changes in a positive direction
+<ex_update_soa_old> ::= <Client:req_update_soa_old> <update_or_silence>   # RFC 2136 4.2: the SOA SERIAL changes in a positive direction: no reaction is mandatory, any reply or silence
+<req_update_soa_zero> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <up_add_soa_zero>   # RFC 2136 4.2: the requestor never sets the SOA SERIAL to zero
+<ex_update_soa_zero> ::= <Client:req_update_soa_zero> <update_or_silence>   # RFC 2136 4.2: the requestor never sets the SOA SERIAL to zero: no reaction is mandatory, any reply or silence
+<req_update_zclass> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <qname_zone_update> <type_soa> <class_ch> <upd_name_zone> <sb_plain>   # RFC 2136 2.3: ZCLASS is the class of the zone
+<ex_update_zclass> ::= <Client:req_update_zclass> <update_or_silence>   # RFC 2136 2.3: ZCLASS is the class of the zone: NOTAUTH is mandatory for a server that processes UPDATE (update_reaction_ok), until then any reply or silence
+where forall <e> in <ex_update_zclass>: update_reaction_ok(<e>, 9, 'zclass')   # RFC 2136 3.1.1: ZNAME and ZCLASS are checked against the authority zones: NOTAUTH once the server showed it processes UPDATE
+<up_cname_over_data> ::= <upd_name_data_target> <sb_cname>   # RFC 2181 10.1: a CNAME at a name that owns other data (broken)
+<up_data_over_cname> ::= <alias_owner> <sb_plain>   # RFC 2181 10.1: other data at a CNAME owner (broken)
+where forall <p> in <up_cname_over_data>: <p>..<rr_class> == b'\x00\x01'   # RFC 2136 2.5.1
+where forall <p> in <up_data_over_cname>: <p>..<rr_class> == b'\x00\x01'   # RFC 2136 2.5.1
+where forall <p> in <up_cname_over_data>: <p>..<rdlen> == last_len(<p>.<sb_cname>)   # RFC 1035 4.1.3
+<req_update_cname_over_data> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <up_cname_over_data>   # RFC 2181 10.1: an alias has no other data
+<ex_update_cname_over_data> ::= <Client:req_update_cname_over_data> <update_or_silence>   # RFC 2181 10.1: an alias has no other data: no reaction is mandatory, any reply or silence
+<req_update_data_over_cname> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <up_data_over_cname>   # RFC 2181 10.1: a name that owns a CNAME has no other data
+<ex_update_data_over_cname> ::= <Client:req_update_data_over_cname> <update_or_silence>   # RFC 2181 10.1: a name that owns a CNAME has no other data: no reaction is mandatory, any reply or silence
+<pr_any_rdlen> ::= <upd_name_target> (<rrtype_data> | <type_any>) <class_any> <ttl_zero> <cnt_4> <rdata_a>   # RFC 2136 2.4.1, 2.4.4: ANY-class prerequisite with RDLENGTH != 0 (broken)
+<pr_none_rdlen> ::= <upd_name_target> (<rrtype_data> | <type_any>) <class_none> <ttl_zero> <cnt_4> <rdata_a>   # RFC 2136 2.4.3, 2.4.5: NONE-class prerequisite with RDLENGTH != 0 (broken)
+<up_none_ttl> ::= <upd_name_target> <type_a> <class_none> <ttl_nonzero> <cnt_4> <rdata_a>   # RFC 2136 2.5.4: NONE-class update RR with TTL != 0 (broken)
+<req_update_prereq_any_rdlen> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_0> <cnt_0> <zone_entry> <pr_any_rdlen>   # RFC 2136 3.2.1: ANY-class prerequisite with RDLENGTH != 0 -> FORMERR
+<ex_update_prereq_any_rdlen> ::= <Client:req_update_prereq_any_rdlen> <update_or_silence>   # RFC 2136 3.2.1: ANY-class prerequisite with RDLENGTH != 0 -> FORMERR; mandatory for a server that implements UPDATE (update_reaction_ok)
+where forall <e> in <ex_update_prereq_any_rdlen>: update_reaction_ok(<e>, 1, 'prereq_any_rdlen')   # RFC 2136 3.2
+<req_update_prereq_none_rdlen> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_0> <cnt_0> <zone_entry> <pr_none_rdlen>   # RFC 2136 3.2.2: NONE-class prerequisite with RDLENGTH != 0 -> FORMERR
+<ex_update_prereq_none_rdlen> ::= <Client:req_update_prereq_none_rdlen> <update_or_silence>   # RFC 2136 3.2.2: NONE-class prerequisite with RDLENGTH != 0 -> FORMERR; mandatory for a server that implements UPDATE (update_reaction_ok)
+where forall <e> in <ex_update_prereq_none_rdlen>: update_reaction_ok(<e>, 1, 'prereq_none_rdlen')   # RFC 2136 3.2
+<req_update_update_none_ttl> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <up_none_ttl>   # RFC 2136 3.4.1: NONE-class update RR with TTL != 0 -> FORMERR
+<ex_update_update_none_ttl> ::= <Client:req_update_update_none_ttl> <update_or_silence>   # RFC 2136 3.4.1: NONE-class update RR with TTL != 0 -> FORMERR; mandatory for a server that implements UPDATE (update_reaction_ok)
+where forall <e> in <ex_update_update_none_ttl>: update_reaction_ok(<e>, 1, 'update_none_ttl')   # RFC 2136 3.2
+<rdata_dhcid_bad> ::= <dhcid_id_0> b'\x00' <byte>{32} | <dhcid_id_1> <dhcid_digest_sha256> <byte>{20} | b'\xff\xff' <dhcid_digest_sha256> <byte>{32}   # RFC 4701 3.5: digest type 0 (reserved), a SHA-256 digest of 20 octets, the reserved identifier type 0xffff (broken)
+<sb_dhcid_bad> ::= <type_dhcid> <class_in> <ttl> <rdlen> <rdata_dhcid_bad>   # RFC 4701 3
+where forall <p> in <sb_dhcid_bad>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<req_update_dhcid_bad> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_dhcid_bad>   # RFC 4701 3.5: the DHCID identifier type, digest type and digest length
+<ex_update_dhcid_bad> ::= <Client:req_update_dhcid_bad> <update_or_silence>   # RFC 4701 3.5: the DHCID identifier type, digest type and digest length: no reaction is mandatory, any reply or silence
+<up_zonemd_384> ::= <pointer_zone> <type_zonemd> <class_in> <ttl> <cnt_54> <u32> <zonemd_scheme_simple> <zonemd_hash_sha384> <byte>{48}   # RFC 8976 2.2: one ZONEMD RR (SIMPLE, SHA384)
+<req_update_zonemd_dup> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry> <up_zonemd_384> <up_zonemd_384>   # RFC 8976 2.5: each ZONEMD RR of the RRset has a unique (Scheme, Hash Algorithm) tuple
+<ex_update_zonemd_dup> ::= <Client:req_update_zonemd_dup> <update_or_silence>   # RFC 8976 2.5: each ZONEMD RR of the RRset has a unique (Scheme, Hash Algorithm) tuple: no reaction is mandatory, any reply or silence
+<rdata_resinfo_bad_key> ::= b'\x07bogus=1' | b'\x06noturl' | b'\x0eexterr-bad=x1y'   # RFC 9606 5.1: a key that is neither registered nor begins with temp- (broken)
+<sb_resinfo_bad_key> ::= <type_resinfo> <class_in> <ttl> <rdlen> <rdata_resinfo_bad_key>   # RFC 9606 5
+where forall <p> in <sb_resinfo_bad_key>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<req_update_resinfo_key> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_resinfo_bad_key>   # RFC 9606 5.1: RESINFO keys are IANA-registered or begin with temp-
+<ex_update_resinfo_key> ::= <Client:req_update_resinfo_key> <update_or_silence>   # RFC 9606 5.1: RESINFO keys are IANA-registered or begin with temp-: no reaction is mandatory, any reply or silence
+<up_comp_mx> ::= <upd_name_data> <type_mx> <class_in> <ttl> <cnt_4> <u16> <pointer_zone>   # RFC 3597 4: MX with a compressed EXCHANGE (a well-known type)
+<up_comp_ns> ::= <upd_name_data> <type_ns> <class_in> <ttl> <cnt_2> <pointer_zone>   # RFC 3597 4: NS with a compressed name
+<up_comp_ptr> ::= <upd_name_data> <type_ptr> <class_in> <ttl> <cnt_2> <pointer_zone>   # RFC 3597 4: PTR with a compressed name
+<req_update_compressed> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <up_comp_mx> | <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <up_comp_ns> | <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <up_comp_ptr> | <req_update_ptr_forms>   # RFC 3597 4: compressed names in the RDATA of well-known types are accepted and decompressed
+<ex_update_compressed> ::= <Client:req_update_compressed> <Server:resp_update>   # RFC 3597 4
+where forall <e> in <ex_update_compressed>: update_not_formerr_ok(<e>)   # RFC 3597 4
+<qname_added> ::= <name_uncompressed>   # the owner of the last RR an UPDATE of the session added
+<qtype_added> ::= <u16>   # its type
+<req_query_added> ::= <h_id> <f1_query_rd0> <f2_request> <qd_one> <cnt_0> <cnt_0> <cnt_0> <qname_added> <qtype_added> <class_in>   # RFC 3597 3: asks for the RR an earlier UPDATE of the session added
+where forall <q> in <req_query_added>: <q>.<qname_added> == added_name(<q>)   # RFC 3597 3
+where forall <q> in <req_query_added>: <q>.<qtype_added> == added_type(<q>)   # RFC 3597 3
+<ex_query_added> ::= <Client:req_query_added> <Server:resp_query>   # RFC 3597 3: RDATA is stored and returned unchanged
+where forall <e> in <ex_query_added>: rdata_preserved_ok(<e>)   # RFC 3597 3
+where forall <e> in <ex_query_added>: added_lookup_ok(<e>)   # RFC 4343 3: the name is found in any case
+<f1_resp_any> ::= <f1_resp_op0> | <f1_resp_op1> | <f1_resp_op2> | <f1_resp_op3> | <f1_resp_op4> | <f1_resp_op5> | <f1_resp_opx>   # RFC 1035 4.1.1: a response with any OPCODE (the OPCODE is copied)
+<resp_op_any> ::= <h_id> <f1_resp_any> <rcode> <resp_body>   # RFC 1035 4.1.1
+<owner_second> ::= <label>{1,2} <pointer_zone>   # the owner of the second RR, equal to the first (set by the equality below)
+<up_cname_a> ::= <upd_name_new> <sb_cname>   # RFC 2181 10.1: the first CNAME of a name
+<up_cname_b> ::= <owner_second> <sb_cname>   # RFC 2181 10.1: a second CNAME at the same name (broken)
+where forall <p> in <up_cname_a>: <p>..<rr_class> == b'\x00\x01'   # RFC 2136 2.5.1
+where forall <p> in <up_cname_a>: <p>..<rdlen> == last_len(<p>.<sb_cname>)   # RFC 1035 4.1.3
+where forall <p> in <up_cname_b>: <p>..<rr_class> == b'\x00\x01'   # RFC 2136 2.5.1
+where forall <p> in <up_cname_b>: <p>..<rdlen> == last_len(<p>.<sb_cname>)   # RFC 1035 4.1.3
+where forall <r> in <req_update_cname_two>: <r>..<owner_second> == same_owner(<r>..<up_cname_a>)   # RFC 2181 10.1: the same name
+<req_update_cname_two> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry> <up_cname_a> <up_cname_b>   # RFC 2181 10.1: there is only one canonical name for an alias
+<ex_update_cname_two> ::= <Client:req_update_cname_two> <update_or_silence>   # RFC 2181 10.1: there is only one canonical name for an alias: no reaction is mandatory, any reply or silence
+<up_add_soa_equal> ::= <upd_name_zone> <sb_soa>   # RFC 2136 3.4.2.2: the serial equals the zone's (broken: it is ignored)
+<up_add_soa_wrap> ::= <upd_name_zone> <sb_soa>   # RFC 1982 3.2: numerically larger but arithmetically older than the zone's (broken: it is ignored)
+<up_add_soa_far> ::= <upd_name_zone> <sb_soa>   # RFC 1982 3.2: arithmetically greater by 2^31 - 1, the largest positive step (valid)
+where forall <p> in <up_add_soa_equal>: <p>..<rr_class> == b'\x00\x01'   # RFC 2136 2.5.1
+where forall <p> in <up_add_soa_equal>: <p>..<rdlen> == last_len(<p>.<sb_soa>)   # RFC 1035 4.1.3
+where forall <p> in <up_add_soa_equal>: <p>..<soa_serial> == equal_serial(<p>)   # RFC 1982 3.2
+where forall <p> in <up_add_soa_wrap>: <p>..<rr_class> == b'\x00\x01'   # RFC 2136 2.5.1
+where forall <p> in <up_add_soa_wrap>: <p>..<rdlen> == last_len(<p>.<sb_soa>)   # RFC 1035 4.1.3
+where forall <p> in <up_add_soa_wrap>: <p>..<soa_serial> == wrapped_update_serial(<p>)   # RFC 1982 3.2
+where forall <p> in <up_add_soa_far>: <p>..<rr_class> == b'\x00\x01'   # RFC 2136 2.5.1
+where forall <p> in <up_add_soa_far>: <p>..<rdlen> == last_len(<p>.<sb_soa>)   # RFC 1035 4.1.3
+where forall <p> in <up_add_soa_far>: <p>..<soa_serial> == far_update_serial(<p>)   # RFC 1982 3.2
+<req_update_soa_equal> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry_dep> <up_add_soa_equal>   # RFC 2136 3.4.2.2: an SOA update RR with a serial lower than or equal to the zone's is ignored
+<ex_update_soa_equal> ::= <Client:req_update_soa_equal> <update_or_silence>   # RFC 2136 3.4.2.2: an SOA update RR with a serial lower than or equal to the zone's is ignored: no reaction is mandatory, any reply or silence
+<req_update_soa_wrap> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry_dep> <up_add_soa_wrap>   # RFC 1982 3.2: a numerically larger serial that is arithmetically older is ignored
+<ex_update_soa_wrap> ::= <Client:req_update_soa_wrap> <update_or_silence>   # RFC 1982 3.2: a numerically larger serial that is arithmetically older is ignored: no reaction is mandatory, any reply or silence
+<req_update_soa_far> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry_dep> <up_add_soa_far>   # RFC 1982 3.2: a serial greater by 2^31 - 1 is a positive change
+<ex_update_soa_far> ::= <Client:req_update_soa_far> <Server:resp_update>   # RFC 1982 3.2, RFC 2136 3.6
+<up_del_soa> ::= <upd_name_zone> <sb_soa>   # RFC 2136 3.4.2.4: a NONE-class SOA RR at the apex is ignored
+where forall <p> in <up_del_soa>: <p>..<rr_class> == b'\x00\xfe'   # RFC 2136 2.5.4
+where forall <p> in <up_del_soa>: <p>..<ttl> == b'\x00\x00\x00\x00'   # RFC 2136 2.5.4
+where forall <p> in <up_del_soa>: <p>..<rdlen> == last_len(<p>.<sb_soa>)   # RFC 1035 4.1.3
+<req_update_del_soa> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <up_del_soa>   # RFC 2136 3.4.2.4
+<wks_dup_ap> ::= b'\x7f\x00\x00\x01\x06'   # RFC 1035 3.4.2: ADDRESS 127.0.0.1 and PROTOCOL 6
+<up_wks_1> ::= <pointer_zone> <type_wks> <class_in> <ttl> <cnt_6> <wks_dup_ap> <byte>   # RFC 2136 3.4.2.2: a WKS RR
+<up_wks_2> ::= <pointer_zone> <type_wks> <class_in> <ttl> <cnt_8> <wks_dup_ap> <byte>{3}   # a duplicate (same ADDRESS and PROTOCOL, another bit map): replaces the first
+<req_update_dup_wks> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry> <up_wks_1> <up_wks_2>   # RFC 2136 3.4.2.2
+<up_cname_replace> ::= <alias_owner> <sb_cname>   # RFC 2136 3.4.2.2: a CNAME at a name that holds a CNAME replaces it
+where forall <p> in <up_cname_replace>: <p>..<rr_class> == b'\x00\x01'   # RFC 2136 2.5.1
+where forall <p> in <up_cname_replace>: <p>..<rdlen> == last_len(<p>.<sb_cname>)   # RFC 1035 4.1.3
+<req_update_cname_replace> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <up_cname_replace>   # RFC 2136 3.4.2.2
+<req_update_prereq_sets> ::= <hdr_update> <cnt_1> <cnt_3> <cnt_1> <cnt_0> <zone_entry> <pr_ns1> <pr_a_apex> <pr_ns2> <update_op>   # RFC 2136 3.2.3: RRs of two RRsets interleaved: one RRset per unique NAME and TYPE
+<ptr_rr1> ::= <u16>   # a pointer to the owner name of the first update RR (set by the equality below)
+<ptr_suffix> ::= <u16>   # a pointer to the suffix of the zone name after its first label (set by the equality below)
+<up_ptr_host> ::= b'\x04host' <pointer_zone> <type_txt> <class_in> <ttl> <cnt_2> b'\x01x'   # RFC 1035 4.1.4: an owner that ends in a pointer (to the zone name)
+<up_ptr_chain> ::= <ptr_rr1> <type_txt> <class_in> <ttl> <cnt_2> b'\x01y'   # an owner that is a pointer to that owner (a chain of two pointers)
+<up_ptr_mx> ::= <pointer_zone> <type_mx> <class_in> <ttl> <cnt_8> <u16> b'\x03foo' <ptr_suffix>   # an EXCHANGE that is a label and a pointer to the suffix of the zone name
+<ptr_exchange> ::= <u16>   # a pointer to the EXCHANGE name inside the RDATA of the MX RR before (set by the equality below)
+<up_ptr_ptr> ::= <ptr_rr1> <type_ptr> <class_in> <ttl> <cnt_2> <ptr_exchange>   # a PTR whose RDATA name is a pointer into the RDATA of an earlier RR
+<req_update_ptr_forms> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_4> <cnt_0> <zone_entry> <up_ptr_host> <up_ptr_chain> <up_ptr_mx> <up_ptr_ptr>   # RFC 1035 4.1.4, RFC 3597 4
+where forall <r> in <req_update_ptr_forms>: <r>..<ptr_exchange> == ptr_mx_exchange(<r>)   # the EXCHANGE name begins 14 octets into the MX RR
+where forall <r> in <req_update_ptr_forms>: <r>..<ptr_rr1> == ptr_first_rr(<r>)   # the first RR of the update section begins after the zone entry
+where forall <r> in <req_update_ptr_forms>: <r>..<ptr_suffix> == ptr_zone_suffix(<r>)   # the suffix begins after the first label of the zone name
+<rdata_cert_bad> ::= <cert_type_uri> <u16> <cert_alg_zero> <cert_url> | <cert_type_ipgp> <u16> <cert_alg_zero> b'\x00' | <cert_type_pkix> <u16> b'\x05' <byte>{1,8}   # RFC 4398 2.1: a URI certificate that does not begin with a null-terminated URI; IPGP with neither fingerprint nor URL; a non-zero algorithm for a type that is not DNSSEC-applicable (broken)
+<sb_cert_bad> ::= <type_cert> <class_in> <ttl> <rdlen> <rdata_cert_bad>   # RFC 4398 2.1
+where forall <p> in <sb_cert_bad>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<req_update_cert_bad> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_cert_bad>   # RFC 4398 2.1: the CERT RDATA requirements
+<ex_update_cert_bad> ::= <Client:req_update_cert_bad> <update_or_silence>   # RFC 4398 2.1: the CERT RDATA requirements: no reaction is mandatory, any reply or silence
+<rdata_resinfo_bad_sep> ::= b'\x0dexterr=15..17' | b'\x0cexterr=15:17' | b'\x0cexterr=15;17' | b'\x0cexterr=15 17' | b'\x0cexterr=15_17'   # RFC 9606 5.3: a range is not written with '-', non-contiguous values are not comma-separated (broken)
+<sb_resinfo_bad_sep> ::= <type_resinfo> <class_in> <ttl> <rdlen> <rdata_resinfo_bad_sep>   # RFC 9606 5.3
+where forall <p> in <sb_resinfo_bad_sep>: <p>.<rdlen> == last_len(<p>)   # RFC 1035 4.1.3
+<req_update_resinfo_sep> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_data> <sb_resinfo_bad_sep>   # RFC 9606 5.3: exterr ranges use '-' and non-contiguous values are comma-separated
+<ex_update_resinfo_sep> ::= <Client:req_update_resinfo_sep> <update_or_silence>   # RFC 9606 5.3: exterr ranges use '-' and non-contiguous values are comma-separated: no reaction is mandatory, any reply or silence
+<exchange_viol_query> ::= <ex_axfr_qr1> | <ex_axfr_opcode> | <ex_axfr_rcode> | <ex_axfr_qd_two> | <ex_axfr_answer> | <ex_axfr_authority> | <ex_axfr_z> | <ex_axfr_arcount> | <ex_axfr_question> | <ex_axfr_opt_retry> | <ex_bad_pointer> | <ex_ecs_bad_addr> | <ex_edns_padding_two> | <ex_query_resinfo_rd1>   # requests that break a mandatory requirement, no reaction mandatory
+<exchange_dep> ::= <ex_update_soa> | <ex_update_soa_old> | <ex_update_soa_equal> | <ex_update_soa_wrap> | <ex_update_soa_far>   # RFC 2136 4.2, RFC 1982: the SOA updates whose serial is taken from the SOA answer of the probe before them (<exchange_probe> with the <exchange_dep> inside it)
+<exchange_viol_update> ::= <ex_update_ttl_top> | <ex_update_rdlen_bad> | <ex_update_ptr_alias> | <ex_update_ns_alias> | <ex_update_mx_alias> | <ex_update_srv_target> | <ex_update_kx_noaddr> | <ex_update_kx_compressed> | <ex_update_dname_compressed> | <ex_update_ipseckey_compressed> | <ex_update_dname_at_ns> | <ex_update_below_dname> | <ex_update_csync_nonapex> | <ex_update_csync_flags> | <ex_update_uri_empty> | <ex_update_caa_flags> | <ex_update_caa_taglen0> | <ex_update_caa_tagchars> | <ex_update_zonemd_trunc> | <ex_update_zonemd_short> | <ex_update_nxt_add> | <ex_update_nxt_delete> | <ex_update_soa_zero> | <ex_update_zclass> | <ex_update_cname_over_data> | <ex_update_data_over_cname> | <ex_update_prereq_any_rdlen> | <ex_update_prereq_none_rdlen> | <ex_update_update_none_ttl> | <ex_update_dhcid_bad> | <ex_update_zonemd_dup> | <ex_update_resinfo_key> | <ex_update_cname_two> | <ex_update_cert_bad> | <ex_update_resinfo_sep>   # UPDATE requests that break a mandatory requirement
+
+# --- UPDATE messages -----------------------------------------------------------------------------------------------
+<req_update> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <update_op> | <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_1> <zone_entry> <update_op> <upd_additional> | <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_0> <zone_entry> <update_op> <update_op> | <hdr_update> <cnt_1> <cnt_0> <cnt_2> <cnt_1> <zone_entry> <update_op> <update_op> <upd_additional> | <hdr_update> <cnt_1> <cnt_0> <cnt_3> <cnt_0> <zone_entry> <update_op> <update_op> <update_op> | <hdr_update> <cnt_1> <cnt_0> <cnt_3> <cnt_1> <zone_entry> <update_op> <update_op> <update_op> <upd_additional> | <hdr_update> <cnt_1> <cnt_1> <cnt_1> <cnt_0> <zone_entry> <prereq> <update_op> | <hdr_update> <cnt_1> <cnt_1> <cnt_1> <cnt_1> <zone_entry> <prereq> <update_op> <upd_additional> | <hdr_update> <cnt_1> <cnt_1> <cnt_2> <cnt_0> <zone_entry> <prereq> <update_op> <update_op> | <hdr_update> <cnt_1> <cnt_1> <cnt_2> <cnt_1> <zone_entry> <prereq> <update_op> <update_op> <upd_additional> | <hdr_update> <cnt_1> <cnt_1> <cnt_3> <cnt_0> <zone_entry> <prereq> <update_op> <update_op> <update_op> | <hdr_update> <cnt_1> <cnt_1> <cnt_3> <cnt_1> <zone_entry> <prereq> <update_op> <update_op> <update_op> <upd_additional>   # RFC 2136 2: header, zone section (one entry), prerequisite, update and additional data sections with their counts (shapes with 0-1 prerequisites, 1-3 updates, 0-1 additional RR)
+<ex_update> ::= <Client:req_update> <Server:resp_update>   # RFC 1035
+
+<req_update_soa> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry_dep> <up_add_soa>   # RFC 1035
+<ex_update_soa> ::= <Client:req_update_soa> <Server:resp_update>   # RFC 1035
+# --- UPDATE with a certain outcome (the zone content makes the answer mandatory) --------------------------------------
+<upd_name_absent> ::= <label>{1,2} <pointer_zone>                            # a random name below the zone, in use only if an earlier update of this session added it
+<hdr_update> ::= <h_id> <f1_query_op5> <f2_request>   # RFC 1035
+<req_update_pr_nxdomain> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_0> <cnt_0> <zone_entry> <upd_name_absent> <type_any> <class_any> <ttl_zero> <cnt_0>      # RFC 2136 3.2.4: name-in-use prerequisite unsatisfied -> NXDOMAIN
+<req_update_pr_yxdomain> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_0> <cnt_0> <zone_entry> <pointer_zone> <type_any> <class_none> <ttl_zero> <cnt_0>        # name-not-in-use violated by the apex -> YXDOMAIN
+<req_update_pr_yxrrset> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_0> <cnt_0> <zone_entry> <pointer_zone> <type_soa> <class_none> <ttl_zero> <cnt_0>          # RRset-absent violated by the apex SOA -> YXRRSET
+<req_update_pr_nxrrset> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_0> <cnt_0> <zone_entry> <pointer_zone> <type_private> <class_any> <ttl_zero> <cnt_0>      # RRset-exists unsatisfied -> NXRRSET
+<ex_update_pr_nxdomain> ::= <Client:req_update_pr_nxdomain> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+<ex_update_pr_yxdomain> ::= <Client:req_update_pr_yxdomain> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+<ex_update_pr_yxrrset> ::= <Client:req_update_pr_yxrrset> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+<ex_update_pr_nxrrset> ::= <Client:req_update_pr_nxrrset> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+<zone_entry_foreign> ::= <qname_foreign> <type_soa> <class_in>   # RFC 1035
+<req_update_notauth> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry_foreign> <upd_name_foreign> <sb_plain>        # RFC 2136 3.1: zone the server is not authoritative for -> NOTAUTH
+<ex_update_notauth> ::= <Client:req_update_notauth> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+<req_update_notzone_update> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_foreign> <sb_plain>          # RFC 2136 3.4.1: update RR name outside the zone -> NOTZONE
+<req_update_notzone_prereq> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_0> <cnt_0> <zone_entry> <upd_name_foreign> <type_any> <class_any> <ttl_zero> <cnt_0>   # RFC 2136 3.2: prerequisite name outside the zone -> NOTZONE
+<ex_update_notzone> ::= <Client:req_update_notzone_update> <update_or_silence> | <Client:req_update_notzone_prereq> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+where forall <p> in <req_update_notauth>: <p>..<rr_class> == b'\x00\x01'   # RFC 1035
+where forall <p> in <req_update_notzone_update>: <p>..<rr_class> == b'\x00\x01'   # RFC 1035
+
+# ======================================================================================================================
+# REQUESTS THAT BREAK A MANDATORY REQUIREMENT -- one nonterminal each, with only the mandatory reaction (or any reply)
+# ======================================================================================================================
+<question_plain> ::= <qname_target> <type_a> <class_in>          # a benign question: the violation under test is the only thing wrong with the request
+<label_len_reserved> ::= rb'[\x40-\xbf]'                  # RFC 1035 3.1/4.1.4: 01 and 10 label types are not used (C2)
+<req_bad_label> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_0> <label_len_reserved> <byte>{3} <root_label> <qtype_query> <qclass>   # one nonterminal each, with only the mandatory reaction (or any reply)
+<ex_bad_label> ::= <Client:req_bad_label> <query_or_silence>   # RFC 1035 3.1: no reaction to a reserved label type is mandatory: any reply, or silence
+<req_z_set> ::= <h_id> <f1_query_op0> <f2_request_z> <qd_one> <cnt_0> <cnt_0> <cnt_0> <question_plain>                   # RFC 1035 4.1.1: Z must be zero
+<ex_z_set> ::= <Client:req_z_set> <query_or_silence>   # RFC 1035 4.1.1: no reaction mandatory: any reply, or silence
+<req_qd_two> ::= <h_id> <flags_query> <cnt_2> <cnt_0> <cnt_0> <cnt_0> <question_plain> <question_plain>                       # RFC 9619 4: OPCODE 0 with QDCOUNT > 1 -> FORMERR
+<resp_formerr_qd_two> ::= <h_id> <f1_resp_op0> <rc_formerr> <resp_body>   # one nonterminal each, with only the mandatory reaction (or any reply)
+<resp_formerr_two_opt> ::= <h_id> <f1_resp_op0> <rc_formerr> <resp_body>   # one nonterminal each, with only the mandatory reaction (or any reply)
+<resp_ecs_family> ::= <h_id> <flags_resp_query> <resp_body>   # one nonterminal each, with only the mandatory reaction (or any reply)
+<ex_qd_two> ::= <Client:req_qd_two> <Server:resp_formerr_qd_two>   # one nonterminal each, with only the mandatory reaction (or any reply)
+<req_two_opt> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_2> <question_plain> <opt_head> <opt_body_none> <opt_head> <opt_body_none>   # RFC 6891 6.1.1: more than one OPT -> FORMERR
+<ex_two_opt> ::= <Client:req_two_opt> <Server:resp_formerr_two_opt>   # one nonterminal each, with only the mandatory reaction (or any reply)
+<req_ecs_bad_family> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <opt_head> <cnt_11> <code_ecs> <cnt_7> <ecs_fam_bad> <pfx_24> <pfx_0> <byte>{3}   # RFC 7871 7.1.1/7.2.1: unknown FAMILY -> FORMERR
+<ecs_fam_bad> ::= b'\x00' rb'[\x03-\xff]' | rb'[\x01-\xff]' <byte>   # one nonterminal each, with only the mandatory reaction (or any reply)
+<ex_ecs_bad_family> ::= <Client:req_ecs_bad_family> <Server:resp_ecs_family>   # one nonterminal each, with only the mandatory reaction (or any reply)
+<req_ecs_scope_set> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <opt_head> <cnt_11> <code_ecs> <cnt_7> <ecs_fam_v4> <pfx_24> <pfx_32> <byte>{3}  # RFC 7871 6: SCOPE PREFIX-LENGTH must be 0 in queries
+<ex_ecs_scope_set> ::= <Client:req_ecs_scope_set> <query_or_silence>   # RFC 7871 6: FORMERR is only a SHOULD: any reply, or silence
+<req_nsid_payload> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <opt_head> <cnt_8> <code_nsid> <cnt_4> <byte>{4}   # RFC 5001 2.1: NSID in a query has an empty payload
+<ex_nsid_payload> ::= <Client:req_nsid_payload> <Server:resp_query>   # RFC 5001 2.1: the payload is ignored
+<req_opt_not_root> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <upd_name_target> <type_opt> <udp_size> <opt_ttl_v0> <cnt_0>   # RFC 6891 6.1.2: OPT NAME must be the root
+<ex_opt_not_root> ::= <Client:req_opt_not_root> <query_or_silence>   # RFC 6891 6.1.2: no reaction mandatory: any reply, or silence
+<req_update_zocount_two> ::= <hdr_update> <cnt_2> <cnt_0> <cnt_0> <cnt_0> <zone_entry> <zone_entry>                   # RFC 2136 2.3/3.1.1: ZOCOUNT must be 1 -> FORMERR
+<ex_update_zocount_two> ::= <Client:req_update_zocount_two> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+<req_update_ztype_not_soa> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_0> <cnt_0> <qname_zone> <rrtype_data_nosoa> <class_in>   # RFC 2136 3.1.1: ZTYPE not SOA -> FORMERR
+<rrtype_data_nosoa> ::= <type_a> | <type_ns> | <type_mx> | <type_txt> | <type_aaaa> | <type_any>   # one nonterminal each, with only the mandatory reaction (or any reply)
+<ex_update_ztype_not_soa> ::= <Client:req_update_ztype_not_soa> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+<req_update_prereq_any_ttl> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_0> <cnt_0> <zone_entry> <upd_name_target> <rrtype_data> <class_any> <ttl_nonzero> <cnt_0>     # RFC 2136 3.2.1: ANY-class prerequisite with TTL != 0 -> FORMERR
+<ttl_nonzero> ::= rb'[\x00-\x7f]' rb'[\x00-\xff]' rb'[\x00-\xff]' rb'[\x01-\xff]'   # one nonterminal each, with only the mandatory reaction (or any reply)
+<ex_update_prereq_any_ttl> ::= <Client:req_update_prereq_any_ttl> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+<req_update_prereq_none_ttl> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_0> <cnt_0> <zone_entry> <upd_name_target> <rrtype_data> <class_none> <ttl_nonzero> <cnt_0>   # RFC 2136 3.2.2: NONE-class prerequisite with TTL != 0 -> FORMERR
+<ex_update_prereq_none_ttl> ::= <Client:req_update_prereq_none_ttl> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+<req_update_prereq_bad_class> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_0> <cnt_0> <zone_entry> <upd_name_target> <rrtype_data> <class_ch> <ttl_zero> <cnt_0>   # RFC 2136 3.2.3: prerequisite CLASS other than ZCLASS/NONE/ANY -> FORMERR
+<ex_update_prereq_bad_class> ::= <Client:req_update_prereq_bad_class> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+<req_update_bad_class> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_target> <type_a> <class_ch> <ttl_zero> <cnt_4> <rdata_a>        # RFC 2136 3.4.1: update RR CLASS must be ANY, NONE or ZCLASS -> FORMERR
+<ex_update_bad_class> ::= <Client:req_update_bad_class> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+<req_update_metatype> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_target> <type_axfr> <class_in> <ttl_zero> <cnt_0>      # RFC 2136 3.4.1: metatypes in an update RR -> FORMERR
+<ex_update_metatype> ::= <Client:req_update_metatype> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+<req_update_any_rdata> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_target> <type_a> <class_any> <ttl_zero> <cnt_4> <rdata_a>   # RFC 2136 3.4.1: non-zero RDLENGTH for class ANY -> FORMERR
+<ex_update_any_rdata> ::= <Client:req_update_any_rdata> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+<req_notify_bad> ::= <h_id> <f1_query_op4> <f2_request_z> <qd_one> <cnt_0> <cnt_0> <cnt_0> <zone_entry_notify>        # RFC 1996 3.2: NOTIFY fields not described are zero; Z set -> message ignored
+<ex_notify_z_set> ::= <TimerControl:notify_start> <Client:req_notify_bad> <notify_reply>   # one nonterminal each, with only the mandatory reaction (or any reply)
+<long_label> ::= b'\x3f' <byte>{63}   # one nonterminal each, with only the mandatory reaction (or any reply)
+<req_long_name> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_0> <long_label>{4} <root_label> <type_a> <class_in>        # RFC 1035 3.1: a name is at most 255 octets (here 257)
+<ex_long_name> ::= <Client:req_long_name> <query_or_silence>   # RFC 1035 3.1: no reaction to an over-long name is mandatory: any reply, or silence
+<req_opt_bad_len> ::= <h_id> <flags_query> <qd_one> <cnt_0> <cnt_0> <cnt_1> <question_plain> <opt_head> <cnt_4> <code_unknown> <cnt_255>   # RFC 6891 7: an option whose length exceeds the RDATA is badly formatted -> FORMERR
+<cnt_255> ::= b'\x00\xff'   # one nonterminal each, with only the mandatory reaction (or any reply)
+<resp_formerr_opt_malformed> ::= <h_id> <flags_resp_query> <resp_body>   # one nonterminal each, with only the mandatory reaction (or any reply)
+<ex_opt_bad_len> ::= <Client:req_opt_bad_len> <Server:resp_formerr_opt_malformed>   # one nonterminal each, with only the mandatory reaction (or any reply)
+<req_update_prereq_value_ttl> ::= <hdr_update> <cnt_1> <cnt_1> <cnt_0> <cnt_0> <zone_entry> <upd_name_target> <type_a> <class_in> <ttl_nonzero> <cnt_4> <rdata_a>   # RFC 2136 3.2.3: ZCLASS prerequisite with TTL != 0 -> FORMERR
+<ex_update_prereq_value_ttl> ::= <Client:req_update_prereq_value_ttl> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+<req_update_delete_ttl> ::= <hdr_update> <cnt_1> <cnt_0> <cnt_1> <cnt_0> <zone_entry> <upd_name_target> <rrtype_data> <class_any> <ttl_nonzero> <cnt_0>   # RFC 2136 3.4.1: class ANY with TTL != 0 -> FORMERR
+<ex_update_delete_ttl> ::= <Client:req_update_delete_ttl> <update_or_silence>   # RFC 2136 3: the reaction is mandatory for a server that implements UPDATE (update_reaction_ok); until then every reply and silence is accepted
+<exchange_violation> ::= <exchange_tsig_violation> | <exchange_viol_query> | <exchange_viol_update> | <ex_bad_label> | <ex_z_set> | <ex_qd_two> | <ex_two_opt> | <ex_ecs_bad_family> | <ex_ecs_scope_set> | <ex_nsid_payload> | <ex_opt_not_root> | <ex_update_zocount_two> | <ex_update_ztype_not_soa> | <ex_update_prereq_any_ttl> | <ex_update_prereq_none_ttl> | <ex_update_prereq_bad_class> | <ex_update_bad_class> | <ex_update_metatype> | <ex_update_any_rdata> | <ex_update_prereq_value_ttl> | <ex_update_delete_ttl> | <ex_long_name> | <ex_opt_bad_len> | <ex_notify_z_set> | <ex_edns_padding>   # one nonterminal each, with only the mandatory reaction (or any reply)
+
+# ======================================================================================================================
+# SESSION: DNS over UDP keeps no state between exchanges; every exchange returns to the idle state
+# ======================================================================================================================
+# The exchanges are grouped by what they test (a grouping, not a protocol state: every group returns to <idle>)
+<exchange_query> ::= <ex_query> | <ex_query_follow> | <ex_query_resinfo> | <ex_query_added>   # The exchanges are grouped by what they test (a grouping, not a protocol state: every group returns to <idle>)
+<exchange_edns> ::= <ex_edns_none> | <ex_edns_nsid> | <ex_edns_unknown_opt> | <ex_edns_ecs> | <ex_edns_badver>   # The exchanges are grouped by what they test (a grouping, not a protocol state: every group returns to <idle>)
+<exchange_update_certain> ::= <ex_update_pr_nxdomain> | <ex_update_pr_yxdomain> | <ex_update_pr_yxrrset> | <ex_update_pr_nxrrset> | <ex_update_notauth> | <ex_update_notzone>   # The exchanges are grouped by what they test (a grouping, not a protocol state: every group returns to <idle>)
+<exchange_update_special> ::= <ex_update_apex_rrset> | <ex_update_catalog> | <ex_update_rrset_ops> | <ex_update_compressed>   # The exchanges are grouped by what they test (a grouping, not a protocol state: every group returns to <idle>)
+<exchange_other> ::= <ex_status> | <ex_iquery> | <ex_op3> | <ex_opx> | <ex_notify> | <ex_notify_extra> | <ex_ixfr> | <ex_axfr_udp>   # The exchanges are grouped by what they test (a grouping, not a protocol state: every group returns to <idle>)
+<exchange> ::= <exchange_query> | <exchange_edns> | <ex_update> | <exchange_update_special> | <exchange_update_certain> | <exchange_other> | <exchange_tsig> | <exchange_violation>   # The exchanges are grouped by what they test (a grouping, not a protocol state: every group returns to <idle>)
+<exchange_probe> ::= <ex_soa_probe>   # RFC 2136 4.2: the SOA query that shows the zone's serial; its reply that shows it is followed by the SOA update that depends on it (<exchange_dep>)
+<step> ::= <exchange> | <exchange_probe>   # a step of the session: one exchange, or the SOA probe with the SOA update after it
+<idle> ::= <step>+   # The exchanges are grouped by what they test (a grouping, not a protocol state: every group returns to <idle>)
+<start> ::= <idle>   # The exchanges are grouped by what they test (a grouping, not a protocol state: every group returns to <idle>)
+
+# Semantic requirements on the received message, each its own check so that a violation names the requirement
+where forall <e> in <exchange>: exchange_checks_ok(<e>)   # every received-message check below (EXCHANGE_CHECKS in the Python block), run in order on one read of the exchange; the ones that have findings keep a `where` of their own so that a violation names the requirement
+where forall <e> in <exchange_probe>: exchange_checks_ok(<e>)   # every received-message check below (EXCHANGE_CHECKS in the Python block), run in order on one read of the exchange; the ones that have findings keep a `where` of their own so that a violation names the requirement
+where forall <e> in <exchange_dep>: exchange_checks_ok(<e>)   # every received-message check below (EXCHANGE_CHECKS in the Python block), run in order on one read of the exchange; the ones that have findings keep a `where` of their own so that a violation names the requirement
+where forall <e> in <exchange>: opt_answered_ok(<e>)   # The exchanges are grouped by what they test (a grouping, not a protocol state: every group returns to <idle>)
+where forall <e> in <exchange_probe>: opt_answered_ok(<e>)   # The exchanges are grouped by what they test (a grouping, not a protocol state: every group returns to <idle>)
+where forall <e> in <exchange_dep>: opt_answered_ok(<e>)   # The exchanges are grouped by what they test (a grouping, not a protocol state: every group returns to <idle>)
+where forall <e> in <ex_edns_padding>: padding_response_ok(<e>)   # RFC 7830 4: once padding support was shown, the response to a query with one Padding option is padded (UDP-size exception); <ex_edns_padding_two> is exempt
+where forall <e> in <ex_opt_bad_len>: opt_formerr_ok(<e>)   # The exchanges are grouped by what they test (a grouping, not a protocol state: every group returns to <idle>)
+where forall <e> in <ex_ecs_bad_family>: ecs_formerr_ok(<e>)   # The exchanges are grouped by what they test (a grouping, not a protocol state: every group returns to <idle>)
+
+where forall <e> in <ex_update_pr_nxdomain>: update_reaction_ok(<e>, 3, 'pr_nxdomain')   # RFC 2136 3
+where forall <e> in <ex_update_pr_yxdomain>: update_reaction_ok(<e>, 6, 'pr_yxdomain')   # RFC 2136 3
+where forall <e> in <ex_update_pr_yxrrset>: update_reaction_ok(<e>, 7, 'pr_yxrrset')   # RFC 2136 3
+where forall <e> in <ex_update_pr_nxrrset>: update_reaction_ok(<e>, 8, 'pr_nxrrset')   # RFC 2136 3
+where forall <e> in <ex_update_notauth>: update_reaction_ok(<e>, 9, 'notauth')   # RFC 2136 3
+where forall <e> in <ex_update_notzone>: update_reaction_ok(<e>, 10, 'notzone')   # RFC 2136 3
+where forall <e> in <ex_update_zocount_two>: update_reaction_ok(<e>, 1, 'zocount_two')   # RFC 2136 3
+where forall <e> in <ex_update_ztype_not_soa>: update_reaction_ok(<e>, 1, 'ztype_not_soa')   # RFC 2136 3
+where forall <e> in <ex_update_prereq_any_ttl>: update_reaction_ok(<e>, 1, 'prereq_any_ttl')   # RFC 2136 3
+where forall <e> in <ex_update_prereq_none_ttl>: update_reaction_ok(<e>, 1, 'prereq_none_ttl')   # RFC 2136 3
+where forall <e> in <ex_update_prereq_bad_class>: update_reaction_ok(<e>, 1, 'prereq_bad_class')   # RFC 2136 3
+where forall <e> in <ex_update_bad_class>: update_reaction_ok(<e>, 1, 'bad_class')   # RFC 2136 3
+where forall <e> in <ex_update_metatype>: update_reaction_ok(<e>, 1, 'metatype')   # RFC 2136 3
+where forall <e> in <ex_update_any_rdata>: update_reaction_ok(<e>, 1, 'any_rdata')   # RFC 2136 3
+where forall <e> in <ex_update_prereq_value_ttl>: update_reaction_ok(<e>, 1, 'prereq_value_ttl')   # RFC 2136 3
+where forall <e> in <ex_update_delete_ttl>: update_reaction_ok(<e>, 1, 'delete_ttl')   # RFC 2136 3
+where forall <e> in <ex_nsid_payload>: nsid_ignored_ok(<e>)   # RFC 5001 2.1
+where forall <e> in <ex_notify_z_set>: notify_ignored_ok(<e>)   # RFC 1996 3.2: a NOTIFY with undescribed fields set is ignored
+where forall <e> in <ex_edns_unknown_opt>: option_ignored_ok(<e>)   # RFC 6891 6.1.2: unknown options are ignored
+where forall <e> in <ex_soa_probe>: soa_probe_ok(<e>)   # RFC 1034 4.3.2: the probe is answered with the zone SOA: only a reply that shows the serial (<resp_probe_ok>) leads to the SOA update (<exchange_dep>)
+
+# ======================================================================================================================
+# TODOs -- what this grammar leaves out and why (reasons: see REPORT.md and feature_coverage.json / constraint_coverage.json)
+# ======================================================================================================================
+# TODO: RFC 1035 4.2.2, RFC 5936 2.2-2.3/3, RFC 7766 6-9, RFC 8945 5.3.1, RFC 1995 4 (TCP): the messages of the TCP transport (two-octet length prefix, AXFR
+#       response sequences, connection reuse, pipelining, idle timeouts, Fast Open, TSIG over multi-message responses, the retry of a truncated answer over
+#       TCP), nearest <ex_axfr_udp> and <resp_query>: the transport of the test setup is fixed to UDP and the driver opens one UDP connection (todo 6).
+# TODO: RFC 4033-4035, 5155, 6840 (DNSSEC, NSEC3, DS/DNSKEY/RRSIG/NSEC, CDS/CDNSKEY, TLSA, RSASHA*, ECDSA, EDDSA, bootstrap): extension left out by
+#       refs/spec/manifest.json (todo 4); responses that carry such records are accepted by the generic fallback <rr_other> and <rdata_opaque>,
+#       never sent; nearest <rr_other>.
+# TODO: RFC 1996 3.5-3.6 (NOTIFY retransmission by the server), RFC 1034 4.3.5 / RFC 1035 6.3 (REFRESH, RETRY, EXPIRE polling of a secondary), RFC 2136 6
+#       (forwarding of an UPDATE): messages the server sends on its own initiative to a secondary or primary master, i.e. an exchange with a third party
+#       (todo 2) and intervals of hours (todo 6); nearest <ex_notify>. The servers under test are configured as primaries without secondaries.
+# TODO: RFC 8945 4.3, 5.1, 5.2.3 (success case), 5.2.4, 5.3, 6: the TSIG request whose Time Signed lies inside the Fudge window and the signed
+#       responses that follow it: the grammar cannot read the clock (todo 6). The error cases that need no clock are in the grammar: the MAC is
+#       computed with the configured secret (DNS_TSIG_SECRETS) and Time Signed lies far outside every window (<req_tsig_badtime>, <req_tsig_trunc>);
+#       nearest <tsig_rr_badtime>.
+# TODO: RFC 8976 3-4 (ZONEMD digest calculation and verification) is done by the server when it loads a zone, not through a message (todo 6);
+#       nearest <rdata_zonemd_s>.
+# TODO: RFC 9432 5 (catalog consumer behaviour: creating, removing and renaming the member zones the catalog lists): the servers are not configured as
+#       catalog consumers, so the effect of the catalog updates on served zones is not observed (todo 6); nearest <ex_update_catalog>.
+# TODO: RFC 2308 6, 7.1, RFC 2181 5.4.1, RFC 7871 7.1-7.3, RFC 8767-style caching, RFC 6672 3.4, RFC 4592 (resolver behaviour: negative caching, ranking of
+#       data, scoped caches, recursive CNAME synthesis): the servers under test are authoritative-only without network and the grammar plays a stub
+#       client (todo 2); nearest <resp_query>.
+# TODO: RFC 6891 6.1.1 (OPT is hop-by-hop: not cached, forwarded or stored in master files): the cache and forwarder behaviour belongs to resolvers and
+#       intermediaries (todo 2: an exchange with a third party) and the master file is read by the server at load time, not through a message (todo 6);
+#       nearest <rr_opt>.
+# TODO: RFC 7858, 8310, 9103 (DNS over TLS, XoT): another protocol layer (todo 3); the Padding option is sent over UDP only by the violation requests
+#       <ex_edns_padding> (RFC 7830 6 forbids the option on an unencrypted transport) and <ex_edns_padding_two> (RFC 7830 3: once per OPT RR); the response
+#       to <ex_edns_padding> is checked by padding_response_ok (RFC 7830 4, once padding support was shown); the padding policy of an encrypted
+#       transport (block sizes, RFC 8467) is not tested (todo 6, the test setup is UDP); nearest <opt_body_padding_8>.
+# TODO: RFC 7873/9018 (DNS cookies), RFC 7828, 9567, 9660 (EDNS options that refs/spec/manifest.json leaves out): received as unknown options by <opt_unknown> in
+#       the TLV check opt_tlv_ok, never sent (todo 4); nearest <code_unknown>.
+# TODO: RFC 6891 6.1.2 (OPT RDATA is a sequence of {OPTION-CODE, OPTION-LENGTH, OPTION-DATA} options): a grammar repetition of options has no count
+#       to stop at, it can run into the next RR (two parses of one message) and leaves the message tail growable, which costs 0.15 s per reply and breaks
+#       the throughput limit (todo 1); the options are bounded by RDLENGTH and the TLV structure is checked by the where opt_tlv_ok; nearest <opt_rdata>.
+# TODO: RFC 1035 4.1.4: compression pointers other than to the zone name, to the owner of an earlier update RR (chain), to the suffix of the zone name and
+#       to a name inside the RDATA of an earlier RR (<req_update_ptr_forms>): pointers at every other position of a message (a pointer to the n-th owner of
+#       a message with a variable number of RRs, pointers inside the RDATA of types with several names such as SOA and MINFO, pointers between the
+#       sections of a request that carries prerequisites) need the octet offsets of the whole message, which Fandango computes only by a `where`
+#       equality per pointer position (todo 1: one equality per RR position multiplies the planning cost of every UPDATE request); nearest <pointer_zone>.
