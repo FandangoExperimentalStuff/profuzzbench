@@ -1,4527 +1,2773 @@
-# Real Time Streaming Protocol (RTSP 1.0, RFC 2326 and its erratum), testing servers over a TCP control connection.
-# The HTTP syntax RTSP imports comes from RFC 9110/9112, the URI syntax from RFC 3986.
-# Fandango is the Client; the Server is the implementation under test.
-# Section numbers in the comments are those of RFC 2326 unless another RFC is named.
+# RTSP 1.0 (RFC 2326, with errata) - SDP bodies (RFC 8866), URIs (RFC 3986), HTTP syntax (RFC 9110/9112),
+# Basic/Digest authentication (RFC 7617/7616).  Fandango plays "Client"; "Server" is the system under test.
 
-# ============================================================================================
-# Test setup: everything the test setup decides is read here, from the environment, with defaults.
-# ============================================================================================
+# ===================================================================================================
+# TEST SETUP: everything the test setup decides. Each value is read from an environment variable.
+# ===================================================================================================
 import os
-import re
-import random
-import base64
+import socket
 import threading
+import time
+import random
+import re
+import base64
+import hashlib
 
-# host[:port] of the server as it appears in request URLs
-RTSP_AUTHORITY = os.environ.get("RTSP_AUTHORITY", "127.0.0.1")
-# Presentation paths the server setup offers; each session picks from them
-RTSP_TARGETS = [t for t in os.environ.get("RTSP_TARGETS", "/test").split(",") if t]
-# Stream control paths (appended to the presentation path) the server setup offers
-RTSP_CONTROLS = [t for t in os.environ.get("RTSP_CONTROLS", "/trackID=0").split(",") if t]
-# Paths the server setup accepts for publishing with ANNOUNCE and RECORD
-RTSP_PUBLISH_TARGETS = [t for t in os.environ.get("RTSP_PUBLISH_TARGETS", "/publish").split(",") if t]
-# Credentials that the accepting exchange sends; the refusing exchange sends other values
-RTSP_USER = os.environ.get("RTSP_USER", "user")
-RTSP_PASSWORD = os.environ.get("RTSP_PASSWORD", "pass")
-# Comma-separated names of the deviations of the server under test that the grammar tolerates
+HOST = os.environ.get("RTSP_HOST", "127.0.0.1")                  # authority of request URLs
+PORT = os.environ.get("RTSP_PORT", "8554")
+# Targets the server setup offers (URL paths of presentations); each session picks one of them.
+PATHS = [p for p in os.environ.get("RTSP_PATHS", "/stream").split(",") if p]
+# Targets no server offers (answered with a refusal); each session picks one of them.
+MISSING_PATHS = [p for p in os.environ.get("RTSP_MISSING_PATHS", "/nonexistent").split(",") if p]
+# Targets a client may publish to (ANNOUNCE / RECORD); each session picks one of them.
+RECORD_PATHS = [p for p in os.environ.get("RTSP_RECORD_PATHS", "/record").split(",") if p]
+# Credentials the servers are configured with (none of the tested setups requires them).
+USER = os.environ.get("RTSP_USER", "user")
+PASSWORD = os.environ.get("RTSP_PASSWORD", "pass")
+# Names of tolerated server deviations (see tolerances.json); empty by default.
 TOLERATED = os.environ.get("TOLERATED", "")
-# Seconds Fandango waits for the reply to a queued PLAY (10.5): the server may hold it back until the running PLAY has ended
-RTSP_WAIT = os.environ.get("RTSP_WAIT", "6.0")
-# Seconds Fandango waits for the reply to a request (9.2: the server may leave it unanswered, and the sender may resend after a timeout)
-RTSP_REPLY_WAIT = os.environ.get("RTSP_REPLY_WAIT", "1.5")
-# Seconds Fandango waits for the server to close the connection after a request with Connection: close (the server may keep it open)
-RTSP_CLOSE_WAIT = os.environ.get("RTSP_CLOSE_WAIT", "1.0")
-# Interleaved frames the Client party hands to Fandango per session; the media payload is not carried (RFC 3550)
-RTSP_FRAME_LIMIT = int(os.environ.get("RTSP_FRAME_LIMIT", "2"))
-
-
-def reply_wait(longest):  # the longest wait of a timer, see the setup block
-    """How long Fandango waits for a reply: 2/3 of the longest wait up to all of it. Fandango's packet filter holds back a packet that is identical to one already sent for seconds
-    when it adds no coverage, so the start of the timer varies in the milliseconds instead of repeating one string."""
-    longest = float(longest)
-    return str(round(random.uniform(longest * 2 / 3, longest), 3))
 
 
 def tolerated(name):
-    return name in [n.strip() for n in TOLERATED.split(",") if n.strip()]
+    return name in [t.strip() for t in TOLERATED.split(",") if t.strip()]
 
 
-# ============================================================================================
-# What earlier messages of the session name, for the requests that follow (recording and recalling).
-# ============================================================================================
-MEMORY = {}
+# ===================================================================================================
+# Python helpers: session-local counters, targets, navigation in the derivation tree
+# ===================================================================================================
+class SessionState:
+    wrong = None
+    cseq = 0
+    path = None
+    missing = None
+    record = None
 
 
-def reset_memory():
-    MEMORY.clear()
-    MEMORY["cseq"] = 0
-    MEMORY["session"] = None
-    MEMORY["base"] = None
-    MEMORY["location"] = None
-    MEMORY["request_url"] = None
-    MEMORY["message_url"] = None
-    MEMORY["controls"] = []
-    MEMORY["aggregate"] = None
-    MEMORY["etag"] = None
-    MEMORY["frames"] = 0
-    MEMORY["target"] = random.choice(RTSP_TARGETS)
-    MEMORY["publish"] = random.choice(RTSP_PUBLISH_TARGETS)
+def session_path():
+    if SessionState.path is None:
+        SessionState.path = random.choice(PATHS)
+    return SessionState.path
 
 
-reset_memory()
+def session_missing_path():
+    if SessionState.missing is None:
+        SessionState.missing = random.choice(MISSING_PATHS)
+    return SessionState.missing
 
 
-def record_session(value):
-    MEMORY["session"] = str(value)
-    return str(value)
+def record_uri():
+    """URL of the presentation the session publishes to: the configured authority and the session's record path."""
+    return "rtsp://%s:%s%s" % (HOST, PORT, session_record_path())
 
 
-def record_cseq(value):
-    try:
-        MEMORY["cseq"] = int(str(value))
-    except ValueError:
-        pass
-    return str(value)
-
-
-def record_base(value):
-    MEMORY["base"] = str(value)
-    return str(value)
-
-
-def record_location(value):
-    MEMORY["location"] = str(value)
-    return str(value)
-
-
-def message_base(piece):
-    """Content-Base and Content-Location of one message, read from its header block as it arrives: they belong to that message and to no other (C.1.1)."""
-    head = bytes(piece).split(b"\r\n\r\n", 1)[0].decode("latin-1")
-    found = {}
-    for line in re.sub(r"\r\n[ \t]+", " ", head).split("\r\n")[1:]:
-        key, _, value = line.partition(":")
-        if key.strip().lower() in ("content-base", "content-location"):
-            found[key.strip().lower()] = value.strip()
-    return found.get("content-base"), found.get("content-location")
-
-
-def message_url(piece):
-    """The request URL of one message (C.1.1, third place): the URL of the request line of a request, of the request a reply answers otherwise."""
-    line = bytes(piece)[:300].split(b"\r\n", 1)[0].decode("latin-1")
-    if line.startswith("RTSP/"):
-        return MEMORY.get("request_url")
-    parts = line.split(" ")
-    return parts[1] if len(parts) == 3 and parts[1] != "*" else None
-
-
-def reset_description(value):
-    """A new description: its controls, aggregate control and entity tag start afresh, and its presentation URL is the base of the message that carries it."""
-    MEMORY["controls"] = []
-    MEMORY["description_base"] = resolve_control("*")
-    MEMORY["aggregate"] = None
-    MEMORY["etag"] = None
-    return str(value)
-
-
-def record_aggregate(value):
-    MEMORY["aggregate"] = resolve_control(str(value))
-    return str(value)
-
-
-def record_etag(value):
-    MEMORY["etag"] = str(value)
-    return str(value)
-
-
-def recall_etag():
-    return MEMORY.get("etag") or "".join(random.choice("abcdef0123456789") for _ in range(8))
-
-
-def record_control(value):
-    MEMORY["controls"].append(resolve_control(str(value)))
-    return str(value)
+def session_record_path():
+    if SessionState.record is None:
+        SessionState.record = random.choice(RECORD_PATHS)
+    return SessionState.record
 
 
 def next_cseq():
-    return str(MEMORY["cseq"] + 1)
+    SessionState.cseq += 1
+    return str(SessionState.cseq)
 
 
-def session_count():
-    return 1 if MEMORY["session"] else 0
+def reset_session():
+    SessionState.cseq = 0
+    SessionState.path = None
+    SessionState.missing = None
+    SessionState.record = None
+    SessionState.wrong = None
 
 
-def recall_session():
-    return MEMORY["session"] or "".join(random.choice("0123456789ABCDEF") for _ in range(8))
+def random_port():
+    """An even UDP port number for the RTP stream of a transport offer (12.39)."""
+    return str(random.randrange(10000, 60000, 2))
 
 
-def url_path(url):
-    m = re.match(r"(?i)^[a-z][a-z0-9+.-]*://[^/]*(/.*)?$", url)
-    return (m.group(1) or "/") if m else None
+def random_channel():
+    """An even interleaved channel number (10.12)."""
+    return str(random.randrange(0, 250, 2))
 
 
-def absolute_url(url):
-    return url if "://" in url else "rtsp://" + RTSP_AUTHORITY + url
+def random_ttl():
+    """A multicast time-to-live (12.39, 0..255)."""
+    return str(random.randint(1, 255))
 
 
-def resolve_control(control):
-    """The abs_path a control URL of a presentation description names, resolved as RFC 1808 does against the base (Appendix C.1.1:
-    Content-Base, else Content-Location, else the request URL); "*" inherits the entire base URL. A Content-Base or Content-Location that is a
-    relative reference (RFC 9110 8.7 allows a partial URI) is first resolved against the request URL of the message."""
-    from urllib.parse import urljoin
-    request_url = absolute_url(MEMORY.get("message_url") or MEMORY["target"])
-    base_url = urljoin(request_url, MEMORY["base"] or MEMORY["location"] or request_url)
-    if control == "*":
-        return url_path(base_url)
-    return url_path(urljoin(base_url, control))
+def random_layers():
+    """A number of multicast layers (12.39)."""
+    return str(random.randint(1, 3))
 
 
-def recall_setup_path():
-    controls = MEMORY["controls"]
-    if controls:
-        return random.choice(controls)
-    return MEMORY["target"] + random.choice(RTSP_CONTROLS)
+def unique_conference_id():
+    """9.3: a conference identifier MUST be globally unique."""
+    import uuid
+    return "%s@%s" % (uuid.uuid4().hex[:20], HOST)
 
 
-def recall_presentation_path():
-    """The aggregate control URL of the description, else the base it names, else the target (C.1.1)."""
-    if MEMORY.get("aggregate"):
-        return MEMORY["aggregate"]
-    return MEMORY.get("description_base") or MEMORY["target"]
+def require_ok(x):
+    """12.32: a response to a request with a Require header names the options it does not support in an Unsupported
+    header (negative acknowledgement): a 551 lists at least one required tag and only required tags."""
+    if count_of(x, "code_551") == 0:
+        return True
+    required = set()
+    for r in _trees(x, "hdr_require", root=False):
+        required.update(t.strip() for t in str(r).split(":", 1)[1].split(","))
+    listed = set()
+    for u in _trees(x, "rh_unsupported", root=False):
+        listed.update(t.strip() for t in str(u).split(":", 1)[1].split(","))
+    return bool(listed) and listed <= required
 
 
-def recall_cseq():
-    return str(MEMORY.get("cseq", 0))
+def range_npt_ok(x):
+    """12.29: a server that supports the Range header understands the NPT format.  Support is shown by an earlier
+    response of the session that carried a Range header; after that a PLAY whose only parameter is a Range of one NPT
+    specification (read from the request) is not refused as not understood (400, 451): a refusal of Scale, Speed, a list
+    with other formats or a time parameter says nothing about NPT."""
+    reqs = _trees(x, "req_play_range", root=False)
+    if not reqs or not trees_before(x, "rh_range"):
+        return True
+    m = re.search(r"Range: ([^\r\n]*)", str(reqs[0]))
+    if not m or "," in m.group(1) or ";" in m.group(1) or not re.match(r"(npt=)?[-0-9.:nw]", m.group(1)):
+        return True
+    if re.match(r"(clock|smpte)", m.group(1)):
+        return True
+    return count_of(x, "code_400") + count_of(x, "code_451") == 0
 
 
-def publish_default_path():
-    return MEMORY["publish"] + "/streamid=0"
+def scale_ok(x):
+    """12.34: the response to a request with Scale MUST contain the actual scale value.  Support for Scale is shown by an
+    earlier response of the session that carried a Scale header."""
+    if not (_trees(x, "hdr_scale", root=False) and count_of(x, "reply_ok") and trees_before(x, "rh_scale")):
+        return True
+    return count_of(x, "rh_scale") > 0
 
 
-def ext_method():
-    return random.choice(["XTEST", "X-PING", "FOOBAR", "DUMMY_OP"])
-
-
-def basic_credentials(user, password):
-    return base64.b64encode((user + ":" + password).encode()).decode()
-
-
-def pick_target():
-    return MEMORY["target"]
-
-
-def pick_publish_target():
-    return MEMORY["publish"]
-
-
-def pick_control():
-    return random.choice(RTSP_CONTROLS)
-
-
-def clen(headers):
-    m = re.search(r"(?im)^content-length:[ \t]*([0-9]+)", str(headers))
-    return int(m.group(1)) if m else 0
-
-
-def prefix_pattern(literal):
-    """A regex for the prefixes of `literal` (the bytes of a message start that have arrived so far)."""
-    out = ""
-    for char in reversed(literal):
-        out = "(?:" + re.escape(char) + out + ")?"
+def _set_parameter_exchanges(x):
+    out = []
+    for name in ("xchg_set_parameter_init_keep", "xchg_set_parameter_session_keep"):
+        out.extend(e for e in trees_before(x, name))
     return out
 
 
-STATUS_LINE_START = re.compile(rb"RTSP/[0-9]+\.[0-9]+ [0-9]{3} ")
-REQUEST_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+ [^ \r\n]+ RTSP/[0-9]+\.[0-9]+\r\n")
-REQUEST_LINE_PREFIX = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+(?: (?:[^ \r\n]+(?: " + prefix_pattern("RTSP/").encode() + rb"(?:[0-9]+(?:\.[0-9]*)?)?)?)?)?\r?")
-STATUS_LINE_PREFIX = re.compile(prefix_pattern("RTSP/").encode() + rb"(?:[0-9]+(?:\.[0-9]*)?(?: [0-9]{0,3})?)?")
+def _body_lines(node):
+    return [str(l) for l in _trees(node, "param_line_sent", root=False)]
 
 
-def starts_message(buffer):
-    """Whether `buffer` is, or may still become, the start of an RTSP message (a status line or a request line, 7, 6): False for bytes that no message begins with."""
-    if buffer[:1] == b"$":
-        return True
-    line = buffer.split(b"\r\n", 1)[0] + (b"\r\n" if b"\r\n" in buffer else b"")
-    if line.endswith(b"\r\n"):
-        return bool(STATUS_LINE_START.match(line) or REQUEST_LINE.fullmatch(line))
-    if len(line) > 4000:
-        return False
-    return bool(STATUS_LINE_START.match(line) or STATUS_LINE_PREFIX.fullmatch(line) or REQUEST_LINE_PREFIX.fullmatch(line))
+def _set_parameter_uri(node):
+    """Request-URI of the SET_PARAMETER request of an exchange (or of the request itself)."""
+    m = re.search(r"SET_PARAMETER (\S+) RTSP", str(node))
+    return m.group(1) if m else ""
 
 
-def split_stream(buffer, state):
-    """Cuts the bytes of the control connection into RTSP messages and interleaved frames (Section 10.12). Bytes that no message begins with are the payload of a
-    message that has no Content-Length (4.4 rule 2: length zero; 9.2: a payload needs the header): they are handed over behind a marker, as a piece no rule derives."""
-    out = []
-    while buffer:
-        if not starts_message(buffer):
-            out.append(b"\x00body\x00" + buffer)
-            return out, b""
-        if buffer[:1] == b"$":
-            if len(buffer) < 4:
-                break
-            size = 4 + int.from_bytes(buffer[2:4], "big")
-            if len(buffer) < size:
-                break
-            if state["frames"] < RTSP_FRAME_LIMIT:
-                out.append(buffer[:4])
-            state["frames"] += 1
-            buffer = buffer[size:]
+def set_parameter_repeat_ok(x):
+    """10.9: a server MUST allow the same parameter to be set repeatedly to the same value, and a SET_PARAMETER with
+    several parameters is acted upon only if all can be set.  A parameter belongs to the presentation or stream the
+    Request-URI names, so both are checked per Request-URI against earlier exchanges of the session:
+    - a body a 2xx answer accepted earlier for this URI is answered 2xx again;
+    - a request with several parameters, one of which an earlier single-parameter request to the same URI had refused,
+      is not answered 2xx."""
+    lines = _body_lines(x)
+    uri = _set_parameter_uri(x)
+    ok = count_of(x, "reply_ok") > 0
+    accepted, refused = set(), set()
+    for e in _set_parameter_exchanges(x):
+        if _set_parameter_uri(e) != uri:
             continue
-        end = buffer.find(b"\r\n\r\n")
-        if end < 0:
+        ls = _body_lines(e)
+        if count_of(e, "reply_ok"):
+            accepted.add(tuple(ls))
+        elif len(ls) == 1:
+            refused.add(ls[0])
+    if tuple(lines) in accepted and not ok:
+        return False
+    if len(lines) > 1 and ok and any(l in refused for l in lines):
+        return False
+    return True
+
+
+def repeat_body(node):
+    """Body of the earlier SET_PARAMETER to the same Request-URI that was answered 2xx (so it is set again to the same
+    value), else the body of the latest earlier SET_PARAMETER to that URI, with a further parameter so that several
+    parameters are set at once (10.9)."""
+    uri = _set_parameter_uri(node)
+    earlier = [e for e in _set_parameter_exchanges(node) if _set_parameter_uri(e) == uri]
+    for e in reversed(earlier):
+        if count_of(e, "reply_ok"):
+            return "".join(_body_lines(e))
+    for e in reversed(earlier):
+        ls = _body_lines(e)
+        if ls:
+            return "".join(ls[:3]) + "extra_param\r\n"
+    return "first_param: 1\r\nsecond_param: 2\r\n"
+
+
+def has_reply(x):
+    """True once the exchange `x` holds a reply of the server.  While Fandango builds the request the exchange holds none: a
+    check of the reply must not fail then, or the request could never be built."""
+    return any(count_of(x, n[1:-1]) for n in REPLY_NODES)
+
+
+def timestamp_echo_ok(x):
+    """12.38: the server MUST echo the exact Timestamp value of the request (optionally followed by a delay)."""
+    sent = _trees(x, "hdr_timestamp", root=False)
+    if not sent or not has_reply(x):
+        return True
+    value = str(sent[0]).split(":", 1)[1].strip()
+    for g in _trees(x, "rh_timestamp", root=False):
+        got = str(g).split(":", 1)[1].strip()
+        if got == value or got.startswith(value + " "):
+            return True
+    return False
+
+
+def describe_ok(x):
+    """10.2: a 200 response to DESCRIBE carries a description; an SDP one carries the media initialization information
+    (C.1: at least one media section); a description of another type (Accept lists rtsl, mheg) is opaque."""
+    if count_of(x, "code_200") == 0:
+        return True
+    if count_of(x, "rh_ct_sdp"):
+        return count_of(x, "sdp_media") >= 1
+    return count_of(x, "rh_ct_other") + count_of(x, "rh_ct_params") > 0
+
+
+def trees_before(node, name):
+    """Nodes named `name` that come before `node` in the session tree (earlier messages of the session)."""
+    symbol = NonTerminal("<%s>" % name)
+    found, stack = [], [node.get_root()]
+    while stack:
+        n = stack.pop()
+        if n is node:
             break
-        head = buffer[:end + 4]
-        size = len(head)
-        first = head.split(b"\r\n", 1)[0]
-        no_body = re.match(rb"^RTSP/\d+\.\d+ (1\d\d|204|304) ", first)
-        if not no_body:
-            size += clen(head.decode("latin-1"))
-        if len(buffer) < size:
-            break
-        out.append(buffer[:size])
-        buffer = buffer[size:]
-    return out, buffer
-
-
-# Every request is followed by the start of a timer (the reply may stay away, 9.2) and every reply by its cancel. A server answers within a few milliseconds, faster than
-# Fandango sends the start, and a reply that arrives while Fandango expects the start or the cancel is an unexpected message. The party therefore hands what the server sends
-# to Fandango while Fandango can take it: from the timer start on, and from the cancel on.
-GATE = True
-
-
-def is_final(piece):
-    """A reply that answers the request (not an interim 1xx), or the close of the connection."""
-    return piece is None or (piece.startswith(b"RTSP/") and not re.match(rb"RTSP/\d+\.\d+ 1\d\d ", piece))
-
-
-class ClientNetworkParty(NetworkParty):
-    def __init__(self, *args, **kwargs):
-        reset_memory()
-        self.pending = b""
-        self.held = []
-        self.shut = False
-        self.watching = False
-        self.outstanding = set()
-        self.last_cseq = None
-        self.expired = False
-        self.lock = threading.RLock()
-        super().__init__(*args, **kwargs)
-
-    def watch_timers(self):
-        timer = self.io_instance.parties.get("TimerControl")
-        if timer is None or self.watching:
-            return
-        self.watching = True
-        send_timer = timer.send
-
-        def timer_send(message, recipient):
-            send_timer(message, recipient)
-            self.open_gate()
-
-        timer.send = timer_send
-        expire = timer._on_timer_expire
-
-        def on_expire(name):
-            self.expired = True
-            expire(name)
-
-        timer._on_timer_expire = on_expire
-
-    def send(self, message, recipient):
-        raw = bytes(message) if isinstance(message, (bytes, bytearray)) else str(message).encode("latin-1", "replace")
-        parts = raw[:300].split(b"\r\n", 1)[0].decode("latin-1").split(" ")
-        if len(parts) == 3 and parts[2].startswith("RTSP/"):
-            cseq = re.search(rb"\r\nCSeq:[ \t]*(\d+)", raw[:2000])
-            if cseq:
-                self.outstanding.add(cseq.group(1))
-                self.last_cseq = cseq.group(1)
-                self.expired = False
-            if parts[1] != "*":
-                MEMORY["request_url"] = parts[1]
-            if GATE:
-                self.watch_timers()
-                with self.lock:
-                    self.shut = True
-        super().send(message, recipient)
-
-    def mark_late(self, piece):
-        """A final reply to an earlier request that the client has stopped waiting for (its timer expired, or a later request has been sent): the reply is late (9.2)
-        and is handed over behind a marker, as a message of its own that is not the reply of the exchange running now."""
-        if not piece.startswith(b"RTSP/") or re.match(rb"RTSP/\d+\.\d+ 1\d\d ", piece):
-            return piece
-        cseq = re.search(rb"\r\nCSeq:[ \t]*(\d+)", piece[:2000])
-        if not cseq or cseq.group(1) not in self.outstanding:
-            return piece
-        self.outstanding.discard(cseq.group(1))
-        if cseq.group(1) != self.last_cseq or self.expired:
-            return b"\x00late\x00" + piece
-        return piece
-
-    def open_gate(self):
-        with self.lock:
-            self.shut = False
-            held, self.held = self.held, []
-            for piece, sender in held:
-                self.hand_over(piece, sender)
-
-    def hand_over(self, piece, sender):
-        with self.lock:
-            if GATE and self.shut:
-                self.held.append((piece, sender))
-                return
-            if piece is None:
-                super().receive(b"\x00closed\x00", sender)
-            else:
-                if not piece.startswith(b"$"):
-                    # Content-Base and Content-Location belong to the message that carries them (C.1.1): a message without them has none
-                    MEMORY["base"], MEMORY["location"] = message_base(piece)
-                    MEMORY["message_url"] = message_url(piece)
-                super().receive(piece, sender)
-            if GATE and is_final(piece):
-                self.shut = True
-
-    def receive(self, message, sender):
-        with self.lock:
-            if message is None:
-                # The server closed the connection: the grammar sees it as a message of its own
-                if self.pending:
-                    # the start of a message that the close cut off
-                    self.hand_over(self.pending, sender)
-                    self.pending = b""
-                self.hand_over(None, sender)
-                return
-            pieces, self.pending = split_stream(self.pending + bytes(message), MEMORY)
-            for piece in pieces:
-                self.hand_over(self.mark_late(piece), sender)
-
-
-# ============================================================================================
-# Sessions: one connection; the client states of Appendix A.1.
-# ============================================================================================
-# A session opens with OPTIONS (10.1), which may be issued at any time and does not influence the server state
-# A connection may open with any request the Init state allows (OPTIONS first is not required, 9, A.1); the exchange and the state it leads to are the Init rules
-<start> ::= <init_exchange>
-
-# Init: SETUP has not succeeded yet (A.1: Init -SETUP-> Ready, TEARDOWN keeps Init)
-<init_exchange> ::= (<x_options_init> <state_init>
-    | <x_options_init_closed>
-    | <x_options_headers_init> <state_init>
-    | <x_options_headers_init_closed>
-    | <x_describe_init> <state_init>
-    | <x_describe_init_closed>
-    | <x_describe_conditional_init> <state_init>
-    | <x_describe_conditional_init_closed>
-    | <x_describe_unknown_init_ok> <state_init>
-    | <x_describe_unknown_init_redirect> <state_init>
-    | <x_describe_unknown_init_err> <state_init>
-    | <x_describe_unknown_init_closed>
-    | <x_get_parameter_init> <state_init>
-    | <x_get_parameter_init_closed>
-    | <x_blocksize_init> <state_init>
-    | <x_blocksize_init_closed>
-    | <x_set_parameter_init> <state_init>
-    | <x_set_parameter_init_closed>
-    | <x_announce_init> <state_init>
-    | <x_announce_init_closed>
-    | <x_announce_publish_init> <state_init>
-    | <x_announce_publish_init_closed>
-    | <x_extension_init> <state_init>
-    | <x_extension_init_closed>
-    | <x_version_init> <state_init>
-    | <x_version_init_closed>
-    | <x_auth_init> <state_init>
-    | <x_auth_init_closed>
-    | <x_auth_wrong_init> <state_init>
-    | <x_auth_wrong_init_closed>
-    | <x_options_close_init> <state_closing>
-    | <x_options_close_init_closed>
-    | <x_setup_init_ok> <state_ready>
-    | <x_setup_init_redirect> <state_init>
-    | <x_setup_init_err> <state_init>
-    | <x_setup_init_closed>
-    | <x_setup_record_init_ok> <state_ready>
-    | <x_setup_record_init_redirect> <state_init>
-    | <x_setup_record_init_err> <state_init>
-    | <x_setup_record_init_closed>
-    | <x_setup_full_init_ok> <state_ready>
-    | <x_setup_full_init_redirect> <state_init>
-    | <x_setup_full_init_err> <state_init>
-    | <x_setup_full_init_closed>
-    | <x_teardown_init_ok> <state_init>
-    | <x_teardown_init_redirect> <state_init>
-    | <x_teardown_init_err> <state_init>
-    | <x_teardown_init_closed>
-    | <x_play_without_setup_init_ok> <state_playing>
-    | <x_play_without_setup_init_redirect> <state_init>
-    | <x_play_without_setup_init_err> <state_init>
-    | <x_play_without_setup_init_closed>
-    | <x_play_unknown_session_init_ok> <state_init>
-    | <x_play_unknown_session_init_redirect> <state_init>
-    | <x_play_unknown_session_init_err> <state_init>
-    | <x_play_unknown_session_init_closed>
-    | <x_pause_unknown_session_init_ok> <state_init>
-    | <x_pause_unknown_session_init_redirect> <state_init>
-    | <x_pause_unknown_session_init_err> <state_init>
-    | <x_pause_unknown_session_init_closed>
-    | <x_record_unknown_session_init_ok> <state_init>
-    | <x_record_unknown_session_init_redirect> <state_init>
-    | <x_record_unknown_session_init_err> <state_init>
-    | <x_record_unknown_session_init_closed>
-    | <x_teardown_unknown_session_init_ok> <state_init>
-    | <x_teardown_unknown_session_init_redirect> <state_init>
-    | <x_teardown_unknown_session_init_err> <state_init>
-    | <x_teardown_unknown_session_init_closed>
-    | <x_get_parameter_unknown_session_init_ok> <state_init>
-    | <x_get_parameter_unknown_session_init_redirect> <state_init>
-    | <x_get_parameter_unknown_session_init_err> <state_init>
-    | <x_get_parameter_unknown_session_init_closed>
-    | <x_set_parameter_unknown_session_init_ok> <state_init>
-    | <x_set_parameter_unknown_session_init_redirect> <state_init>
-    | <x_set_parameter_unknown_session_init_err> <state_init>
-    | <x_set_parameter_unknown_session_init_closed>
-    | <x_init_options_init_silent> <state_init>
-    | <x_init_options_headers_init_silent> <state_init>
-    | <x_init_describe_init_silent> <state_init>
-    | <x_init_describe_conditional_init_silent> <state_init>
-    | <x_init_describe_unknown_init_silent> <state_init>
-    | <x_init_get_parameter_init_silent> <state_init>
-    | <x_init_blocksize_init_silent> <state_init>
-    | <x_init_set_parameter_init_silent> <state_init>
-    | <x_init_announce_init_silent> <state_init>
-    | <x_init_announce_publish_init_silent> <state_init>
-    | <x_init_extension_init_silent> <state_init>
-    | <x_init_version_init_silent> <state_init>
-    | <x_init_auth_init_silent> <state_init>
-    | <x_init_auth_wrong_init_silent> <state_init>
-    | <x_init_options_close_init_silent> <state_init>
-    | <x_init_setup_silent> <state_init>
-    | <x_init_setup_record_silent> <state_init>
-    | <x_init_setup_full_silent> <state_init>
-    | <x_init_teardown_init_silent> <state_init>
-    | <x_init_play_without_setup_silent> <state_init>
-    | <x_init_play_unknown_session_silent> <state_init>
-    | <x_init_pause_unknown_session_silent> <state_init>
-    | <x_init_record_unknown_session_silent> <state_init>
-    | <x_init_teardown_unknown_session_silent> <state_init>
-    | <x_init_get_parameter_unknown_session_silent> <state_init>
-    | <x_init_set_parameter_unknown_session_silent> <state_init>)
-
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<state_init> ::= (<init_exchange>
-    | <x_frame> <state_init>
-    | <x_server_request> <state_init>
-    | <x_server_redirect> <state_init>
-    | <x_closed>
-    | <x_late_reply> <state_init>
-    | <end_of_session>)
-
-# Ready: SETUP reply received, or PAUSE reply received while playing or recording
-<state_ready> ::= (<x_options_ready> <state_ready>
-    | <x_options_ready_redirect> <state_init>
-    | <x_options_ready_closed>
-    | <x_options_headers_ready> <state_ready>
-    | <x_options_headers_ready_redirect> <state_init>
-    | <x_options_headers_ready_closed>
-    | <x_describe_ready> <state_ready>
-    | <x_describe_ready_redirect> <state_init>
-    | <x_describe_ready_closed>
-    | <x_describe_conditional_ready> <state_ready>
-    | <x_describe_conditional_ready_redirect> <state_init>
-    | <x_describe_conditional_ready_closed>
-    | <x_play_unknown_session_ready_ok> <state_ready>
-    | <x_play_unknown_session_ready_redirect> <state_init>
-    | <x_play_unknown_session_ready_err> <state_ready>
-    | <x_play_unknown_session_ready_closed>
-    | <x_pause_unknown_session_ready_ok> <state_ready>
-    | <x_pause_unknown_session_ready_redirect> <state_init>
-    | <x_pause_unknown_session_ready_err> <state_ready>
-    | <x_pause_unknown_session_ready_closed>
-    | <x_record_unknown_session_ready_ok> <state_ready>
-    | <x_record_unknown_session_ready_redirect> <state_init>
-    | <x_record_unknown_session_ready_err> <state_ready>
-    | <x_record_unknown_session_ready_closed>
-    | <x_teardown_unknown_session_ready_ok> <state_ready>
-    | <x_teardown_unknown_session_ready_redirect> <state_init>
-    | <x_teardown_unknown_session_ready_err> <state_ready>
-    | <x_teardown_unknown_session_ready_closed>
-    | <x_get_parameter_unknown_session_ready_ok> <state_ready>
-    | <x_get_parameter_unknown_session_ready_redirect> <state_init>
-    | <x_get_parameter_unknown_session_ready_err> <state_ready>
-    | <x_get_parameter_unknown_session_ready_closed>
-    | <x_set_parameter_unknown_session_ready_ok> <state_ready>
-    | <x_set_parameter_unknown_session_ready_redirect> <state_init>
-    | <x_set_parameter_unknown_session_ready_err> <state_ready>
-    | <x_set_parameter_unknown_session_ready_closed>
-    | <x_describe_session_ready> <state_ready>
-    | <x_describe_session_ready_redirect> <state_init>
-    | <x_describe_session_ready_closed>
-    | <x_announce_session_ready> <state_ready>
-    | <x_announce_session_ready_redirect> <state_init>
-    | <x_announce_session_ready_closed>
-    | <x_setup_full_session_ready_ok> <state_ready>
-    | <x_setup_full_session_ready_redirect> <state_init>
-    | <x_setup_full_session_ready_err> <state_ready>
-    | <x_setup_full_session_ready_closed>
-    | <x_describe_unknown_ready_ok> <state_ready>
-    | <x_describe_unknown_ready_redirect> <state_init>
-    | <x_describe_unknown_ready_err> <state_ready>
-    | <x_describe_unknown_ready_closed>
-    | <x_get_parameter_ready> <state_ready>
-    | <x_get_parameter_ready_redirect> <state_init>
-    | <x_get_parameter_ready_closed>
-    | <x_blocksize_ready> <state_ready>
-    | <x_blocksize_ready_redirect> <state_init>
-    | <x_blocksize_ready_closed>
-    | <x_blocksize_session_ready> <state_ready>
-    | <x_blocksize_session_ready_redirect> <state_init>
-    | <x_blocksize_session_ready_closed>
-    | <x_set_parameter_ready> <state_ready>
-    | <x_set_parameter_ready_redirect> <state_init>
-    | <x_set_parameter_ready_closed>
-    | <x_announce_ready> <state_ready>
-    | <x_announce_ready_redirect> <state_init>
-    | <x_announce_ready_closed>
-    | <x_announce_publish_ready> <state_ready>
-    | <x_announce_publish_ready_redirect> <state_init>
-    | <x_announce_publish_ready_closed>
-    | <x_extension_ready> <state_ready>
-    | <x_extension_ready_redirect> <state_init>
-    | <x_extension_ready_closed>
-    | <x_version_ready> <state_ready>
-    | <x_version_ready_redirect> <state_init>
-    | <x_version_ready_closed>
-    | <x_auth_ready> <state_ready>
-    | <x_auth_ready_redirect> <state_init>
-    | <x_auth_ready_closed>
-    | <x_auth_wrong_ready> <state_ready>
-    | <x_auth_wrong_ready_redirect> <state_init>
-    | <x_auth_wrong_ready_closed>
-    | <x_options_close_ready> <state_closing>
-    | <x_options_close_ready_closed>
-    | <x_play_ready_ok> <state_playing>
-    | <x_play_ready_redirect> <state_init>
-    | <x_play_ready_err> <state_ready>
-    | <x_play_ready_closed>
-    | <x_record_ready_ok> <state_recording>
-    | <x_record_ready_redirect> <state_init>
-    | <x_record_ready_err> <state_ready>
-    | <x_record_ready_closed>
-    | <x_setup_ready_ok> <state_ready>
-    | <x_setup_ready_redirect> <state_init>
-    | <x_setup_ready_err> <state_ready>
-    | <x_setup_ready_closed>
-    | <x_setup_record_ready_ok> <state_ready>
-    | <x_setup_record_ready_redirect> <state_init>
-    | <x_setup_record_ready_err> <state_ready>
-    | <x_setup_record_ready_closed>
-    | <x_setup_second_ready_ok> <state_ready>
-    | <x_setup_second_ready_redirect> <state_init>
-    | <x_setup_second_ready_err> <state_ready>
-    | <x_setup_second_ready_closed>
-    | <x_setup_second_narrow_ready_ok> <state_ready>
-    | <x_setup_second_narrow_ready_redirect> <state_init>
-    | <x_setup_second_narrow_ready_err> <state_ready>
-    | <x_setup_second_narrow_ready_closed>
-    | <x_teardown_ready_ok> <state_init>
-    | <x_teardown_ready_redirect> <state_init>
-    | <x_teardown_ready_err> <state_ready>
-    | <x_teardown_ready_closed>
-    | <x_pause_ready> <state_ready>
-    | <x_pause_ready_redirect> <state_init>
-    | <x_pause_ready_closed>
-    | <x_teardown_stream_ready> <state_ready>
-    | <x_teardown_stream_ready_redirect> <state_init>
-    | <x_teardown_stream_ready_closed>
-    | <x_ready_options_ready_silent> <state_ready>
-    | <x_ready_options_headers_ready_silent> <state_ready>
-    | <x_ready_describe_ready_silent> <state_ready>
-    | <x_ready_describe_conditional_ready_silent> <state_ready>
-    | <x_ready_play_unknown_session_ready_silent> <state_ready>
-    | <x_ready_pause_unknown_session_ready_silent> <state_ready>
-    | <x_ready_record_unknown_session_ready_silent> <state_ready>
-    | <x_ready_teardown_unknown_session_ready_silent> <state_ready>
-    | <x_ready_get_parameter_unknown_session_ready_silent> <state_ready>
-    | <x_ready_set_parameter_unknown_session_ready_silent> <state_ready>
-    | <x_ready_describe_session_ready_silent> <state_ready>
-    | <x_ready_announce_session_ready_silent> <state_ready>
-    | <x_ready_setup_full_session_ready_silent> <state_ready>
-    | <x_ready_describe_unknown_ready_silent> <state_ready>
-    | <x_ready_get_parameter_ready_silent> <state_ready>
-    | <x_ready_blocksize_ready_silent> <state_ready>
-    | <x_ready_blocksize_session_ready_silent> <state_ready>
-    | <x_ready_set_parameter_ready_silent> <state_ready>
-    | <x_ready_announce_ready_silent> <state_ready>
-    | <x_ready_announce_publish_ready_silent> <state_ready>
-    | <x_ready_extension_ready_silent> <state_ready>
-    | <x_ready_version_ready_silent> <state_ready>
-    | <x_ready_auth_ready_silent> <state_ready>
-    | <x_ready_auth_wrong_ready_silent> <state_ready>
-    | <x_ready_options_close_ready_silent> <state_ready>
-    | <x_ready_play_silent> <state_ready>
-    | <x_ready_record_silent> <state_ready>
-    | <x_ready_setup_again_silent> <state_ready>
-    | <x_ready_setup_record_again_silent> <state_ready>
-    | <x_ready_setup_second_session_silent> <state_ready>
-    | <x_ready_setup_second_narrow_silent> <state_ready>
-    | <x_ready_teardown_silent> <state_ready>
-    | <x_ready_pause_ready_silent> <state_ready>
-    | <x_ready_teardown_stream_ready_silent> <state_ready>
-    | <x_frame> <state_ready>
-    | <x_server_request> <state_ready>
-    | <x_server_redirect> <state_init>
-    | <x_closed>
-    | <x_late_reply> <state_ready>
-    | <end_of_session>)
-
-# Playing: PLAY reply received
-<state_playing> ::= (<x_options_playing> <state_playing>
-    | <x_options_playing_redirect> <state_init>
-    | <x_options_playing_closed>
-    | <x_options_headers_playing> <state_playing>
-    | <x_options_headers_playing_redirect> <state_init>
-    | <x_options_headers_playing_closed>
-    | <x_describe_playing> <state_playing>
-    | <x_describe_playing_redirect> <state_init>
-    | <x_describe_playing_closed>
-    | <x_describe_conditional_playing> <state_playing>
-    | <x_describe_conditional_playing_redirect> <state_init>
-    | <x_describe_conditional_playing_closed>
-    | <x_play_unknown_session_playing_ok> <state_playing>
-    | <x_play_unknown_session_playing_redirect> <state_init>
-    | <x_play_unknown_session_playing_err> <state_playing>
-    | <x_play_unknown_session_playing_closed>
-    | <x_pause_unknown_session_playing_ok> <state_playing>
-    | <x_pause_unknown_session_playing_redirect> <state_init>
-    | <x_pause_unknown_session_playing_err> <state_playing>
-    | <x_pause_unknown_session_playing_closed>
-    | <x_record_unknown_session_playing_ok> <state_playing>
-    | <x_record_unknown_session_playing_redirect> <state_init>
-    | <x_record_unknown_session_playing_err> <state_playing>
-    | <x_record_unknown_session_playing_closed>
-    | <x_teardown_unknown_session_playing_ok> <state_playing>
-    | <x_teardown_unknown_session_playing_redirect> <state_init>
-    | <x_teardown_unknown_session_playing_err> <state_playing>
-    | <x_teardown_unknown_session_playing_closed>
-    | <x_get_parameter_unknown_session_playing_ok> <state_playing>
-    | <x_get_parameter_unknown_session_playing_redirect> <state_init>
-    | <x_get_parameter_unknown_session_playing_err> <state_playing>
-    | <x_get_parameter_unknown_session_playing_closed>
-    | <x_set_parameter_unknown_session_playing_ok> <state_playing>
-    | <x_set_parameter_unknown_session_playing_redirect> <state_init>
-    | <x_set_parameter_unknown_session_playing_err> <state_playing>
-    | <x_set_parameter_unknown_session_playing_closed>
-    | <x_describe_session_playing> <state_playing>
-    | <x_describe_session_playing_redirect> <state_init>
-    | <x_describe_session_playing_closed>
-    | <x_announce_session_playing> <state_playing>
-    | <x_announce_session_playing_redirect> <state_init>
-    | <x_announce_session_playing_closed>
-    | <x_setup_full_session_playing_ok> <state_playing>
-    | <x_setup_full_session_playing_redirect> <state_init>
-    | <x_setup_full_session_playing_err> <state_playing>
-    | <x_setup_full_session_playing_closed>
-    | <x_describe_unknown_playing_ok> <state_playing>
-    | <x_describe_unknown_playing_redirect> <state_init>
-    | <x_describe_unknown_playing_err> <state_playing>
-    | <x_describe_unknown_playing_closed>
-    | <x_get_parameter_playing> <state_playing>
-    | <x_get_parameter_playing_redirect> <state_init>
-    | <x_get_parameter_playing_closed>
-    | <x_blocksize_playing> <state_playing>
-    | <x_blocksize_playing_redirect> <state_init>
-    | <x_blocksize_playing_closed>
-    | <x_blocksize_session_playing> <state_playing>
-    | <x_blocksize_session_playing_redirect> <state_init>
-    | <x_blocksize_session_playing_closed>
-    | <x_set_parameter_playing> <state_playing>
-    | <x_set_parameter_playing_redirect> <state_init>
-    | <x_set_parameter_playing_closed>
-    | <x_announce_playing> <state_playing>
-    | <x_announce_playing_redirect> <state_init>
-    | <x_announce_playing_closed>
-    | <x_announce_publish_playing> <state_playing>
-    | <x_announce_publish_playing_redirect> <state_init>
-    | <x_announce_publish_playing_closed>
-    | <x_extension_playing> <state_playing>
-    | <x_extension_playing_redirect> <state_init>
-    | <x_extension_playing_closed>
-    | <x_version_playing> <state_playing>
-    | <x_version_playing_redirect> <state_init>
-    | <x_version_playing_closed>
-    | <x_auth_playing> <state_playing>
-    | <x_auth_playing_redirect> <state_init>
-    | <x_auth_playing_closed>
-    | <x_auth_wrong_playing> <state_playing>
-    | <x_auth_wrong_playing_redirect> <state_init>
-    | <x_auth_wrong_playing_closed>
-    | <x_options_close_playing> <state_closing>
-    | <x_options_close_playing_closed>
-    | <x_pause_playing_ok> <state_ready>
-    | <x_pause_playing_redirect> <state_init>
-    | <x_pause_playing_err> <state_playing>
-    | <x_pause_playing_closed>
-    | <x_play_playing_ok> <state_playing>
-    | <x_play_playing_redirect> <state_init>
-    | <x_play_playing_err> <state_playing>
-    | <x_play_playing_closed>
-    | <x_setup_playing_ok> <state_playing>
-    | <x_setup_playing_redirect> <state_init>
-    | <x_setup_playing_err> <state_playing>
-    | <x_setup_playing_closed>
-    | <x_setup_narrow_playing_ok> <state_playing>
-    | <x_setup_narrow_playing_redirect> <state_init>
-    | <x_setup_narrow_playing_err> <state_playing>
-    | <x_setup_narrow_playing_closed>
-    | <x_teardown_playing_ok> <state_init>
-    | <x_teardown_playing_redirect> <state_init>
-    | <x_teardown_playing_err> <state_playing>
-    | <x_teardown_playing_closed>
-    | <x_record_playing> <state_playing>
-    | <x_record_playing_redirect> <state_init>
-    | <x_record_playing_closed>
-    | <x_teardown_stream_playing> <state_playing>
-    | <x_teardown_stream_playing_redirect> <state_init>
-    | <x_teardown_stream_playing_closed>
-    | <x_playing_options_playing_silent> <state_playing>
-    | <x_playing_options_headers_playing_silent> <state_playing>
-    | <x_playing_describe_playing_silent> <state_playing>
-    | <x_playing_describe_conditional_playing_silent> <state_playing>
-    | <x_playing_play_unknown_session_playing_silent> <state_playing>
-    | <x_playing_pause_unknown_session_playing_silent> <state_playing>
-    | <x_playing_record_unknown_session_playing_silent> <state_playing>
-    | <x_playing_teardown_unknown_session_playing_silent> <state_playing>
-    | <x_playing_get_parameter_unknown_session_playing_silent> <state_playing>
-    | <x_playing_set_parameter_unknown_session_playing_silent> <state_playing>
-    | <x_playing_describe_session_playing_silent> <state_playing>
-    | <x_playing_announce_session_playing_silent> <state_playing>
-    | <x_playing_setup_full_session_playing_silent> <state_playing>
-    | <x_playing_describe_unknown_playing_silent> <state_playing>
-    | <x_playing_get_parameter_playing_silent> <state_playing>
-    | <x_playing_blocksize_playing_silent> <state_playing>
-    | <x_playing_blocksize_session_playing_silent> <state_playing>
-    | <x_playing_set_parameter_playing_silent> <state_playing>
-    | <x_playing_announce_playing_silent> <state_playing>
-    | <x_playing_announce_publish_playing_silent> <state_playing>
-    | <x_playing_extension_playing_silent> <state_playing>
-    | <x_playing_version_playing_silent> <state_playing>
-    | <x_playing_auth_playing_silent> <state_playing>
-    | <x_playing_auth_wrong_playing_silent> <state_playing>
-    | <x_playing_options_close_playing_silent> <state_playing>
-    | <x_playing_pause_silent> <state_playing>
-    | <x_playing_play_playing_silent> <state_playing>
-    | <x_playing_setup_change_playing_silent> <state_playing>
-    | <x_playing_setup_change_narrow_playing_silent> <state_playing>
-    | <x_playing_teardown_playing_silent> <state_playing>
-    | <x_playing_record_playing_silent> <state_playing>
-    | <x_playing_teardown_stream_playing_silent> <state_playing>
-    | <x_frame> <state_playing>
-    | <x_frame_up> <state_playing>
-    | <x_play_queued_start> <play_queued_outcome>
-    | <x_server_request> <state_playing>
-    | <x_server_redirect> <state_init>
-    | <x_closed>
-    | <x_late_reply> <state_playing>
-    | <end_of_session>)
-
-# Recording: RECORD reply received
-<state_recording> ::= (<x_options_recording> <state_recording>
-    | <x_options_recording_redirect> <state_init>
-    | <x_options_recording_closed>
-    | <x_options_headers_recording> <state_recording>
-    | <x_options_headers_recording_redirect> <state_init>
-    | <x_options_headers_recording_closed>
-    | <x_describe_recording> <state_recording>
-    | <x_describe_recording_redirect> <state_init>
-    | <x_describe_recording_closed>
-    | <x_describe_conditional_recording> <state_recording>
-    | <x_describe_conditional_recording_redirect> <state_init>
-    | <x_describe_conditional_recording_closed>
-    | <x_play_unknown_session_recording_ok> <state_recording>
-    | <x_play_unknown_session_recording_redirect> <state_init>
-    | <x_play_unknown_session_recording_err> <state_recording>
-    | <x_play_unknown_session_recording_closed>
-    | <x_pause_unknown_session_recording_ok> <state_recording>
-    | <x_pause_unknown_session_recording_redirect> <state_init>
-    | <x_pause_unknown_session_recording_err> <state_recording>
-    | <x_pause_unknown_session_recording_closed>
-    | <x_record_unknown_session_recording_ok> <state_recording>
-    | <x_record_unknown_session_recording_redirect> <state_init>
-    | <x_record_unknown_session_recording_err> <state_recording>
-    | <x_record_unknown_session_recording_closed>
-    | <x_teardown_unknown_session_recording_ok> <state_recording>
-    | <x_teardown_unknown_session_recording_redirect> <state_init>
-    | <x_teardown_unknown_session_recording_err> <state_recording>
-    | <x_teardown_unknown_session_recording_closed>
-    | <x_get_parameter_unknown_session_recording_ok> <state_recording>
-    | <x_get_parameter_unknown_session_recording_redirect> <state_init>
-    | <x_get_parameter_unknown_session_recording_err> <state_recording>
-    | <x_get_parameter_unknown_session_recording_closed>
-    | <x_set_parameter_unknown_session_recording_ok> <state_recording>
-    | <x_set_parameter_unknown_session_recording_redirect> <state_init>
-    | <x_set_parameter_unknown_session_recording_err> <state_recording>
-    | <x_set_parameter_unknown_session_recording_closed>
-    | <x_describe_session_recording> <state_recording>
-    | <x_describe_session_recording_redirect> <state_init>
-    | <x_describe_session_recording_closed>
-    | <x_announce_session_recording> <state_recording>
-    | <x_announce_session_recording_redirect> <state_init>
-    | <x_announce_session_recording_closed>
-    | <x_setup_full_session_recording_ok> <state_recording>
-    | <x_setup_full_session_recording_redirect> <state_init>
-    | <x_setup_full_session_recording_err> <state_recording>
-    | <x_setup_full_session_recording_closed>
-    | <x_describe_unknown_recording_ok> <state_recording>
-    | <x_describe_unknown_recording_redirect> <state_init>
-    | <x_describe_unknown_recording_err> <state_recording>
-    | <x_describe_unknown_recording_closed>
-    | <x_get_parameter_recording> <state_recording>
-    | <x_get_parameter_recording_redirect> <state_init>
-    | <x_get_parameter_recording_closed>
-    | <x_blocksize_recording> <state_recording>
-    | <x_blocksize_recording_redirect> <state_init>
-    | <x_blocksize_recording_closed>
-    | <x_blocksize_session_recording> <state_recording>
-    | <x_blocksize_session_recording_redirect> <state_init>
-    | <x_blocksize_session_recording_closed>
-    | <x_set_parameter_recording> <state_recording>
-    | <x_set_parameter_recording_redirect> <state_init>
-    | <x_set_parameter_recording_closed>
-    | <x_announce_recording> <state_recording>
-    | <x_announce_recording_redirect> <state_init>
-    | <x_announce_recording_closed>
-    | <x_announce_publish_recording> <state_recording>
-    | <x_announce_publish_recording_redirect> <state_init>
-    | <x_announce_publish_recording_closed>
-    | <x_extension_recording> <state_recording>
-    | <x_extension_recording_redirect> <state_init>
-    | <x_extension_recording_closed>
-    | <x_version_recording> <state_recording>
-    | <x_version_recording_redirect> <state_init>
-    | <x_version_recording_closed>
-    | <x_auth_recording> <state_recording>
-    | <x_auth_recording_redirect> <state_init>
-    | <x_auth_recording_closed>
-    | <x_auth_wrong_recording> <state_recording>
-    | <x_auth_wrong_recording_redirect> <state_init>
-    | <x_auth_wrong_recording_closed>
-    | <x_options_close_recording> <state_closing>
-    | <x_options_close_recording_closed>
-    | <x_pause_recording_ok> <state_ready>
-    | <x_pause_recording_redirect> <state_init>
-    | <x_pause_recording_err> <state_recording>
-    | <x_pause_recording_closed>
-    | <x_record_recording_ok> <state_recording>
-    | <x_record_recording_redirect> <state_init>
-    | <x_record_recording_err> <state_recording>
-    | <x_record_recording_closed>
-    | <x_setup_recording_ok> <state_recording>
-    | <x_setup_recording_redirect> <state_init>
-    | <x_setup_recording_err> <state_recording>
-    | <x_setup_recording_closed>
-    | <x_setup_narrow_recording_ok> <state_recording>
-    | <x_setup_narrow_recording_redirect> <state_init>
-    | <x_setup_narrow_recording_err> <state_recording>
-    | <x_setup_narrow_recording_closed>
-    | <x_teardown_recording_ok> <state_init>
-    | <x_teardown_recording_redirect> <state_init>
-    | <x_teardown_recording_err> <state_recording>
-    | <x_teardown_recording_closed>
-    | <x_play_recording> <state_recording>
-    | <x_play_recording_redirect> <state_init>
-    | <x_play_recording_closed>
-    | <x_teardown_stream_recording> <state_recording>
-    | <x_teardown_stream_recording_redirect> <state_init>
-    | <x_teardown_stream_recording_closed>
-    | <x_recording_options_recording_silent> <state_recording>
-    | <x_recording_options_headers_recording_silent> <state_recording>
-    | <x_recording_describe_recording_silent> <state_recording>
-    | <x_recording_describe_conditional_recording_silent> <state_recording>
-    | <x_recording_play_unknown_session_recording_silent> <state_recording>
-    | <x_recording_pause_unknown_session_recording_silent> <state_recording>
-    | <x_recording_record_unknown_session_recording_silent> <state_recording>
-    | <x_recording_teardown_unknown_session_recording_silent> <state_recording>
-    | <x_recording_get_parameter_unknown_session_recording_silent> <state_recording>
-    | <x_recording_set_parameter_unknown_session_recording_silent> <state_recording>
-    | <x_recording_describe_session_recording_silent> <state_recording>
-    | <x_recording_announce_session_recording_silent> <state_recording>
-    | <x_recording_setup_full_session_recording_silent> <state_recording>
-    | <x_recording_describe_unknown_recording_silent> <state_recording>
-    | <x_recording_get_parameter_recording_silent> <state_recording>
-    | <x_recording_blocksize_recording_silent> <state_recording>
-    | <x_recording_blocksize_session_recording_silent> <state_recording>
-    | <x_recording_set_parameter_recording_silent> <state_recording>
-    | <x_recording_announce_recording_silent> <state_recording>
-    | <x_recording_announce_publish_recording_silent> <state_recording>
-    | <x_recording_extension_recording_silent> <state_recording>
-    | <x_recording_version_recording_silent> <state_recording>
-    | <x_recording_auth_recording_silent> <state_recording>
-    | <x_recording_auth_wrong_recording_silent> <state_recording>
-    | <x_recording_options_close_recording_silent> <state_recording>
-    | <x_recording_pause_recording_silent> <state_recording>
-    | <x_recording_record_recording_silent> <state_recording>
-    | <x_recording_setup_change_recording_silent> <state_recording>
-    | <x_recording_setup_change_narrow_recording_silent> <state_recording>
-    | <x_recording_teardown_recording_silent> <state_recording>
-    | <x_recording_play_recording_silent> <state_recording>
-    | <x_recording_teardown_stream_recording_silent> <state_recording>
-    | <x_frame> <state_recording>
-    | <x_frame_up> <state_recording>
-    | <x_server_request> <state_recording>
-    | <x_server_redirect> <state_init>
-    | <x_closed>
-    | <x_late_reply> <state_recording>
-    | <end_of_session>)
-
-# Messages the server sends on its own initiative, accepted between two exchanges in every state
-<x_frame> ::= <Server:interleaved_frame>
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<x_frame_up> ::= <Client:interleaved_frame_sent>
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<x_closed> ::= <Server:server_closed>
-# A reply that arrives after the client's timer expired (9.2), marked by the party: accepted between two exchanges and inside an exchange before its reply
-<x_late_reply> ::= <Server:server_late_reply>
-
-# Timers (Fandango's built-in parties): one per reply the server may leave unsent; the timeout is the longest the client waits
-#   1: the reply to a PLAY the server queues behind the running PLAY (10.5)
-#   2: the close of the connection after a request with Connection: close (RFC 9112 9.6 is HTTP's; RTSP 12.10 only refers to it), which a server may leave out
-#   3: the reply to any request (9.2: requests are acknowledged, and the sender may resend after a timeout when there is none)
-<timer_start_1> ::= 'start: ' <timer_id_1> ' (' <timer_timeout_1> ')\n'
-# Fandango timers (built-in TimerControl/TimerEvent parties)
-<timer_cancel_1> ::= 'cancel: ' <timer_id_1> '\n'
-# Fandango timers (built-in TimerControl/TimerEvent parties)
-<timer_expired_1> ::= 'expired: ' <timer_id> '\n'
-# Fandango timers (built-in TimerControl/TimerEvent parties)
-<timer_id_1> ::= <timer_id> := '1'
-# Fandango timers (built-in TimerControl/TimerEvent parties)
-<timer_timeout_1> ::= <timer_timeout> := reply_wait(RTSP_WAIT)
-where forall <m> in <timer_expired_1>: <m>.<timer_id> == '1'
-# Fandango timers (built-in TimerControl/TimerEvent parties)
-<timer_start_2> ::= 'start: ' <timer_id_2> ' (' <timer_timeout_2> ')\n'
-# Fandango timers (built-in TimerControl/TimerEvent parties)
-<timer_cancel_2> ::= 'cancel: ' <timer_id_2> '\n'
-# Fandango timers (built-in TimerControl/TimerEvent parties)
-<timer_expired_2> ::= 'expired: ' <timer_id> '\n'
-# Fandango timers (built-in TimerControl/TimerEvent parties)
-<timer_id_2> ::= <timer_id> := '2'
-# Fandango timers (built-in TimerControl/TimerEvent parties)
-<timer_timeout_2> ::= <timer_timeout> := reply_wait(RTSP_CLOSE_WAIT)
-where forall <m> in <timer_expired_2>: <m>.<timer_id> == '2'
-# Fandango timers (built-in TimerControl/TimerEvent parties)
-<timer_start_3> ::= 'start: ' <timer_id_3> ' (' <timer_timeout_3> ')\n'
-# Fandango timers (built-in TimerControl/TimerEvent parties)
-<timer_cancel_3> ::= 'cancel: ' <timer_id_3> '\n'
-# Fandango timers (built-in TimerControl/TimerEvent parties)
-<timer_expired_3> ::= 'expired: ' <timer_id> '\n'
-# Fandango timers (built-in TimerControl/TimerEvent parties)
-<timer_id_3> ::= <timer_id> := '3'
-# Fandango timers (built-in TimerControl/TimerEvent parties)
-<timer_timeout_3> ::= <timer_timeout> := reply_wait(RTSP_REPLY_WAIT)
-where forall <m> in <timer_expired_3>: <m>.<timer_id> == '3'
-# The server closes the connection after a reply to a request with Connection: close
-<state_closing> ::= (<x_frame> <state_closing> | <TimerControl:timer_start_2> <x_frame>* (<x_closed> <TimerControl:timer_cancel_2> | <TimerEvent:timer_expired_2>))
-# TODO: RFC 2326 9 - one connection per transaction (nearest <end_of_session>): the next transaction of the same RTSP session runs on a new connection that carries the Session identifier over;
-#   a session of the test setup is one connection, so a second connection after the first one closed cannot be held. Connectionless operation is the TODO at <rtsp_scheme>.
-<end_of_session> ::= ''
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<server_closed> ::= '\x00closed\x00'
-
-# Exchanges: a request and the reply class that selects the next state (A.1: 2xx next state, 3xx Init, 4xx no change)
-<x_options_init> ::= <Client:req_options_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_init_closed> ::= <Client:req_options_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_headers_init> ::= <Client:req_options_headers_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_headers_init_closed> ::= <Client:req_options_headers_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_init> ::= <Client:req_describe_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_init_closed> ::= <Client:req_describe_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_conditional_init> ::= <Client:req_describe_conditional_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_conditional_init_closed> ::= <Client:req_describe_conditional_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_init_ok> ::= <Client:req_describe_unknown_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_init_redirect> ::= <Client:req_describe_unknown_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_init_err> ::= <Client:req_describe_unknown_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_init_closed> ::= <Client:req_describe_unknown_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_init> ::= <Client:req_get_parameter_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_init_closed> ::= <Client:req_get_parameter_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_init> ::= <Client:req_blocksize_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_init_closed> ::= <Client:req_blocksize_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_init> ::= <Client:req_set_parameter_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_init_closed> ::= <Client:req_set_parameter_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_init> ::= <Client:req_announce_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_init_closed> ::= <Client:req_announce_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_publish_init> ::= <Client:req_announce_publish_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_publish_init_closed> ::= <Client:req_announce_publish_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_extension_init> ::= <Client:req_extension_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_extension_init_closed> ::= <Client:req_extension_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_version_init> ::= <Client:req_version_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_version_init_closed> ::= <Client:req_version_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_init> ::= <Client:req_auth_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_init_closed> ::= <Client:req_auth_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_wrong_init> ::= <Client:req_auth_wrong_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_wrong_init_closed> ::= <Client:req_auth_wrong_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_close_init> ::= <Client:req_options_close_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_close_init_closed> ::= <Client:req_options_close_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_ready> ::= <Client:req_options_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_ready_redirect> ::= <Client:req_options_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_ready_closed> ::= <Client:req_options_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_headers_ready> ::= <Client:req_options_headers_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_headers_ready_redirect> ::= <Client:req_options_headers_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_headers_ready_closed> ::= <Client:req_options_headers_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_ready> ::= <Client:req_describe_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_ready_redirect> ::= <Client:req_describe_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_ready_closed> ::= <Client:req_describe_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_conditional_ready> ::= <Client:req_describe_conditional_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_conditional_ready_redirect> ::= <Client:req_describe_conditional_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_conditional_ready_closed> ::= <Client:req_describe_conditional_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_ready_ok> ::= <Client:req_play_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_ready_redirect> ::= <Client:req_play_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_ready_err> ::= <Client:req_play_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_ready_closed> ::= <Client:req_play_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_ready_ok> ::= <Client:req_pause_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_ready_redirect> ::= <Client:req_pause_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_ready_err> ::= <Client:req_pause_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_ready_closed> ::= <Client:req_pause_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_ready_ok> ::= <Client:req_record_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_ready_redirect> ::= <Client:req_record_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_ready_err> ::= <Client:req_record_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_ready_closed> ::= <Client:req_record_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_ready_ok> ::= <Client:req_teardown_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_ready_redirect> ::= <Client:req_teardown_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_ready_err> ::= <Client:req_teardown_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_ready_closed> ::= <Client:req_teardown_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_ready_ok> ::= <Client:req_get_parameter_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_ready_redirect> ::= <Client:req_get_parameter_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_ready_err> ::= <Client:req_get_parameter_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_ready_closed> ::= <Client:req_get_parameter_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_ready_ok> ::= <Client:req_set_parameter_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_ready_redirect> ::= <Client:req_set_parameter_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_ready_err> ::= <Client:req_set_parameter_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_ready_closed> ::= <Client:req_set_parameter_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_session_ready> ::= <Client:req_describe_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_session_ready_redirect> ::= <Client:req_describe_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_session_ready_closed> ::= <Client:req_describe_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_session_ready> ::= <Client:req_announce_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_session_ready_redirect> ::= <Client:req_announce_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_session_ready_closed> ::= <Client:req_announce_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_session_ready_ok> ::= <Client:req_setup_full_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_session_ready_redirect> ::= <Client:req_setup_full_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_session_ready_err> ::= <Client:req_setup_full_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_session_ready_closed> ::= <Client:req_setup_full_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_ready_ok> ::= <Client:req_describe_unknown_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_ready_redirect> ::= <Client:req_describe_unknown_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_ready_err> ::= <Client:req_describe_unknown_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_ready_closed> ::= <Client:req_describe_unknown_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_ready> ::= <Client:req_get_parameter_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_ready_redirect> ::= <Client:req_get_parameter_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_ready_closed> ::= <Client:req_get_parameter_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_ready> ::= <Client:req_blocksize_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_ready_redirect> ::= <Client:req_blocksize_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_ready_closed> ::= <Client:req_blocksize_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_session_ready> ::= <Client:req_blocksize_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_session_ready_redirect> ::= <Client:req_blocksize_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_session_ready_closed> ::= <Client:req_blocksize_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_ready> ::= <Client:req_set_parameter_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_ready_redirect> ::= <Client:req_set_parameter_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_ready_closed> ::= <Client:req_set_parameter_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_ready> ::= <Client:req_announce_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_ready_redirect> ::= <Client:req_announce_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_ready_closed> ::= <Client:req_announce_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_publish_ready> ::= <Client:req_announce_publish_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_publish_ready_redirect> ::= <Client:req_announce_publish_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_publish_ready_closed> ::= <Client:req_announce_publish_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_extension_ready> ::= <Client:req_extension_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_extension_ready_redirect> ::= <Client:req_extension_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_extension_ready_closed> ::= <Client:req_extension_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_version_ready> ::= <Client:req_version_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_version_ready_redirect> ::= <Client:req_version_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_version_ready_closed> ::= <Client:req_version_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_ready> ::= <Client:req_auth_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_ready_redirect> ::= <Client:req_auth_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_ready_closed> ::= <Client:req_auth_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_wrong_ready> ::= <Client:req_auth_wrong_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_wrong_ready_redirect> ::= <Client:req_auth_wrong_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_wrong_ready_closed> ::= <Client:req_auth_wrong_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_close_ready> ::= <Client:req_options_close_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_close_ready_closed> ::= <Client:req_options_close_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_playing> ::= <Client:req_options_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_playing_redirect> ::= <Client:req_options_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_playing_closed> ::= <Client:req_options_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_headers_playing> ::= <Client:req_options_headers_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_headers_playing_redirect> ::= <Client:req_options_headers_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_headers_playing_closed> ::= <Client:req_options_headers_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_playing> ::= <Client:req_describe_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_playing_redirect> ::= <Client:req_describe_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_playing_closed> ::= <Client:req_describe_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_conditional_playing> ::= <Client:req_describe_conditional_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_conditional_playing_redirect> ::= <Client:req_describe_conditional_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_conditional_playing_closed> ::= <Client:req_describe_conditional_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_playing_ok> ::= <Client:req_play_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_playing_redirect> ::= <Client:req_play_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_playing_err> ::= <Client:req_play_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_playing_closed> ::= <Client:req_play_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_playing_ok> ::= <Client:req_pause_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_playing_redirect> ::= <Client:req_pause_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_playing_err> ::= <Client:req_pause_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_playing_closed> ::= <Client:req_pause_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_playing_ok> ::= <Client:req_record_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_playing_redirect> ::= <Client:req_record_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_playing_err> ::= <Client:req_record_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_playing_closed> ::= <Client:req_record_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_playing_ok> ::= <Client:req_teardown_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_playing_redirect> ::= <Client:req_teardown_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_playing_err> ::= <Client:req_teardown_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_playing_closed> ::= <Client:req_teardown_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_playing_ok> ::= <Client:req_get_parameter_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_playing_redirect> ::= <Client:req_get_parameter_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_playing_err> ::= <Client:req_get_parameter_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_playing_closed> ::= <Client:req_get_parameter_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_playing_ok> ::= <Client:req_set_parameter_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_playing_redirect> ::= <Client:req_set_parameter_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_playing_err> ::= <Client:req_set_parameter_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_playing_closed> ::= <Client:req_set_parameter_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_session_playing> ::= <Client:req_describe_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_session_playing_redirect> ::= <Client:req_describe_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_session_playing_closed> ::= <Client:req_describe_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_session_playing> ::= <Client:req_announce_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_session_playing_redirect> ::= <Client:req_announce_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_session_playing_closed> ::= <Client:req_announce_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_session_playing_ok> ::= <Client:req_setup_full_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_session_playing_redirect> ::= <Client:req_setup_full_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_session_playing_err> ::= <Client:req_setup_full_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_session_playing_closed> ::= <Client:req_setup_full_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_playing_ok> ::= <Client:req_describe_unknown_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_playing_redirect> ::= <Client:req_describe_unknown_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_playing_err> ::= <Client:req_describe_unknown_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_playing_closed> ::= <Client:req_describe_unknown_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_playing> ::= <Client:req_get_parameter_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_playing_redirect> ::= <Client:req_get_parameter_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_playing_closed> ::= <Client:req_get_parameter_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_playing> ::= <Client:req_blocksize_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_playing_redirect> ::= <Client:req_blocksize_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_playing_closed> ::= <Client:req_blocksize_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_session_playing> ::= <Client:req_blocksize_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_session_playing_redirect> ::= <Client:req_blocksize_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_session_playing_closed> ::= <Client:req_blocksize_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_playing> ::= <Client:req_set_parameter_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_playing_redirect> ::= <Client:req_set_parameter_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_playing_closed> ::= <Client:req_set_parameter_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_playing> ::= <Client:req_announce_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_playing_redirect> ::= <Client:req_announce_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_playing_closed> ::= <Client:req_announce_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_publish_playing> ::= <Client:req_announce_publish_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_publish_playing_redirect> ::= <Client:req_announce_publish_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_publish_playing_closed> ::= <Client:req_announce_publish_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_extension_playing> ::= <Client:req_extension_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_extension_playing_redirect> ::= <Client:req_extension_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_extension_playing_closed> ::= <Client:req_extension_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_version_playing> ::= <Client:req_version_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_version_playing_redirect> ::= <Client:req_version_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_version_playing_closed> ::= <Client:req_version_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_playing> ::= <Client:req_auth_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_playing_redirect> ::= <Client:req_auth_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_playing_closed> ::= <Client:req_auth_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_wrong_playing> ::= <Client:req_auth_wrong_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_wrong_playing_redirect> ::= <Client:req_auth_wrong_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_wrong_playing_closed> ::= <Client:req_auth_wrong_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_close_playing> ::= <Client:req_options_close_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_close_playing_closed> ::= <Client:req_options_close_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_recording> ::= <Client:req_options_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_recording_redirect> ::= <Client:req_options_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_recording_closed> ::= <Client:req_options_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_headers_recording> ::= <Client:req_options_headers_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_headers_recording_redirect> ::= <Client:req_options_headers_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_headers_recording_closed> ::= <Client:req_options_headers_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_recording> ::= <Client:req_describe_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_recording_redirect> ::= <Client:req_describe_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_recording_closed> ::= <Client:req_describe_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_conditional_recording> ::= <Client:req_describe_conditional_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_conditional_recording_redirect> ::= <Client:req_describe_conditional_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_conditional_recording_closed> ::= <Client:req_describe_conditional_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_recording_ok> ::= <Client:req_play_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_recording_redirect> ::= <Client:req_play_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_recording_err> ::= <Client:req_play_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_recording_closed> ::= <Client:req_play_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_recording_ok> ::= <Client:req_pause_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_recording_redirect> ::= <Client:req_pause_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_recording_err> ::= <Client:req_pause_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_recording_closed> ::= <Client:req_pause_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_recording_ok> ::= <Client:req_record_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_recording_redirect> ::= <Client:req_record_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_recording_err> ::= <Client:req_record_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_recording_closed> ::= <Client:req_record_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_recording_ok> ::= <Client:req_teardown_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_recording_redirect> ::= <Client:req_teardown_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_recording_err> ::= <Client:req_teardown_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_recording_closed> ::= <Client:req_teardown_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_recording_ok> ::= <Client:req_get_parameter_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_recording_redirect> ::= <Client:req_get_parameter_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_recording_err> ::= <Client:req_get_parameter_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_recording_closed> ::= <Client:req_get_parameter_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_recording_ok> ::= <Client:req_set_parameter_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_recording_redirect> ::= <Client:req_set_parameter_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_recording_err> ::= <Client:req_set_parameter_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_recording_closed> ::= <Client:req_set_parameter_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_session_recording> ::= <Client:req_describe_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_session_recording_redirect> ::= <Client:req_describe_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_session_recording_closed> ::= <Client:req_describe_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_session_recording> ::= <Client:req_announce_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_session_recording_redirect> ::= <Client:req_announce_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_session_recording_closed> ::= <Client:req_announce_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_session_recording_ok> ::= <Client:req_setup_full_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_session_recording_redirect> ::= <Client:req_setup_full_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_session_recording_err> ::= <Client:req_setup_full_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_session_recording_closed> ::= <Client:req_setup_full_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_recording_ok> ::= <Client:req_describe_unknown_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_recording_redirect> ::= <Client:req_describe_unknown_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_recording_err> ::= <Client:req_describe_unknown_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_describe_unknown_recording_closed> ::= <Client:req_describe_unknown_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_recording> ::= <Client:req_get_parameter_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_recording_redirect> ::= <Client:req_get_parameter_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_recording_closed> ::= <Client:req_get_parameter_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_recording> ::= <Client:req_blocksize_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_recording_redirect> ::= <Client:req_blocksize_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_recording_closed> ::= <Client:req_blocksize_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_session_recording> ::= <Client:req_blocksize_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_session_recording_redirect> ::= <Client:req_blocksize_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_blocksize_session_recording_closed> ::= <Client:req_blocksize_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_recording> ::= <Client:req_set_parameter_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_recording_redirect> ::= <Client:req_set_parameter_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_recording_closed> ::= <Client:req_set_parameter_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_recording> ::= <Client:req_announce_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_recording_redirect> ::= <Client:req_announce_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_recording_closed> ::= <Client:req_announce_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_publish_recording> ::= <Client:req_announce_publish_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_publish_recording_redirect> ::= <Client:req_announce_publish_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_announce_publish_recording_closed> ::= <Client:req_announce_publish_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_extension_recording> ::= <Client:req_extension_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_extension_recording_redirect> ::= <Client:req_extension_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_extension_recording_closed> ::= <Client:req_extension_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_version_recording> ::= <Client:req_version_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_version_recording_redirect> ::= <Client:req_version_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_version_recording_closed> ::= <Client:req_version_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_recording> ::= <Client:req_auth_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_recording_redirect> ::= <Client:req_auth_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_recording_closed> ::= <Client:req_auth_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_wrong_recording> ::= <Client:req_auth_wrong_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_wrong_recording_redirect> ::= <Client:req_auth_wrong_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_auth_wrong_recording_closed> ::= <Client:req_auth_wrong_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_close_recording> ::= <Client:req_options_close_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_any_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_options_close_recording_closed> ::= <Client:req_options_close_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_init_ok> ::= <Client:req_setup> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_init_redirect> ::= <Client:req_setup> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_init_err> ::= <Client:req_setup> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_init_closed> ::= <Client:req_setup> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_record_init_ok> ::= <Client:req_setup_record> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_record_init_redirect> ::= <Client:req_setup_record> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_record_init_err> ::= <Client:req_setup_record> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_record_init_closed> ::= <Client:req_setup_record> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_init_ok> ::= <Client:req_setup_full> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_init_redirect> ::= <Client:req_setup_full> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_init_err> ::= <Client:req_setup_full> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_full_init_closed> ::= <Client:req_setup_full> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_init_ok> ::= <Client:req_teardown_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_init_redirect> ::= <Client:req_teardown_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_init_err> ::= <Client:req_teardown_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_init_closed> ::= <Client:req_teardown_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_without_setup_init_ok> ::= <Client:req_play_without_setup> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_without_setup_init_redirect> ::= <Client:req_play_without_setup> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_without_setup_init_err> ::= <Client:req_play_without_setup> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_without_setup_init_closed> ::= <Client:req_play_without_setup> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_init_ok> ::= <Client:req_play_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_init_redirect> ::= <Client:req_play_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_init_err> ::= <Client:req_play_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_unknown_session_init_closed> ::= <Client:req_play_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_init_ok> ::= <Client:req_pause_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_init_redirect> ::= <Client:req_pause_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_init_err> ::= <Client:req_pause_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_unknown_session_init_closed> ::= <Client:req_pause_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_init_ok> ::= <Client:req_record_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_init_redirect> ::= <Client:req_record_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_init_err> ::= <Client:req_record_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_unknown_session_init_closed> ::= <Client:req_record_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_init_ok> ::= <Client:req_teardown_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_init_redirect> ::= <Client:req_teardown_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_init_err> ::= <Client:req_teardown_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_unknown_session_init_closed> ::= <Client:req_teardown_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_init_ok> ::= <Client:req_get_parameter_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_init_redirect> ::= <Client:req_get_parameter_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_init_err> ::= <Client:req_get_parameter_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_get_parameter_unknown_session_init_closed> ::= <Client:req_get_parameter_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_init_ok> ::= <Client:req_set_parameter_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_init_redirect> ::= <Client:req_set_parameter_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_init_err> ::= <Client:req_set_parameter_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_set_parameter_unknown_session_init_closed> ::= <Client:req_set_parameter_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_ready_ok> ::= <Client:req_play> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_ready_redirect> ::= <Client:req_play> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_ready_err> ::= <Client:req_play> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_ready_closed> ::= <Client:req_play> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_ready_ok> ::= <Client:req_record> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_ready_redirect> ::= <Client:req_record> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_ready_err> ::= <Client:req_record> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_ready_closed> ::= <Client:req_record> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_ready_ok> ::= <Client:req_setup_again> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_ready_redirect> ::= <Client:req_setup_again> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_ready_err> ::= <Client:req_setup_again> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_ready_closed> ::= <Client:req_setup_again> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_record_ready_ok> ::= <Client:req_setup_record_again> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_record_ready_redirect> ::= <Client:req_setup_record_again> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_record_ready_err> ::= <Client:req_setup_record_again> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_record_ready_closed> ::= <Client:req_setup_record_again> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_second_ready_ok> ::= <Client:req_setup_second_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_second_session> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_second_ready_redirect> ::= <Client:req_setup_second_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_second_ready_err> ::= <Client:req_setup_second_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_second_ready_closed> ::= <Client:req_setup_second_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_second_narrow_ready_ok> ::= <Client:req_setup_second_narrow> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_second_session> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_second_narrow_ready_redirect> ::= <Client:req_setup_second_narrow> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_second_narrow_ready_err> ::= <Client:req_setup_second_narrow> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_second_narrow_ready_closed> ::= <Client:req_setup_second_narrow> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_ready_ok> ::= <Client:req_teardown> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_ready_redirect> ::= <Client:req_teardown> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_ready_err> ::= <Client:req_teardown> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_ready_closed> ::= <Client:req_teardown> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_ready> ::= <Client:req_pause_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_ready_redirect> ::= <Client:req_pause_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_ready_closed> ::= <Client:req_pause_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_stream_ready> ::= <Client:req_teardown_stream_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_stream_ready_redirect> ::= <Client:req_teardown_stream_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_stream_ready_closed> ::= <Client:req_teardown_stream_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_queued_start> ::= <Client:req_play_queued_playing> <TimerControl:timer_start_1>
-# RFC 2326
-<play_queued_outcome> ::= (<Server:reply_2xx_media> <TimerControl:timer_cancel_1> <state_playing>
-    | <Server:reply_err_media> <TimerControl:timer_cancel_1> <state_playing>
-    | <Server:reply_3xx_media> <TimerControl:timer_cancel_1> <state_init>
-    | <x_frame>* (<x_closed> <TimerControl:timer_cancel_1> | <TimerEvent:timer_expired_1> <state_playing>))
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_playing_ok> ::= <Client:req_pause> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_playing_redirect> ::= <Client:req_pause> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_playing_err> ::= <Client:req_pause> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_playing_closed> ::= <Client:req_pause> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_playing_ok> ::= <Client:req_play_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_playing_redirect> ::= <Client:req_play_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_playing_err> ::= <Client:req_play_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_playing_closed> ::= <Client:req_play_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_playing_ok> ::= <Client:req_setup_change_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_playing_redirect> ::= <Client:req_setup_change_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_playing_err> ::= <Client:req_setup_change_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_playing_closed> ::= <Client:req_setup_change_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_narrow_playing_ok> ::= <Client:req_setup_change_narrow_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_narrow_playing_redirect> ::= <Client:req_setup_change_narrow_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_narrow_playing_err> ::= <Client:req_setup_change_narrow_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_narrow_playing_closed> ::= <Client:req_setup_change_narrow_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_playing_ok> ::= <Client:req_teardown_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_playing_redirect> ::= <Client:req_teardown_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_playing_err> ::= <Client:req_teardown_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_playing_closed> ::= <Client:req_teardown_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_playing> ::= <Client:req_record_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_playing_redirect> ::= <Client:req_record_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_playing_closed> ::= <Client:req_record_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_stream_playing> ::= <Client:req_teardown_stream_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_stream_playing_redirect> ::= <Client:req_teardown_stream_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_stream_playing_closed> ::= <Client:req_teardown_stream_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_recording_ok> ::= <Client:req_pause_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_recording_redirect> ::= <Client:req_pause_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_recording_err> ::= <Client:req_pause_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_pause_recording_closed> ::= <Client:req_pause_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_recording_ok> ::= <Client:req_record_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_recording_redirect> ::= <Client:req_record_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_recording_err> ::= <Client:req_record_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_record_recording_closed> ::= <Client:req_record_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_recording_ok> ::= <Client:req_setup_change_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_recording_redirect> ::= <Client:req_setup_change_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_recording_err> ::= <Client:req_setup_change_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_recording_closed> ::= <Client:req_setup_change_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_narrow_recording_ok> ::= <Client:req_setup_change_narrow_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_narrow_recording_redirect> ::= <Client:req_setup_change_narrow_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_narrow_recording_err> ::= <Client:req_setup_change_narrow_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_setup_narrow_recording_closed> ::= <Client:req_setup_change_narrow_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_recording_ok> ::= <Client:req_teardown_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_2xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_recording_redirect> ::= <Client:req_teardown_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_recording_err> ::= <Client:req_teardown_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_err_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_recording_closed> ::= <Client:req_teardown_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_recording> ::= <Client:req_play_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_recording_redirect> ::= <Client:req_play_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_play_recording_closed> ::= <Client:req_play_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_stream_recording> ::= <Client:req_teardown_stream_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_non_redirect_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_stream_recording_redirect> ::= <Client:req_teardown_stream_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <Server:reply_3xx_media> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_teardown_stream_recording_closed> ::= <Client:req_teardown_stream_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <x_closed> <TimerControl:timer_cancel_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_options_init_silent> ::= <Client:req_options_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_options_headers_init_silent> ::= <Client:req_options_headers_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_describe_init_silent> ::= <Client:req_describe_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_describe_conditional_init_silent> ::= <Client:req_describe_conditional_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_describe_unknown_init_silent> ::= <Client:req_describe_unknown_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_get_parameter_init_silent> ::= <Client:req_get_parameter_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_blocksize_init_silent> ::= <Client:req_blocksize_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_set_parameter_init_silent> ::= <Client:req_set_parameter_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_announce_init_silent> ::= <Client:req_announce_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_announce_publish_init_silent> ::= <Client:req_announce_publish_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_extension_init_silent> ::= <Client:req_extension_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_version_init_silent> ::= <Client:req_version_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_auth_init_silent> ::= <Client:req_auth_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_auth_wrong_init_silent> ::= <Client:req_auth_wrong_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_options_close_init_silent> ::= <Client:req_options_close_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_setup_silent> ::= <Client:req_setup> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_setup_record_silent> ::= <Client:req_setup_record> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_setup_full_silent> ::= <Client:req_setup_full> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_teardown_init_silent> ::= <Client:req_teardown_init> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_play_without_setup_silent> ::= <Client:req_play_without_setup> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_play_unknown_session_silent> ::= <Client:req_play_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_pause_unknown_session_silent> ::= <Client:req_pause_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_record_unknown_session_silent> ::= <Client:req_record_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_teardown_unknown_session_silent> ::= <Client:req_teardown_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_get_parameter_unknown_session_silent> ::= <Client:req_get_parameter_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_init_set_parameter_unknown_session_silent> ::= <Client:req_set_parameter_unknown_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_options_ready_silent> ::= <Client:req_options_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_options_headers_ready_silent> ::= <Client:req_options_headers_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_describe_ready_silent> ::= <Client:req_describe_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_describe_conditional_ready_silent> ::= <Client:req_describe_conditional_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_play_unknown_session_ready_silent> ::= <Client:req_play_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_pause_unknown_session_ready_silent> ::= <Client:req_pause_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_record_unknown_session_ready_silent> ::= <Client:req_record_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_teardown_unknown_session_ready_silent> ::= <Client:req_teardown_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_get_parameter_unknown_session_ready_silent> ::= <Client:req_get_parameter_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_set_parameter_unknown_session_ready_silent> ::= <Client:req_set_parameter_unknown_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_describe_session_ready_silent> ::= <Client:req_describe_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_announce_session_ready_silent> ::= <Client:req_announce_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_setup_full_session_ready_silent> ::= <Client:req_setup_full_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_describe_unknown_ready_silent> ::= <Client:req_describe_unknown_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_get_parameter_ready_silent> ::= <Client:req_get_parameter_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_blocksize_ready_silent> ::= <Client:req_blocksize_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_blocksize_session_ready_silent> ::= <Client:req_blocksize_session_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_set_parameter_ready_silent> ::= <Client:req_set_parameter_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_announce_ready_silent> ::= <Client:req_announce_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_announce_publish_ready_silent> ::= <Client:req_announce_publish_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_extension_ready_silent> ::= <Client:req_extension_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_version_ready_silent> ::= <Client:req_version_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_auth_ready_silent> ::= <Client:req_auth_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_auth_wrong_ready_silent> ::= <Client:req_auth_wrong_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_options_close_ready_silent> ::= <Client:req_options_close_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_play_silent> ::= <Client:req_play> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_record_silent> ::= <Client:req_record> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_setup_again_silent> ::= <Client:req_setup_again> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_setup_record_again_silent> ::= <Client:req_setup_record_again> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_setup_second_session_silent> ::= <Client:req_setup_second_session> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_setup_second_narrow_silent> ::= <Client:req_setup_second_narrow> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_teardown_silent> ::= <Client:req_teardown> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_pause_ready_silent> ::= <Client:req_pause_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_ready_teardown_stream_ready_silent> ::= <Client:req_teardown_stream_ready> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_options_playing_silent> ::= <Client:req_options_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_options_headers_playing_silent> ::= <Client:req_options_headers_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_describe_playing_silent> ::= <Client:req_describe_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_describe_conditional_playing_silent> ::= <Client:req_describe_conditional_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_play_unknown_session_playing_silent> ::= <Client:req_play_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_pause_unknown_session_playing_silent> ::= <Client:req_pause_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_record_unknown_session_playing_silent> ::= <Client:req_record_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_teardown_unknown_session_playing_silent> ::= <Client:req_teardown_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_get_parameter_unknown_session_playing_silent> ::= <Client:req_get_parameter_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_set_parameter_unknown_session_playing_silent> ::= <Client:req_set_parameter_unknown_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_describe_session_playing_silent> ::= <Client:req_describe_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_announce_session_playing_silent> ::= <Client:req_announce_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_setup_full_session_playing_silent> ::= <Client:req_setup_full_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_describe_unknown_playing_silent> ::= <Client:req_describe_unknown_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_get_parameter_playing_silent> ::= <Client:req_get_parameter_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_blocksize_playing_silent> ::= <Client:req_blocksize_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_blocksize_session_playing_silent> ::= <Client:req_blocksize_session_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_set_parameter_playing_silent> ::= <Client:req_set_parameter_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_announce_playing_silent> ::= <Client:req_announce_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_announce_publish_playing_silent> ::= <Client:req_announce_publish_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_extension_playing_silent> ::= <Client:req_extension_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_version_playing_silent> ::= <Client:req_version_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_auth_playing_silent> ::= <Client:req_auth_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_auth_wrong_playing_silent> ::= <Client:req_auth_wrong_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_options_close_playing_silent> ::= <Client:req_options_close_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_pause_silent> ::= <Client:req_pause> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_play_playing_silent> ::= <Client:req_play_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_setup_change_playing_silent> ::= <Client:req_setup_change_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_setup_change_narrow_playing_silent> ::= <Client:req_setup_change_narrow_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_teardown_playing_silent> ::= <Client:req_teardown_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_record_playing_silent> ::= <Client:req_record_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_playing_teardown_stream_playing_silent> ::= <Client:req_teardown_stream_playing> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_options_recording_silent> ::= <Client:req_options_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_options_headers_recording_silent> ::= <Client:req_options_headers_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_describe_recording_silent> ::= <Client:req_describe_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_describe_conditional_recording_silent> ::= <Client:req_describe_conditional_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_play_unknown_session_recording_silent> ::= <Client:req_play_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_pause_unknown_session_recording_silent> ::= <Client:req_pause_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_record_unknown_session_recording_silent> ::= <Client:req_record_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_teardown_unknown_session_recording_silent> ::= <Client:req_teardown_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_get_parameter_unknown_session_recording_silent> ::= <Client:req_get_parameter_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_set_parameter_unknown_session_recording_silent> ::= <Client:req_set_parameter_unknown_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_describe_session_recording_silent> ::= <Client:req_describe_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_announce_session_recording_silent> ::= <Client:req_announce_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_setup_full_session_recording_silent> ::= <Client:req_setup_full_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_describe_unknown_recording_silent> ::= <Client:req_describe_unknown_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_get_parameter_recording_silent> ::= <Client:req_get_parameter_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_blocksize_recording_silent> ::= <Client:req_blocksize_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_blocksize_session_recording_silent> ::= <Client:req_blocksize_session_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_set_parameter_recording_silent> ::= <Client:req_set_parameter_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_announce_recording_silent> ::= <Client:req_announce_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_announce_publish_recording_silent> ::= <Client:req_announce_publish_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_extension_recording_silent> ::= <Client:req_extension_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_version_recording_silent> ::= <Client:req_version_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_auth_recording_silent> ::= <Client:req_auth_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_auth_wrong_recording_silent> ::= <Client:req_auth_wrong_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_options_close_recording_silent> ::= <Client:req_options_close_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_pause_recording_silent> ::= <Client:req_pause_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_record_recording_silent> ::= <Client:req_record_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_setup_change_recording_silent> ::= <Client:req_setup_change_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_setup_change_narrow_recording_silent> ::= <Client:req_setup_change_narrow_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_teardown_recording_silent> ::= <Client:req_teardown_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_play_recording_silent> ::= <Client:req_play_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-# RFC 2326 A.1 Client State Machine (exchange: request and reply class)
-<x_recording_teardown_stream_recording_silent> ::= <Client:req_teardown_stream_recording> <TimerControl:timer_start_3> <x_late_reply>{0,2} <TimerEvent:timer_expired_3>
-
-# A reply may follow interim replies (7.1.1: 1xx) and, where media flows, interleaved frames (10.12) the server sends on its own initiative
-<reply_2xx> ::= <resp_1xx>* <resp_2xx>
-# RFC 2326 7.1.1 (1xx before the final reply), 10.12 (frames)
-<reply_3xx> ::= <resp_1xx>* <resp_3xx>
-# RFC 2326 7.1.1 (1xx before the final reply), 10.12 (frames)
-<reply_err> ::= <resp_1xx>* <resp_err>
-# RFC 2326 7.1.1 (1xx before the final reply), 10.12 (frames)
-<reply_any> ::= <resp_1xx>* <resp_any>
-# RFC 2326 7.1.1 (1xx before the final reply), 10.12 (frames)
-<reply_non_redirect> ::= <resp_1xx>* <resp_non_redirect>
-# RFC 2326 7.1.1 (1xx before the final reply), 10.12 (frames)
-<reply_2xx_second_session> ::= <resp_1xx>* <resp_2xx>
-# RFC 2326 7.1.1 (1xx before the final reply), 10.12 (frames)
-<reply_2xx_media> ::= <prelude_media>* <resp_2xx>
-# RFC 2326 7.1.1 (1xx before the final reply), 10.12 (frames)
-<reply_3xx_media> ::= <prelude_media>* <resp_3xx>
-# RFC 2326 7.1.1 (1xx before the final reply), 10.12 (frames)
-<reply_err_media> ::= <prelude_media>* <resp_err>
-# RFC 2326 7.1.1 (1xx before the final reply), 10.12 (frames)
-<reply_any_media> ::= <prelude_media>* <resp_any>
-# RFC 2326 7.1.1 (1xx before the final reply), 10.12 (frames)
-<reply_non_redirect_media> ::= <prelude_media>* <resp_non_redirect>
-# RFC 2326 7.1.1 (1xx before the final reply), 10.12 (frames)
-<prelude_media> ::= <resp_1xx> | <interleaved_frame>
-
-# Requests and replies the server starts on its own (Table 2: S->C); the reply each requires is the client's
-# TODO: RFC 2326 9.1 - pipelined requests (nearest <req_play>): a second request is sent before the reply to the first arrives, which depends on the time between messages;
-#   a reply that arrives while Fandango generates the second request is an unexpected message. A queued PLAY is modeled without pipelining (<x_play_queued_*>).
-# TODO: RFC 2326 11.3.5, 12.37 - session timeout (nearest <srv_options>): the idle timeout of a session lasts 60 s by default; the test setup has no clock beyond Fandango's timers, so a session is not left idle.
-<srv_options> ::= <method_options> ' ' <uri_options_received> ' ' <rtsp_version> <crlf> <resp_rest>
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<srv_get_parameter> ::= <method_get_parameter> ' ' <absolute_uri_received> ' ' <rtsp_version> <crlf> <resp_rest>
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<srv_set_parameter> ::= <method_set_parameter> ' ' <absolute_uri_received> ' ' <rtsp_version> <crlf> <resp_rest>
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<srv_announce> ::= <method_announce> ' ' <absolute_uri_received> ' ' <rtsp_version> <crlf> <resp_rest>
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<srv_extension> ::= <method_other_received> ' ' <absolute_uri_received> ' ' <rtsp_version> <crlf> <resp_rest>
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_other_received> ::= r"(?:[A](?:[N](?:[N](?:[O](?:[U](?:[N](?:[C](?:[E](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-TV-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[D](?:[E](?:[S](?:[C](?:[R](?:[I](?:[B](?:[E](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9AC-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-RT-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[G](?:[E](?:[T](?:[_](?:[P](?:[A](?:[R](?:[A](?:[M](?:[E](?:[T](?:[E](?:[R](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-QS-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-LN-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-OQ-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-Z\^`-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[O](?:[P](?:[T](?:[I](?:[O](?:[N](?:[S](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-RT-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-OQ-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[P](?:[A](?:[U](?:[S](?:[E](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-RT-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-TV-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[L](?:[A](?:[Y](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-XZ\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-KM-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[R](?:[E](?:[C](?:[O](?:[R](?:[D](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-CE-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[D](?:[I](?:[R](?:[E](?:[C](?:[T](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-SU-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABE-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[S](?:[E](?:[T](?:[U](?:[P](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-OQ-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[_](?:[P](?:[A](?:[R](?:[A](?:[M](?:[E](?:[T](?:[E](?:[R](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-QS-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-LN-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-OQ-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-TV-Z\^`-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[T](?:[E](?:[A](?:[R](?:[D](?:[O](?:[W](?:[N](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-MO-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-VX-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-CE-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9BCEFH-NQU-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)"
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<srv_redirect> ::= <method_redirect> ' ' <absolute_uri_received> ' ' <rtsp_version> <crlf> <resp_rest>
-# 6.1: Request-URI = "*" | absolute_URI; "*" is only for a method that applies to no resource (6.2, OPTIONS)
-<uri_options_received> ::= '*' | <absolute_uri_received>
-# RFC 2326
-<absolute_uri_received> ::= r'[A-Za-z][A-Za-z0-9+.-]*:[^\s]*'
-# The client's answer to a request of the server (D.1): positively or negatively. A method it does not support gets 501 (10, Notes on Table 2).
-<x_server_request> ::= (<x_server_options> | <x_server_get_parameter> | <x_server_set_parameter> | <x_server_announce> | <x_server_extension>)
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<x_server_options> ::= <Server:srv_options> <Client:cli_reply_options>
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<x_server_get_parameter> ::= <Server:srv_get_parameter> <Client:cli_reply_get_parameter>
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<x_server_set_parameter> ::= <Server:srv_set_parameter> <Client:cli_reply_set_parameter>
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<x_server_announce> ::= <Server:srv_announce> <Client:cli_reply_announce>
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<x_server_extension> ::= <Server:srv_extension> <Client:cli_reply_extension>
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<x_server_redirect> ::= <Server:srv_redirect> <Client:cli_reply_redirect>
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<cli_reply_options> ::= (<cli_reply_ok_options> | <cli_reply_error>)
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<cli_reply_get_parameter> ::= (<cli_reply_ok_get_parameter> | <cli_reply_error>)
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<cli_reply_set_parameter> ::= (<cli_reply_ok> | <cli_reply_error>)
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<cli_reply_announce> ::= (<cli_reply_ok> | <cli_reply_error>)
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<cli_reply_redirect> ::= (<cli_reply_ok> | <cli_reply_error>)
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<cli_reply_extension> ::= <cli_reply_501>
-# TODO: RFC 2326 7.1.1, 11 - replies of the client to a request of the server (nearest <cli_reply_error>): the status codes are drawn from the shared <code_*> and <code_extension_*> rules of the 4xx and 5xx classes;
-#   2xx codes other than 200 and the 3xx class are not sent (a client has nothing to redirect or to create); 401/407 carry a Basic challenge, 405 Allow, 551 Unsupported, as 7.1.1 and 12.40 require.
-<cli_reply_ok> ::= <rtsp_version_10> ' ' <code_200> ' OK' <crlf> <h_cseq_echo> <h_session_sent>? <cli_reply_headers> <crlf>
-# An OPTIONS reply names the methods the client supports (Public); a GET_PARAMETER reply carries the values asked for
-<cli_reply_ok_options> ::= <rtsp_version_10> ' ' <code_200> ' OK' <crlf> <h_cseq_echo> <h_session_sent>? <h_public_sent>? <cli_reply_headers> <crlf>
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<cli_reply_ok_get_parameter> ::= <rtsp_version_10> ' ' <code_200> ' OK' <crlf> <h_cseq_echo> <h_session_sent>? <cli_reply_headers> (<crlf> | <parameter_assignment_content>)
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<cli_reply_error> ::= (<rtsp_version_10> ' ' <cli_status_plain> ' ' <reason_phrase_sent> <crlf> <h_cseq_echo> <h_session_sent>? <cli_reply_headers> <crlf>
-    | <rtsp_version_10> ' ' <code_401> ' ' <reason_phrase_sent> <crlf> <h_cseq_echo> <h_www_authenticate_sent> <cli_reply_headers> <crlf>
-    | <rtsp_version_10> ' ' <code_405> ' ' <reason_phrase_sent> <crlf> <h_cseq_echo> <h_allow_sent> <cli_reply_headers> <crlf>
-    | <rtsp_version_10> ' ' <code_407> ' ' <reason_phrase_sent> <crlf> <h_cseq_echo> <h_proxy_authenticate_sent> <cli_reply_headers> <crlf>
-    | <rtsp_version_10> ' ' <code_551> ' ' <reason_phrase_sent> <crlf> <h_cseq_echo> <h_unsupported_sent> <cli_reply_headers> <crlf>)
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<cli_reply_501> ::= <rtsp_version_10> ' ' <code_501> ' ' <reason_phrase_sent> <crlf> <h_cseq_echo> <h_session_sent>? <cli_reply_headers> <crlf>
-# every 4xx and 5xx code of the shared rules but the ones that need a header of their own (401, 405, 407, 551, above)
-<cli_status_plain> ::= (<code_400> | <code_402> | <code_403> | <code_404> | <code_406> | <code_408> | <code_410> | <code_411> | <code_412> | <code_413> | <code_414> | <code_415>
-    | <code_451> | <code_452> | <code_453> | <code_454> | <code_455> | <code_456> | <code_457> | <code_458> | <code_459> | <code_460> | <code_461> | <code_462>
-    | <code_500> | <code_501> | <code_502> | <code_503> | <code_504> | <code_505> | <code_extension_4xx> | <code_extension_5xx>)
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<reason_phrase_sent> ::= <reason_phrase> := 'Declined'
-# Header fields a response may carry besides the ones of the method (7.1.2, 12)
-<cli_reply_headers> ::= <h_date_sent>? <h_server_sent>? <h_extension_sent>? <h_connection_other_sent>?
-# RFC 2326
-<h_server_sent> ::= 'Server: ' <product> <crlf>
-# RFC 2326
-<h_public_sent> ::= 'Public: ' <public_methods> <crlf>
-# RFC 2326
-<h_allow_sent> ::= 'Allow: ' <public_methods> <crlf>
-# RFC 2326
-<public_methods> ::= <method_sent> (',' <ows> <method_sent>){0,3}
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_sent> ::= <token> := random.choice(['OPTIONS', 'GET_PARAMETER', 'SET_PARAMETER', 'ANNOUNCE', 'REDIRECT'])
-# RFC 2326
-<h_unsupported_sent> ::= 'Unsupported: ' <option_tag_list> <crlf>
-# RFC 2326
-<h_www_authenticate_sent> ::= 'WWW-Authenticate: ' <challenge_basic> <crlf>
-# RFC 2326
-<h_proxy_authenticate_sent> ::= 'Proxy-Authenticate: ' <challenge_basic> <crlf>
-# RFC 9110 11.3 Challenge and Response, 11.6.1, 11.7.1
-<challenge_basic> ::= 'Basic realm=' <quoted_string>
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<h_cseq_echo> ::= 'CSeq: ' <cseq_echoed> <crlf>
-# RFC 2326 10 Table 2 (requests of the server), 10.12 (frames), 9 (connection)
-<cseq_echoed> ::= <cseq_value> := recall_cseq()
-
-# --------------------------------------------------------------------------------------------
-# Requests (6): Request-Line, headers, CRLF, body. Methods are case-sensitive (10).
-# --------------------------------------------------------------------------------------------
-<req_options_init> ::= <req_options>
-# RFC 2326 10.1 OPTIONS, 6.2 (Request-URI "*")
-<req_options_close_init> ::= <req_options_close>
-# RFC 2326 10.1 OPTIONS, 6.2 (Request-URI "*")
-<req_options_headers_init> ::= <req_options_headers>
-# RFC 2326 10.2 DESCRIBE
-<req_describe_init> ::= <req_describe>
-# RFC 2326 10.2 DESCRIBE
-<req_describe_conditional_init> ::= <req_describe_conditional>
-# RFC 2326 10.2 DESCRIBE
-<req_describe_unknown_init> ::= <req_describe_unknown>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_get_parameter_init> ::= <req_get_parameter>
-# RFC 2326
-<req_blocksize_init> ::= <req_blocksize>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_set_parameter_init> ::= <req_set_parameter>
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<req_announce_init> ::= <req_announce>
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<req_announce_publish_init> ::= <req_announce_publish>
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<req_extension_init> ::= <req_extension>
-# RFC 2326 3.1, 6.1 RTSP-Version
-<req_version_init> ::= <req_version>
-# RFC 2326 12.5 Authorization, RFC 9110 11 (authentication)
-<req_auth_init> ::= <req_auth>
-# RFC 2326 12.5 Authorization, RFC 9110 11 (authentication)
-<req_auth_wrong_init> ::= <req_auth_wrong>
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<req_announce_session_ready> ::= <req_announce_session>
-# RFC 2326 10.4 SETUP
-<req_setup_full_session_ready> ::= <req_setup_full_session>
-# RFC 2326 10.2 DESCRIBE
-<req_describe_session_ready> ::= <req_describe_session>
-# RFC 2326 10.1 OPTIONS, 6.2 (Request-URI "*")
-<req_options_ready> ::= <req_options>
-# RFC 2326 10.1 OPTIONS, 6.2 (Request-URI "*")
-<req_options_close_ready> ::= <req_options_close>
-# RFC 2326 10.1 OPTIONS, 6.2 (Request-URI "*")
-<req_options_headers_ready> ::= <req_options_headers>
-# RFC 2326 10.2 DESCRIBE
-<req_describe_ready> ::= <req_describe>
-# RFC 2326 10.2 DESCRIBE
-<req_describe_conditional_ready> ::= <req_describe_conditional>
-# RFC 2326 10.2 DESCRIBE
-<req_describe_unknown_ready> ::= <req_describe_unknown>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_get_parameter_ready> ::= <req_get_parameter>
-# RFC 2326
-<req_blocksize_ready> ::= <req_blocksize>
-# RFC 2326
-<req_blocksize_session_ready> ::= <req_blocksize_session>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_set_parameter_ready> ::= <req_set_parameter>
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<req_announce_ready> ::= <req_announce>
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<req_announce_publish_ready> ::= <req_announce_publish>
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<req_extension_ready> ::= <req_extension>
-# RFC 2326 3.1, 6.1 RTSP-Version
-<req_version_ready> ::= <req_version>
-# RFC 2326 12.5 Authorization, RFC 9110 11 (authentication)
-<req_auth_ready> ::= <req_auth>
-# RFC 2326 12.5 Authorization, RFC 9110 11 (authentication)
-<req_auth_wrong_ready> ::= <req_auth_wrong>
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<req_announce_session_playing> ::= <req_announce_session>
-# RFC 2326 10.4 SETUP
-<req_setup_full_session_playing> ::= <req_setup_full_session>
-# RFC 2326 10.2 DESCRIBE
-<req_describe_session_playing> ::= <req_describe_session>
-# RFC 2326 10.1 OPTIONS, 6.2 (Request-URI "*")
-<req_options_playing> ::= <req_options>
-# RFC 2326 10.1 OPTIONS, 6.2 (Request-URI "*")
-<req_options_close_playing> ::= <req_options_close>
-# RFC 2326 10.1 OPTIONS, 6.2 (Request-URI "*")
-<req_options_headers_playing> ::= <req_options_headers>
-# RFC 2326 10.2 DESCRIBE
-<req_describe_playing> ::= <req_describe>
-# RFC 2326 10.2 DESCRIBE
-<req_describe_conditional_playing> ::= <req_describe_conditional>
-# RFC 2326 10.2 DESCRIBE
-<req_describe_unknown_playing> ::= <req_describe_unknown>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_get_parameter_playing> ::= <req_get_parameter>
-# RFC 2326
-<req_blocksize_playing> ::= <req_blocksize>
-# RFC 2326
-<req_blocksize_session_playing> ::= <req_blocksize_session>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_set_parameter_playing> ::= <req_set_parameter>
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<req_announce_playing> ::= <req_announce>
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<req_announce_publish_playing> ::= <req_announce_publish>
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<req_extension_playing> ::= <req_extension>
-# RFC 2326 3.1, 6.1 RTSP-Version
-<req_version_playing> ::= <req_version>
-# RFC 2326 12.5 Authorization, RFC 9110 11 (authentication)
-<req_auth_playing> ::= <req_auth>
-# RFC 2326 12.5 Authorization, RFC 9110 11 (authentication)
-<req_auth_wrong_playing> ::= <req_auth_wrong>
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<req_announce_session_recording> ::= <req_announce_session>
-# RFC 2326 10.4 SETUP
-<req_setup_full_session_recording> ::= <req_setup_full_session>
-# RFC 2326 10.2 DESCRIBE
-<req_describe_session_recording> ::= <req_describe_session>
-# RFC 2326 10.1 OPTIONS, 6.2 (Request-URI "*")
-<req_options_recording> ::= <req_options>
-# RFC 2326 10.1 OPTIONS, 6.2 (Request-URI "*")
-<req_options_close_recording> ::= <req_options_close>
-# RFC 2326 10.1 OPTIONS, 6.2 (Request-URI "*")
-<req_options_headers_recording> ::= <req_options_headers>
-# RFC 2326 10.2 DESCRIBE
-<req_describe_recording> ::= <req_describe>
-# RFC 2326 10.2 DESCRIBE
-<req_describe_conditional_recording> ::= <req_describe_conditional>
-# RFC 2326 10.2 DESCRIBE
-<req_describe_unknown_recording> ::= <req_describe_unknown>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_get_parameter_recording> ::= <req_get_parameter>
-# RFC 2326
-<req_blocksize_recording> ::= <req_blocksize>
-# RFC 2326
-<req_blocksize_session_recording> ::= <req_blocksize_session>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_set_parameter_recording> ::= <req_set_parameter>
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<req_announce_recording> ::= <req_announce>
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<req_announce_publish_recording> ::= <req_announce_publish>
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<req_extension_recording> ::= <req_extension>
-# RFC 2326 3.1, 6.1 RTSP-Version
-<req_version_recording> ::= <req_version>
-# RFC 2326 12.5 Authorization, RFC 9110 11 (authentication)
-<req_auth_recording> ::= <req_auth>
-# RFC 2326 12.5 Authorization, RFC 9110 11 (authentication)
-<req_auth_wrong_recording> ::= <req_auth_wrong>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_play_unknown_session_ready> ::= <req_play_unknown_session>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_pause_unknown_session_ready> ::= <req_pause_unknown_session>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_record_unknown_session_ready> ::= <req_record_unknown_session>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_teardown_unknown_session_ready> ::= <req_teardown_unknown_session>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_get_parameter_unknown_session_ready> ::= <req_get_parameter_unknown_session>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_set_parameter_unknown_session_ready> ::= <req_set_parameter_unknown_session>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_play_unknown_session_playing> ::= <req_play_unknown_session>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_pause_unknown_session_playing> ::= <req_pause_unknown_session>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_record_unknown_session_playing> ::= <req_record_unknown_session>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_teardown_unknown_session_playing> ::= <req_teardown_unknown_session>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_get_parameter_unknown_session_playing> ::= <req_get_parameter_unknown_session>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_set_parameter_unknown_session_playing> ::= <req_set_parameter_unknown_session>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_play_unknown_session_recording> ::= <req_play_unknown_session>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_pause_unknown_session_recording> ::= <req_pause_unknown_session>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_record_unknown_session_recording> ::= <req_record_unknown_session>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_teardown_unknown_session_recording> ::= <req_teardown_unknown_session>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_get_parameter_unknown_session_recording> ::= <req_get_parameter_unknown_session>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_set_parameter_unknown_session_recording> ::= <req_set_parameter_unknown_session>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_teardown_stream_ready> ::= <req_teardown_stream>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_teardown_stream_playing> ::= <req_teardown_stream>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_teardown_stream_recording> ::= <req_teardown_stream>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_play_queued_playing> ::= <req_play_queued>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_teardown_init> ::= <req_teardown>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_pause_ready> ::= <req_pause>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_play_playing> ::= <req_play>
-# RFC 2326 10.4 SETUP
-<req_setup_change_playing> ::= <req_setup_change>
-# RFC 2326 10.4 SETUP
-<req_setup_change_narrow_playing> ::= <req_setup_change_narrow>
-# RFC 2326 10.4 SETUP
-<req_setup_change_narrow_recording> ::= <req_setup_change_narrow>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_teardown_playing> ::= <req_teardown>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_record_playing> ::= <req_record>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_pause_recording> ::= <req_pause>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_record_recording> ::= <req_record>
-# RFC 2326 10.4 SETUP
-<req_setup_change_recording> ::= <req_setup_change>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_teardown_recording> ::= <req_teardown>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_play_recording> ::= <req_play>
-
-# OPTIONS (10.1): may be issued at any time, with the request URI "*" for the server itself (6.2)
-<req_options> ::= <method_options> ' ' <uri_options> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <crlf>
-# Header fields that may be in any request (6.2, 7.1.2, 8.1, 12): sent in this one exchange, in every state
-<req_options_headers> ::= (<method_options> ' ' <uri_options> ' ' <rtsp_version_10> <crlf> <h_cseq_sent>
-    <h_require_sent>? <h_proxy_require_sent>? <h_timestamp_sent>? <h_user_agent_sent>? <h_from_sent>? <h_referer_sent>?
-    <h_accept_language_sent>? <h_bandwidth_sent>? <h_date_sent>? <h_via_sent>? <h_proxy_authorization_sent>? <h_extension_sent>? <h_connection_other_sent>? <crlf>)
-
-# Connection: close (RFC 9112 9.6): the server closes the connection after the reply
-<req_options_close> ::= <method_options> ' ' <uri_options> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_connection_close_sent> <crlf>
-# RFC 2326 10.1 OPTIONS, 6.2 (Request-URI "*")
-<h_connection_close_sent> ::= 'Connection:' <connection_close_value> <crlf>
-# TODO: RFC 9110 7.6.1, 5.6.1 - Connection option lists (nearest <connection_close_value>): the value is the shared list rule <token_list> (elements <ws>? <token>? <ws>?, separated by commas) with one element "close"
-#   in any of its 32 casings, none to two other elements before it and after it (some of them empty), and whitespace of spaces and tabs around every element or none at all (obs-fold, a line break inside the value, is left out:
-#   the tested servers answer a folded header with 400 and close the connection). Lists of more than three elements and quoted values are left out; other option names come from five fixed tokens (<connection_other_option>).
-#   A server either closes after the reply or keeps the connection; both are accepted (<state_closing>).
-<connection_close_value> ::= (<connection_elem_other> ','){0,2} <connection_elem_close> (',' <connection_elem_other>){0,2}
-# RFC 2326
-<connection_elem_close> ::= <ws_sent>? <close_option> <ws_sent>?
-# RFC 2326
-<connection_elem_other> ::= <ws_sent>? (<connection_other_option> <ws_sent>?)?
-# RFC 2326
-<ws_sent> ::= r'[ \t]+'
-# 15.1/RFC 9110 7.6.1: connection-option = token, compared case-insensitively; "close" in each of its 32 casings
-<close_option> ::= ('c' | 'C') ('l' | 'L') ('o' | 'O') ('s' | 'S') ('e' | 'E')
-# RFC 2326
-<connection_other_option> ::= <token> := random.choice(['keep-alive', 'Keep-Alive', 'upgrade', 'x-foo', 'X-Bar-1'])
-
-# RFC 2326
-<h_connection_other_sent> ::= 'Connection:' <connection_elem_other> (',' <connection_elem_other>){0,2} <crlf>
-
-# DESCRIBE (10.2)
-<req_describe> ::= (<method_describe> ' ' <presentation_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_accept_sent>?
-    <h_accept_encoding_sent>? <h_accept_language_sent>? <h_blocksize_sent>? <crlf>)
-# DESCRIBE inside a session (12 Table 3: Session and Blocksize are valid for all methods but SETUP/OPTIONS and OPTIONS/TEARDOWN)
-<req_describe_session> ::= (<method_describe> ' ' <presentation_url_recalled> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent>
-    <h_accept_sent>? <h_accept_encoding_sent>? <h_accept_language_sent>? <h_blocksize_sent>? <crlf>)
-# RFC 2326 10.2 DESCRIBE
-<req_describe_conditional> ::= (<method_describe> ' ' <presentation_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_accept_sent>?
-    <h_accept_encoding_sent>? <h_if_modified_since_sent> <h_if_match_sent>? <crlf>)
-# RFC 2326 10.2 DESCRIBE
-<req_describe_unknown> ::= <method_describe> ' ' <unknown_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_accept_sent> <crlf>
-
-# ANNOUNCE (10.3): posts a presentation description
-<req_announce_session> ::= (<method_announce> ' ' <publish_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent>
-    <h_date_sent>? <h_expires_sent>? <h_last_modified_sent>? <sdp_content_any>)
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<req_announce> ::= (<method_announce> ' ' <publish_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent>
-    <h_date_sent>? <h_expires_sent>? <h_last_modified_sent>? <sdp_content_any>)
-# A body with a content coding (12.12, 8.1): the coded octets come from the plain description by a converter pair (gzip, deflate)
-<sdp_content_any> ::= <sdp_content> | <sdp_content_gzip> | <sdp_content_deflate>
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<sdp_content_gzip> ::= 'Content-Type: application/sdp' <crlf> <h_content_base_any_sent>? <h_content_location_any_sent>? 'Content-Encoding: gzip' <crlf> 'Content-Length: ' <content_length_sent> <crlf> <crlf> <sdp_gzip>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_gzip> ::= <body_octet>+ := gzip_encode(<sdp_gzip_plain>)
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_gzip_plain> ::= <sdp_sent> := gzip_decode(<sdp_gzip>)
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<sdp_content_deflate> ::= 'Content-Type: application/sdp' <crlf> <h_content_base_any_sent>? <h_content_location_any_sent>? 'Content-Encoding: deflate' <crlf> 'Content-Length: ' <content_length_sent> <crlf> <crlf> <sdp_deflate>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_deflate> ::= <body_octet>+ := deflate_encode(<sdp_deflate_plain>)
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_deflate_plain> ::= <sdp_sent> := deflate_decode(<sdp_deflate>)
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<parameter_assignment_content_gzip> ::= 'Content-Type: text/parameters' <crlf> 'Content-Encoding: gzip' <crlf> 'Content-Length: ' <content_length_sent> <crlf> <crlf> <parameter_gzip>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<parameter_gzip> ::= <body_octet>+ := gzip_encode(<parameter_gzip_plain>)
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<parameter_gzip_plain> ::= <parameter_assignments> := gzip_decode(<parameter_gzip>)
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<sdp_content> ::= 'Content-Type: application/sdp' <crlf> <h_content_base_any_sent>? <h_content_location_any_sent>? <h_content_encoding_sent>? <h_content_language_sent>? 'Content-Length: ' <content_length_sent> <crlf> <crlf> <sdp_sent>
-# TODO: RFC 2326 C.1 - descriptions the narrowed ANNOUNCE leaves out (nearest <sdp_publish>): codecs other than H.264 and PCMU, multicast c=, t=, b=, a=range and a=etag lines, session-level aggregate and '*' controls, gzip/deflate bodies;
-#   they are sent by <req_announce>; the tested servers answer them with 400, 406 or 415 and close the connection, so the narrowing is the way to the deeper states (Ready, Recording).
-# On the way to RECORD (deeper states) the tested servers accept an ANNOUNCE with a description of H.264 and/or PCMU with the Content-Base of the presentation and the controls of their streams
-# (other descriptions are refused with 400 or 406, which <req_announce> sends): this narrowing of <sdp_sent> is an exchange of its own.
-<req_announce_publish> ::= (<method_announce> ' ' <publish_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <sdp_content_publish>)
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<sdp_content_publish> ::= 'Content-Type: application/sdp' <crlf> <h_content_base_sent> 'Content-Length: ' <content_length_sent> <crlf> <crlf> <sdp_publish>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_publish> ::= 'v=0' <crlf> <sdp_o_sent> 's=' <sdp_name_sent> <crlf> 'c=IN IP4 0.0.0.0' <crlf> 't=0 0' <crlf> <sdp_publish_media>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_publish_media> ::= (<sdp_video_h264> <sdp_pub_control_0> | <sdp_audio_pcmu> <sdp_pub_control_0> | <sdp_video_h264> <sdp_pub_control_0> <sdp_audio_pcmu> <sdp_pub_control_1>)
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_pub_control_0> ::= 'a=control:' ('streamid=0' | <publish_url> '/streamid=0') <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_pub_control_1> ::= 'a=control:' ('streamid=1' | <publish_url> '/streamid=1') <crlf>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<parameter_names_content> ::= 'Content-Type: text/parameters' <crlf> <h_content_encoding_sent>? <h_content_language_sent>? 'Content-Length: ' <content_length_sent> <crlf> <crlf> <parameter_names>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<parameter_assignment_content> ::= 'Content-Type: text/parameters' <crlf> <h_content_encoding_sent>? <h_content_language_sent>? 'Content-Length: ' <content_length_sent> <crlf> <crlf> <parameter_assignments>
-# RFC 2326
-<content_length_sent> ::= <digits>
-
-# SETUP (10.4): the transport parameters are always indicated (C11). Header fields that only SETUP takes (Table 3) are optional in every form.
-<setup_extra_headers> ::= <h_cache_control_sent>? <h_blocksize_sent>? <h_if_modified_since_sent>? <h_if_match_sent>? <h_conference_sent>?
-# RFC 2326 10.4 SETUP
-<req_setup> ::= (<method_setup> ' ' <setup_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_transport_sent> <setup_extra_headers> <crlf>)
-# RFC 2326 10.4 SETUP
-<req_setup_record> ::= <method_setup> ' ' <publish_setup_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_transport_record_sent> <setup_extra_headers> <crlf>
-# RFC 2326 10.4 SETUP
-<req_setup_full> ::= <method_setup> ' ' <setup_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_transport_any_sent> <setup_extra_headers> <crlf>
-# RFC 2326 10.4 SETUP
-<req_setup_full_session> ::= <method_setup> ' ' <setup_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_transport_any_sent> <h_session_sent> <setup_extra_headers> <crlf>
-# The next stream of an announced presentation: RECORD needs every announced stream set up (10.11)
-<req_setup_record_again> ::= <method_setup> ' ' <publish_setup_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_transport_record_sent> <h_session_sent> <setup_extra_headers> <crlf>
-# RFC 2326 10.4 SETUP
-<req_setup_again> ::= <method_setup> ' ' <setup_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_transport_sent> <h_session_sent> <setup_extra_headers> <crlf>
-# A change of the transport of the stream already set up names that stream (10.4); the whole Transport rule is sent, as the state does not change
-<req_setup_second_session> ::= (<method_setup> ' ' <setup_url_same> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_transport_any_sent> <setup_extra_headers> <crlf>)
-# RFC 2326 10.4 SETUP
-<req_setup_change> ::= (<method_setup> ' ' <setup_url_same> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_transport_any_sent> <h_session_sent> <setup_extra_headers> <crlf>)
-# The same two requests with the Transport the tested servers accept (the whole rule above is refused by them with 461 or 400)
-<req_setup_second_narrow> ::= (<method_setup> ' ' <setup_url_same> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_transport_sent> <setup_extra_headers> <crlf>)
-# RFC 2326 10.4 SETUP
-<req_setup_change_narrow> ::= (<method_setup> ' ' <setup_url_same> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_transport_sent> <h_session_sent> <setup_extra_headers> <crlf>)
-# RFC 2326 10.4 SETUP
-<setup_url_same> ::= <rtsp_scheme> '://' <authority> <setup_path_same>
-# RFC 2326 10.4 SETUP
-<setup_path_same> ::= <abs_path> := recall_setup_path()
-where forall <r> in <reply_2xx_second_session>: new_session_differs(<r>)
-where forall <u> in <setup_url_same>: <u>.<setup_path_same> == last_setup_path_before(<u>)
-
-# PLAY (10.5), PAUSE (10.6), RECORD (10.11), TEARDOWN (10.7)
-<req_play> ::= (<method_play> ' ' <presentation_url_recalled> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent>
-    <h_range_play_sent>? <h_scale_sent>? <h_speed_sent>? <h_blocksize_sent>? <crlf>
-    | <method_play> ' ' <setup_url_same> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent>
-    <h_range_play_sent>? <h_scale_sent>? <h_speed_sent>? <h_blocksize_sent>? <crlf>)
-# A PLAY with a finite range, sent while the previous PLAY runs (10.5: queued behind it)
-<req_play_queued> ::= (<method_play> ' ' <presentation_url_recalled> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent>
-    <h_range_queued_sent> <crlf>
-    | <method_play> ' ' <setup_url_same> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent> <h_range_queued_sent> <crlf>)
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<h_range_queued_sent> ::= 'Range: ' <range_queued> <crlf>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<range_queued> ::= 'npt=' <npt_finite> | 'npt=' <npt_hhmmss_finite> | 'npt=' <npt_fraction_finite> | 'clock=' <utc_finite>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_pause> ::= (<method_pause> ' ' <presentation_url_recalled> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent>
-    <h_range_pause_sent>? <crlf>
-    | <method_pause> ' ' <setup_url_same> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent> <h_range_pause_sent>? <crlf>)
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_record> ::= (<method_record> ' ' <publish_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent>
-    <h_range_record_sent>? <h_scale_sent>? <crlf>
-    | <method_record> ' ' <publish_setup_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent> <h_range_record_sent>? <crlf>
-    | <method_record> ' ' <presentation_url_recalled> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent> <h_range_record_sent>? <crlf>)
-# TEARDOWN of the presentation URL ends the session (10.7); of a stream URL it stops that stream only and the session stays
-<req_teardown> ::= <method_teardown> ' ' <presentation_url_recalled> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent> <crlf>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_teardown_stream> ::= <method_teardown> ' ' <setup_url_same> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent> <crlf>
-
-# Blocksize (12.7, Table 3) is valid in all methods but OPTIONS and TEARDOWN: one exchange of its own carries it, outside and inside a session
-<req_blocksize> ::= <method_get_parameter> ' ' <presentation_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_blocksize_sent> <crlf>
-# RFC 2326
-<req_blocksize_session> ::= <method_get_parameter> ' ' <presentation_url_recalled> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent> <h_blocksize_sent> <crlf>
-
-# GET_PARAMETER (10.8), SET_PARAMETER (10.9)
-# Accept and Accept-Encoding are valid for the entity methods DESCRIBE and GET_PARAMETER (12.1, 12.2, Table 3)
-<req_get_parameter> ::= (<method_get_parameter> ' ' <presentation_url_recalled> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent> <h_accept_sent>? <h_accept_encoding_sent>? <crlf>
-    | <method_get_parameter> ' ' <presentation_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_accept_sent>? <h_accept_encoding_sent>? <crlf>
-    | <method_get_parameter> ' ' <setup_url_same> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent> <h_accept_sent>? <h_accept_encoding_sent>? <crlf>
-    | <method_get_parameter> ' ' <presentation_url_recalled> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent>
-      <parameter_names_content>)
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_set_parameter> ::= (<method_set_parameter> ' ' <presentation_url_recalled> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_sent>
-    (<parameter_assignment_content> | <parameter_assignment_content_gzip>)
-    | <method_set_parameter> ' ' <setup_url_same> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> (<parameter_assignment_content> | <parameter_assignment_content_gzip>))
-# TODO: RFC 2326 10.8, 10.9 - parameter names and values with a meaning (nearest <parameter_name>): the method is loosely defined by the RFC ("left to the implementation"); free values are sent.
-<parameter_names> ::= (<parameter_name> <crlf>){1,3}
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<parameter_assignments> ::= <parameter_assignment>{1,3}
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<parameter_assignment> ::= <parameter_name> ': ' <parameter_value> <crlf>
-# TODO: RFC 2326 10.9 - a SET_PARAMETER that sets a transport parameter (nearest <parameter_assignment>): 10.9 says transport parameters "MUST only be set with the SETUP command", so a request that sets one breaks the MUST and is not sent;
-#   the RFC defines no refusal for it. The server that sends one is rejected on the received side (<srv_set_parameter>, no_transport_parameters).
-# Transport parameters are set with SETUP only (10.9): no name of the Transport header or of one of its parameters is sent
-<parameter_name> ::= r'(?:[Aa](?:[Pp](?:[Pp](?:[Ee](?:[Nn](?:[Dd](?:[_a-z][_a-z]*)|[_a-ce-z][_a-z]*|)|[_a-mo-z][_a-z]*|)|[_a-df-z][_a-z]*|)|[_a-oq-z][_a-z]*|)|[_a-oq-z][_a-z]*|)|[Cc](?:[Ll](?:[Ii](?:[Ee](?:[Nn](?:[Tt](?:[_](?:[Pp](?:[Oo](?:[Rr](?:[Tt](?:[_a-z][_a-z]*)|[_a-su-z][_a-z]*|)|[_a-qs-z][_a-z]*|)|[_a-np-z][_a-z]*|)|[_a-oq-z][_a-z]*|)|[a-z][_a-z]*|)|[_a-su-z][_a-z]*|)|[_a-mo-z][_a-z]*|)|[_a-df-z][_a-z]*|)|[_a-hj-z][_a-z]*|)|[_a-km-z][_a-z]*|)|[Dd](?:[Ee](?:[Ss](?:[Tt](?:[Ii](?:[Nn](?:[Aa](?:[Tt](?:[Ii](?:[Oo](?:[Nn](?:[_a-z][_a-z]*)|[_a-mo-z][_a-z]*|)|[_a-np-z][_a-z]*|)|[_a-hj-z][_a-z]*|)|[_a-su-z][_a-z]*|)|[_b-z][_a-z]*|)|[_a-mo-z][_a-z]*|)|[_a-hj-z][_a-z]*|)|[_a-su-z][_a-z]*|)|[_a-rt-z][_a-z]*|)|[_a-df-z][_a-z]*|)|[Ii](?:[Nn](?:[Tt](?:[Ee](?:[Rr](?:[Ll](?:[Ee](?:[Aa](?:[Vv](?:[Ee](?:[Dd](?:[_a-z][_a-z]*)|[_a-ce-z][_a-z]*|)|[_a-df-z][_a-z]*|)|[_a-uw-z][_a-z]*|)|[_b-z][_a-z]*|)|[_a-df-z][_a-z]*|)|[_a-km-z][_a-z]*|)|[_a-qs-z][_a-z]*|)|[_a-df-z][_a-z]*|)|[_a-su-z][_a-z]*|)|[_a-mo-z][_a-z]*|)|[Ll](?:[Aa](?:[Yy](?:[Ee](?:[Rr](?:[Ss](?:[_a-z][_a-z]*)|[_a-rt-z][_a-z]*|)|[_a-qs-z][_a-z]*|)|[_a-df-z][_a-z]*|)|[_a-xz][_a-z]*|)|[_b-z][_a-z]*|)|[Mm](?:[Oo](?:[Dd](?:[Ee](?:[_a-z][_a-z]*)|[_a-df-z][_a-z]*|)|[_a-ce-z][_a-z]*|)|[Uu](?:[Ll](?:[Tt](?:[Ii](?:[Cc](?:[Aa](?:[Ss](?:[Tt](?:[_a-z][_a-z]*)|[_a-su-z][_a-z]*|)|[_a-rt-z][_a-z]*|)|[_b-z][_a-z]*|)|[_abd-z][_a-z]*|)|[_a-hj-z][_a-z]*|)|[_a-su-z][_a-z]*|)|[_a-km-z][_a-z]*|)|[_a-np-tv-z][_a-z]*|)|[Pp](?:[Oo](?:[Rr](?:[Tt](?:[_a-z][_a-z]*)|[_a-su-z][_a-z]*|)|[_a-qs-z][_a-z]*|)|[_a-np-z][_a-z]*|)|[Ss](?:[Ee](?:[Rr](?:[Vv](?:[Ee](?:[Rr](?:[_](?:[Pp](?:[Oo](?:[Rr](?:[Tt](?:[_a-z][_a-z]*)|[_a-su-z][_a-z]*|)|[_a-qs-z][_a-z]*|)|[_a-np-z][_a-z]*|)|[_a-oq-z][_a-z]*|)|[a-z][_a-z]*|)|[_a-qs-z][_a-z]*|)|[_a-df-z][_a-z]*|)|[_a-uw-z][_a-z]*|)|[_a-qs-z][_a-z]*|)|[Oo](?:[Uu](?:[Rr](?:[Cc](?:[Ee](?:[_a-z][_a-z]*)|[_a-df-z][_a-z]*|)|[_abd-z][_a-z]*|)|[_a-qs-z][_a-z]*|)|[_a-tv-z][_a-z]*|)|[Ss](?:[Rr](?:[Cc](?:[_a-z][_a-z]*)|[_abd-z][_a-z]*|)|[_a-qs-z][_a-z]*|)|[_a-df-np-rt-z][_a-z]*|)|[Tt](?:[Rr](?:[Aa](?:[Nn](?:[Ss](?:[Pp](?:[Oo](?:[Rr](?:[Tt](?:[_a-z][_a-z]*)|[_a-su-z][_a-z]*|)|[_a-qs-z][_a-z]*|)|[_a-np-z][_a-z]*|)|[_a-oq-z][_a-z]*|)|[_a-rt-z][_a-z]*|)|[_a-mo-z][_a-z]*|)|[_b-z][_a-z]*|)|[Tt](?:[Ll](?:[_a-z][_a-z]*)|[_a-km-z][_a-z]*|)|[_a-qsu-z][_a-z]*|)|[Uu](?:[Nn](?:[Ii](?:[Cc](?:[Aa](?:[Ss](?:[Tt](?:[_a-z][_a-z]*)|[_a-su-z][_a-z]*|)|[_a-rt-z][_a-z]*|)|[_b-z][_a-z]*|)|[_abd-z][_a-z]*|)|[_a-hj-z][_a-z]*|)|[_a-mo-z][_a-z]*|)|[_be-hjknoqrv-z][_a-z]*)'
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<parameter_value> ::= r'[a-z0-9_.]{1,16}'
-
-# Requests with a session that only an earlier session could have created (12.37): refused with 454
-# An object that needs no SETUP (multicast): the state machine starts at Ready (A.1, A.2)
-<req_play_without_setup> ::= (<method_play> ' ' <play_target_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent>
-    <h_range_play_sent>? <h_scale_sent>? <h_speed_sent>? <h_blocksize_sent>? <crlf>)
-# the object that needs no SETUP: PLAY names the presentation, the aggregate control URL of a description or a stream (10.5, C.1.1)
-<play_target_url> ::= <presentation_url> | <presentation_url_recalled> | <setup_url>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_play_unknown_session> ::= <method_play> ' ' <presentation_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_unknown> <crlf>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_pause_unknown_session> ::= <method_pause> ' ' <presentation_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_unknown> <crlf>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_record_unknown_session> ::= <method_record> ' ' <presentation_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_unknown> <crlf>
-# RFC 2326 10.5-10.7, 10.11 (PLAY, PAUSE, TEARDOWN, RECORD)
-<req_teardown_unknown_session> ::= <method_teardown> ' ' <presentation_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_unknown> <crlf>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_get_parameter_unknown_session> ::= <method_get_parameter> ' ' <presentation_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_unknown> <crlf>
-# RFC 2326 10.8 GET_PARAMETER, 10.9 SET_PARAMETER
-<req_set_parameter_unknown_session> ::= (<method_set_parameter> ' ' <presentation_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_session_unknown>
-    <parameter_assignment_content>)
-
-# An extension method (6.1, 10): a server that does not understand it answers 501
-<req_extension> ::= <extension_method> ' ' <presentation_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <crlf>
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<extension_method> ::= <method_xtest> | <method_xping> | <method_foobar> | <method_dummy_test>
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_xtest> ::= 'XTEST'
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_xping> ::= 'X-PING'
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_foobar> ::= 'FOOBAR'
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_dummy_test> ::= 'DUMMY_TEST'
-# Another RTSP version than 1.0 (3.1)
-<req_version> ::= <method_options> ' ' <uri_options> ' ' <rtsp_version_other> <crlf> <h_cseq_sent> <crlf>
-# TODO: RFC 2326 3.1 - RTSP-Version values: a version other than 1.0 is chosen from the major numbers 0, 1, 2, 3, 10, 99 and the minor numbers 0, 1, 2, 9, 10, 00 (leading zeros included); servers answer 505 or tolerate it.
-<rtsp_version_other> ::= <rtsp_version> := other_rtsp_version()
-# Credentials (RFC 9110 11.4): the accepting request sends the configured ones
-<req_auth> ::= (<method_describe> ' ' <presentation_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_accept_sent>
-    <h_authorization_valid> <crlf>)
-# RFC 2326 12.5 Authorization, RFC 9110 11 (authentication)
-<req_auth_wrong> ::= (<method_describe> ' ' <presentation_url> ' ' <rtsp_version_10> <crlf> <h_cseq_sent> <h_accept_sent>
-    <h_authorization_wrong> <crlf>)
-
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_options> ::= 'OPTIONS'
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_describe> ::= 'DESCRIBE'
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_announce> ::= 'ANNOUNCE'
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_setup> ::= 'SETUP'
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_play> ::= 'PLAY'
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_pause> ::= 'PAUSE'
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_teardown> ::= 'TEARDOWN'
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_get_parameter> ::= 'GET_PARAMETER'
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_set_parameter> ::= 'SET_PARAMETER'
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_record> ::= 'RECORD'
-# RFC 2326 6.1 Request-Line (Method, extension-method)
-<method_redirect> ::= 'REDIRECT'
-
-# Request-URI = "*" | absolute_URI (6.1); the URL of RTSP (3.2); host and port from the test setup
-<uri_options> ::= '*' | <presentation_url>
-# RFC 2326 3.2 RTSP URL, 6.1 Request-URI
-<presentation_url> ::= <rtsp_scheme> '://' <authority> <target_path>
-# RFC 2326 3.2 RTSP URL, 6.1 Request-URI
-<presentation_url_recalled> ::= <rtsp_scheme> '://' <authority> <presentation_path_recalled>
-# RFC 2326 10.4 SETUP
-<setup_url> ::= <rtsp_scheme> '://' <authority> <setup_path>
-# RFC 2326 3.2 RTSP URL, 6.1 Request-URI
-<publish_url> ::= <rtsp_scheme> '://' <authority> <publish_path>
-# The stream a SETUP or RECORD names is the one of the description announced earlier in the session (C.1.1)
-<publish_setup_url> ::= <rtsp_scheme> '://' <authority> <publish_setup_path>
-# RFC 2326 10.4 SETUP
-<publish_setup_path> ::= <abs_path> := publish_default_path()
-where forall <u> in <publish_setup_url>: <u>.<publish_setup_path> == announced_stream_path_before(<u>)
-# RFC 2326 3.2 RTSP URL, 6.1 Request-URI
-<unknown_url> ::= <rtsp_scheme> '://' <authority> '/' <unknown_name>
-# TODO: RFC 2326 3.2, 16 - the schemes rtspu (RTSP over UDP) and rtsps/TLS (nearest <rtsp_scheme>): both change the transport of the control connection (UDP datagrams, TLS records of RFC 8446 on their own port);
-#   each is a server setup of its own with a matching endpoint, none of the three servers is set up with one.
-<rtsp_scheme> ::= 'rtsp'
-# RFC 2326 3.2 RTSP URL, 6.1 Request-URI
-<authority> ::= r'[A-Za-z0-9.:\[\]-]+' := RTSP_AUTHORITY
-# RFC 2326 3.2 RTSP URL, 6.1 Request-URI
-<target_path> ::= <abs_path> := pick_target()
-# RFC 2326 3.2 RTSP URL, 6.1 Request-URI
-<publish_path> ::= <abs_path> := pick_publish_target()
-# RFC 2326 3.2 RTSP URL, 6.1 Request-URI
-<presentation_path_recalled> ::= <abs_path> := recall_presentation_path()
-where forall <u> in <presentation_url_recalled>: <u>.<presentation_path_recalled> == presentation_path_before(<u>)
-# RFC 2326 10.4 SETUP
-<setup_path> ::= <abs_path> := recall_setup_path()
-# RFC 2326 3.2 RTSP URL, 6.1 Request-URI
-<unknown_name> ::= r'[a-z]{3,10}'
-# RFC 2326 3.2 RTSP URL, 6.1 Request-URI
-<abs_path> ::= r'(/[A-Za-z0-9._~=!$&()*+,;:@%-]*)+'
-# RFC 2326 3.1, 6.1 RTSP-Version
-<rtsp_version_10> ::= <rtsp_version> := 'RTSP/1.0'
-# RFC 2326 3.1, 6.1 RTSP-Version
-<rtsp_version> ::= 'RTSP/' r'[0-9]+' '.' r'[0-9]+'
-
-# --------------------------------------------------------------------------------------------
-# Header fields that Fandango sends
-# --------------------------------------------------------------------------------------------
-# CSeq (12.17): one more than the last request
-# TODO: RFC 2326 9.2, 12.17 - a request resent without acknowledgement keeps its CSeq (nearest <h_cseq_sent>): the resend exists only over an unreliable
-#   transport (TCP forbids it in 9.2); every server endpoint of the test setup is TCP, the same messages over UDP need a server setup of their own with a UDP control endpoint.
-<h_cseq_sent> ::= 'CSeq: ' <cseq_next> <crlf>
-# RFC 2326 12.17 CSeq
-<cseq_next> ::= <cseq_value> := next_cseq()
-# Session (12.37): the identifier of the SETUP reply, sent without the timeout parameter (C9)
-# A reply without a Session header names a stream identified by other means (dynamic URLs, 12.37): the requests that follow carry none
-<h_session_sent> ::= <session_line>{session_count()}
-# RFC 2326 12.37 Session, 3.4 Session Identifiers
-<session_line> ::= 'Session: ' <session_recalled> <crlf>
-# RFC 2326 12.37 Session, 3.4 Session Identifiers
-<session_recalled> ::= <session_id> := recall_session()
-# RFC 2326 12.37 Session, 3.4 Session Identifiers
-<h_session_unknown> ::= 'Session: ' <session_id> <crlf>
-# Accept (12.1), Accept-Encoding, Accept-Language (12.2, 12.3)
-# TODO: RFC 2326 12.1-12.3 (HTTP: RFC 9110 12.5.1-12.5.4, 12.4.2) - Accept, Accept-Encoding and Accept-Language lists (nearest <accept_value>): the lists of the formal grammar are sent with one to four items, the weight with OWS around ";" as sent by <ows> (one space);
-#   media types, subtypes and codings are drawn from short lists of tokens by generators on the leaf tokens (<media_type_token>, <media_subtype_token>, <coding_token>), language subtags are random alphanumerics;
-#   longer lists, empty list elements and the tab as OWS are left out (the servers pick a body or a language from the first items; no other behaviour depends on the length).
-<h_accept_sent> ::= 'Accept: ' <accept_value> <crlf>
-# RFC 2326
-<accept_value> ::= <accept_item> (',' <ows> <accept_item>){0,3}
-# RFC 2326
-<accept_item> ::= <media_range> <weight>?
-# RFC 2326 12.1-12.3 Accept, Accept-Encoding, Accept-Language
-<media_range> ::= <media_type_token> '/' <media_subtype_token> <media_range_param>{0,2}
-# RFC 2326 12.16 Content-Type (RFC 9110 8.3.1)
-<media_type_token> ::= <token> := random.choice(['application', 'application', '*', 'text', 'video', 'audio', 'x-test'])
-# RFC 2326
-<media_subtype_token> ::= <token> := random.choice(['sdp', 'sdp', '*', 'rtsl', 'mheg', 'parameters', 'x-test', 'octet-stream'])
-# RFC 2326 12.1-12.3 Accept, Accept-Encoding, Accept-Language
-<media_range_param> ::= <ows> ';' <ows> <media_range_param_name> '=' (<token> | <quoted_string>)
-# RFC 2326 12.1-12.3 Accept, Accept-Encoding, Accept-Language
-<media_range_param_name> ::= r"(?:[Qq](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-PR-Z\^-pr-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)"
-# weight = OWS ";" OWS "q=" qvalue; qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
-<weight> ::= <ows> ';' <ows> 'q=' <qvalue>
-# RFC 2326
-<qvalue> ::= ('0' ('.' <qdigit>{0,3})? | '1' ('.' '0'{0,3})?)
-# RFC 2326
-<qdigit> ::= r'[0-9]'
-# RFC 2326 12.1-12.3 Accept, Accept-Encoding, Accept-Language
-<h_accept_encoding_sent> ::= 'Accept-Encoding: ' <accept_encoding_value> <crlf>
-# RFC 2326
-<accept_encoding_value> ::= <coding_item> (',' <ows> <coding_item>){0,3}
-# RFC 2326
-<coding_item> ::= <coding_token> <weight>?
-# RFC 2326
-<coding_token> ::= <token> := random.choice(['gzip', 'identity', 'deflate', '*', 'compress', 'x-gzip', 'br'])
-# RFC 2326 12.1-12.3 Accept, Accept-Encoding, Accept-Language
-<h_accept_language_sent> ::= 'Accept-Language: ' <language_item> (',' <ows> <language_item>){0,3} <crlf>
-# language-range = (1*8ALPHA *("-" 1*8alphanum)) / "*"
-<language_item> ::= <language_range> <weight>?
-# RFC 2326 12.1-12.3 Accept, Accept-Encoding, Accept-Language
-<language_range> ::= (r'[A-Za-z]{1,8}' ('-' r'[A-Za-z0-9]{1,8}'){0,3} | '*')
-# If-Modified-Since (12.23)
-<h_if_modified_since_sent> ::= 'If-Modified-Since: ' <imf_fixdate> <crlf>
-# Require, Proxy-Require (12.32, 12.27, 3.8)
-<h_require_sent> ::= 'Require: ' <option_tag_list> <crlf>
-# RFC 2326 12.32 Require, 12.27 Proxy-Require, 3.8 Option Tags
-<h_proxy_require_sent> ::= 'Proxy-Require: ' <option_tag_list> <crlf>
-# RFC 2326 12.32 Require, 12.27 Proxy-Require, 3.8 Option Tags
-<option_tag_list> ::= <option_tag> (',' <option_tag>){0,2}
-# RFC 2326 12.32 Require, 12.27 Proxy-Require, 3.8 Option Tags
-<option_tag> ::= r'[a-z]{2,8}\.[a-z]{2,8}\.[a-z]{2,8}'
-# Timestamp (12.38), User-Agent, From, Referer, Bandwidth (12.6), Date, Via
-<h_timestamp_sent> ::= 'Timestamp: ' <timestamp_number> <crlf>
-# RFC 2326 12.41 User-Agent, 12.20 From, 12.30 Referer, 12.43 Via, 8.1 extension-header
-<h_user_agent_sent> ::= 'User-Agent: ' <product> <crlf>
-# RFC 2326 12.41 User-Agent, 12.20 From, 12.30 Referer, 12.43 Via, 8.1 extension-header
-<product> ::= <token> '/' <token>
-# TODO: RFC 2326 12.20, 12.30, 12.41, 12.43 - shapes of From, Referer, User-Agent and Via (nearest <h_from_sent>, <h_referer_sent>, <h_user_agent_sent>, <h_via_sent>): servers store or ignore these
-#   informational headers; one shape of each (mailbox, absolute http URI, product, protocol and host) is sent; comments, product lists and Via chains are left out.
-<h_from_sent> ::= 'From: ' <mailbox> <crlf>
-# RFC 2326 12.41 User-Agent, 12.20 From, 12.30 Referer, 12.43 Via, 8.1 extension-header
-<mailbox> ::= r'[a-z]{1,8}' '@' r'[a-z]{2,8}' '.' r'[a-z]{2,3}'
-# RFC 2326 12.41 User-Agent, 12.20 From, 12.30 Referer, 12.43 Via, 8.1 extension-header
-<h_referer_sent> ::= 'Referer: http://' r'[a-z]{2,8}' '.example/' r'[a-z]{1,8}' <crlf>
-# RFC 2326 12.6 Bandwidth
-<h_bandwidth_sent> ::= 'Bandwidth: ' <digits> <crlf>
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<h_date_sent> ::= 'Date: ' <imf_fixdate> <crlf>
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<h_expires_sent> ::= 'Expires: ' (<imf_fixdate> | <expires_invalid>) <crlf>
-# 12.19: a value in any other format, "0" included, counts as already expired
-<expires_invalid> ::= '0' | r'[a-z]{3,8}'
-# TODO: RFC 2326 12.24, RFC 9110 5.6.7 - the date of Last-Modified (nearest <h_last_modified_sent>): a date in the past (years 1990-2023, days 01-28 of every month) in each of the three HTTP-date formats, built from the parts of the shared date rules with the weekday
-#   computed from the date (an equality); a later date is left out because it could not be earlier than Date (C32), and so are the days 29-31.
-<h_last_modified_sent> ::= 'Last-Modified: ' (<imf_fixdate_past> | <rfc850_date_past> | <asctime_date_past>) <crlf>
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<imf_fixdate_past> ::= <day_name> ',' ' ' <day_of_month_past> ' ' <month> ' ' <year4_past> ' ' <time_of_day> ' ' 'GMT'
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<rfc850_date_past> ::= <day_name_long> ',' ' ' <day_of_month_past> '-' <month> '-' <year2_past> ' ' <time_of_day> ' ' 'GMT'
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<asctime_date_past> ::= <day_name> ' ' <month> ' ' <day_of_month_past> ' ' <time_of_day> ' ' <year4_past>
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<day_of_month_past> ::= r'(?:0[1-9]|1[0-9]|2[0-8])'
-# RFC 2326
-<year4_past> ::= r'[0-9]{4}' := str(random.randint(1990, 2023))
-# RFC 2326
-<year2_past> ::= r'[0-9]{2}' := "%02d" % random.choice(list(range(90, 100)) + list(range(0, 24)))
-where forall <d> in <imf_fixdate_past>: <d>.<day_name> == past_weekday(<d>, "imf")
-where forall <d> in <rfc850_date_past>: <d>.<day_name_long> == past_weekday(<d>, "rfc850")
-where forall <d> in <asctime_date_past>: <d>.<day_name> == past_weekday(<d>, "asctime")
-# TODO: RFC 2326 13 - caching with a proxy cache (nearest <h_via_sent>): a cache is a third party on the path.
-# TODO: RFC 2326 12.12, RFC 9110 8.4 - content codings other than gzip and deflate and lists of codings (nearest <h_content_encoding_sent>): ANNOUNCE (gzip, deflate) and SET_PARAMETER (gzip) bodies are coded by a converter pair, compress/x-gzip and coding lists are left out.
-# Content-Encoding (12.12), Content-Language (12.13): the body is sent as it is (identity); a compressed body is not produced
-<h_content_base_sent> ::= 'Content-Base: ' <publish_url> '/' <crlf>
-# RFC 2326
-<h_content_location_sent> ::= 'Content-Location: ' <publish_url> '/' <crlf>
-# The broad ANNOUNCE (and every description) names its base in any of the forms RFC 1808 resolves differently: with and without the trailing slash, one directory deeper, and (Content-Location only,
-# RFC 9110 8.7: absolute or partial URI) as a relative reference to the request URL. The narrowed ANNOUNCE of the publishing path (<req_announce_publish>) sends <h_content_base_sent>.
-# TODO: RFC 2326 C.1.1 - a base that names another host or another scheme (nearest <base_any_sent>): the streams it resolves to live on another server, a second connection that the test setup does not hold (a session is one connection).
-<h_content_base_any_sent> ::= 'Content-Base: ' <base_any_sent> <crlf>
-# RFC 2326
-<h_content_location_any_sent> ::= 'Content-Location: ' (<base_any_sent> | <location_relative_sent>) <crlf>
-# RFC 2326
-<base_any_sent> ::= <publish_url> '/' | <publish_url> | <publish_url> '/' <base_dir_sent> '/' | <publish_url> '/?' <control_query>
-# RFC 2326
-<location_relative_sent> ::= <base_dir_sent> '/' | './' | '../' <base_dir_sent> '/'
-# RFC 2326
-<base_dir_sent> ::= r'[a-z]{3,8}'
-# RFC 2326
-<h_content_encoding_sent> ::= 'Content-Encoding: identity' <crlf>
-# RFC 2326
-<h_content_language_sent> ::= 'Content-Language: ' <language_range_plain> <crlf>
-# RFC 2326 12.1-12.3 Accept, Accept-Encoding, Accept-Language
-<language_range_plain> ::= r'[a-z]{2}' ('-' r'[a-z]{2}')?
-# RFC 2326 12.41 User-Agent, 12.20 From, 12.30 Referer, 12.43 Via, 8.1 extension-header
-<h_via_sent> ::= 'Via: RTSP/1.0 ' <reg_name> <crlf>
-# RFC 2326 12.41 User-Agent, 12.20 From, 12.30 Referer, 12.43 Via, 8.1 extension-header
-<h_extension_sent> ::= 'X-' r'[A-Za-z]{2,10}' ': ' r'[A-Za-z0-9]{1,10}' <crlf>
-# Cache-Control (12.8), Blocksize (12.7), Conference (12.9), If-Match (12.22)
-# TODO: RFC 2326 12.8 - cache-directive forms (nearest <h_cache_control_sent>): one to three directives per header, each derived by the shared rule <cache_directive> (every fixed string of the formal grammar, max-age with a delta,
-#   and the extension forms with random tokens); nothing of the rule is left out, only longer lists (the number of directives a server evaluates does not change what it does).
-<h_cache_control_sent> ::= 'Cache-Control: ' <cache_directive> (',' <ows> <cache_directive>){0,2} <crlf>
-# RFC 2326 12.7 Blocksize
-<h_blocksize_sent> ::= 'Blocksize: ' <blocksize_value> <crlf>
-# 12.7: the size is a positive decimal number; a syntactically invalid value is refused with 416
-<blocksize_value> ::= <blocksize_number> | <blocksize_invalid>
-# RFC 2326 12.7 Blocksize
-<blocksize_number> ::= <digits> := str(random.choice([512, 1024, 1400, 4096, 1, 65535, 100000]))
-# RFC 2326 12.7 Blocksize
-<blocksize_invalid> ::= (r'[a-z]{1,6}' | '-' <digits> | <digits> '.' <digits> | '0x' r'[0-9a-f]{1,4}')
-# RFC 2326 12.9 Conference, 3.3 Conference Identifiers
-<h_conference_sent> ::= 'Conference: ' <conference_id> <crlf>
-# conference-id = 1*xchar (12.9, 15.1): the first Conference header of a session draws the id from the grammar, every later one repeats it (an equality with the earlier header)
-# TODO: RFC 2326 12.9 - the conference identifiers (nearest <conference_id>): the identifier cannot change within a session (3.3), a server that does not know it answers 452 (<code_452>), which every reply class accepts;
-#   a second, different identifier within one session is left out.
-<conference_id> ::= <xchar>+
-where forall <h> in <h_conference_sent>: <h>.<conference_id> == conference_before(<h>)
-# RFC 2326
-<xchar> ::= <unreserved> | <reserved> | <escape>
-# RFC 2326
-<unreserved> ::= <alpha> | <digit> | <safe> | <extra>
-# RFC 2326
-<safe> ::= '$' | '-' | '_' | '.' | '+'
-# RFC 2326
-<extra> ::= '!' | '*' | "'" | '(' | ')' | ','
-# RFC 2326
-<reserved> ::= ';' | '/' | '?' | ':' | '@' | '&' | '='
-# RFC 2326
-<escape> ::= '%' <hex> <hex>
-# RFC 2326
-<alpha> ::= r'[A-Za-z]'
-# RFC 2326
-<digit> ::= r'[0-9]'
-# RFC 2326
-<hex> ::= r'[0-9A-Fa-f]'
-
-# RFC 2326 12.22 If-Match, 12.23 If-Modified-Since
-<h_if_match_sent> ::= 'If-Match: ' <if_match_value> <crlf>
-# RFC 2326
-<if_match_value> ::= '*' | <entity_tag_item> (',' <entity_tag_item>){0,2}
-# RFC 2326 12.22 If-Match, 12.23 If-Modified-Since
-<entity_tag_item> ::= <entity_tag_recalled> | 'W/' <entity_tag_recalled>
-# The tag of the description (a=etag, C.1.8) is recalled; the others never match
-<entity_tag_recalled> ::= '"' <etag_recalled> '"'
-# RFC 2326
-<etag_recalled> ::= <etag_chars> := recall_etag()
-# RFC 2326
-<etag_chars> ::= r'[\x21\x23-\x7e]+'
-where forall <e> in <entity_tag_recalled>: <e>.<etag_recalled> == last_etag_before(<e>)
-# Proxy-Authorization (RFC 9110 11.7.2)
-<h_proxy_authorization_sent> ::= 'Proxy-Authorization: Basic ' <basic_credentials_valid> <crlf>
-# Authorization (RFC 9110 11.6.2)
-# TODO: RFC 2326 16, D.2.2 - Digest authentication (nearest <h_authorization_valid>): the Digest scheme is defined by RFC 7616/2617, which refs/spec does not contain and which the allowed
-#   sources do not give; the challenge is parsed (<challenge_list>), only Basic credentials are sent.
-# TODO: RFC 2326 12.40, 12.27 - Proxy-Require answered by a proxy with 551 (nearest <h_proxy_require_sent>): a proxy is a third party on the path; the servers under test are no proxies.
-# TODO: RFC 2326 12.5, RFC 9110 11.6.2 - the Basic credentials (nearest <basic_credentials_valid>): the scheme is defined by RFC 7617, which refs/spec does not contain (manifest: over_budget);
-#   the user-pass is sent as base64 of "user:password" from the configured credentials, received Authorization headers (S->C requests) are not parsed beyond <token68>.
-<h_authorization_valid> ::= 'Authorization: Basic ' <basic_credentials_valid> <crlf>
-# RFC 2326 12.5 Authorization, RFC 9110 11 (authentication)
-<h_authorization_wrong> ::= 'Authorization: Basic ' <basic_credentials_wrong> <crlf>
-# RFC 2326 12.5 Authorization, RFC 9110 11 (authentication)
-<basic_credentials_valid> ::= <token68> := basic_credentials(RTSP_USER, RTSP_PASSWORD)
-# RFC 2326 12.5 Authorization, RFC 9110 11 (authentication)
-<basic_credentials_wrong> ::= <token68> := basic_credentials(RTSP_USER, RTSP_PASSWORD + "x")
-# RFC 2326 12.5 Authorization, RFC 9110 11 (authentication)
-<token68> ::= r'[A-Za-z0-9._~+/-]+=*'
-
-# Range (12.29, 3.5-3.7): the sent forms are narrowed from the shared rules <range_value>, <ranges_specifier>, <npt_range>, <smpte_range> and <utc_range>
-# TODO: RFC 2326 12.29, 3.5-3.7 - Range forms the sent header leaves out (nearest <range_play_value>): byte ranges ("MUST NOT be used", 12.29); npt-sec and hh:mm:ss values beyond a few magnitudes
-#   (a start beyond the media is sent as <npt_far>, which the servers refuse with 457 or 416); more than two ranges-specifiers in a list; the end of a finite range is the start plus 3 s (an equality), beyond the media (<npt_beyond>), before the start (<npt_backwards> in integer seconds) or "now" as the start;
-#   other ends and a backwards range in hh:mm:ss are left out (they lead to the same refusals).
-<h_range_play_sent> ::= 'Range: ' <range_play_value> <crlf>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<range_play_value> ::= <range_play_item> (',' <range_play_item>)? (';time=' <utc_time_param>)?
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<utc_time_param> ::= <utc_start_sent>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<range_play_item> ::= <npt_range_play> | <smpte_range_play> | <utc_range_play>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_range_play> ::= 'npt=' (<npt_time_play> '-' | '-' <npt_time_play> | <npt_finite> | <npt_hhmmss_finite> | <npt_fraction_finite> | <npt_second> '-' <npt_now> | <npt_now> '-' (<npt_second> | <npt_far>) | <npt_beyond> | <npt_backwards>)
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_time_play> ::= <npt_second> | <npt_second_fraction> | <npt_far> | <npt_hhmmss_small> | <npt_now>
-# the sent values are built from the leaves of the shared rules; a generator sits on a leaf only
-<npt_hhmmss_small> ::= <npt_hours_small> ':' <npt_minutes_any> ':' <npt_seconds_any> '.' <npt_fraction_digit>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_far> ::= <npt_int_far>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_int_far> ::= <npt_int> := str(random.choice([100000, 2147483647, 99999999]))
-# a finite range whose end lies beyond the media (the server clips it or stops at the end), and one that ends before its start
-<npt_beyond> ::= (<npt_second> | <npt_second_fraction> | <npt_hhmmss_small>) '-' (<npt_far> | <npt_hhmmss_far>)
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_hhmmss_far> ::= <npt_hours_far> ':' <npt_minutes_any> ':' <npt_seconds_any>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_backwards> ::= <npt_late> '-' <npt_early>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_late> ::= <npt_int> := str(random.randint(4, 9))
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_early> ::= <npt_int> := str(random.randint(0, 3))
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_hhmmss_finite> ::= <npt_hhmmss_start> '-' <npt_hhmmss_end>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_hhmmss_start> ::= <npt_hours_start> ':' <npt_minutes_start> ':' <npt_seconds_any>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_hhmmss_end> ::= <npt_hhmmss>
-where forall <r> in <npt_hhmmss_finite>: <r>.<npt_hhmmss_end> == time_plus(<r>.<npt_hhmmss_start>, 3)
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_fraction_finite> ::= <npt_fraction_start> '-' <npt_fraction_end>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_fraction_start> ::= <npt_int_small> '.' <npt_fraction_digit_nonzero>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_fraction_end> ::= <npt_sec>
-where forall <r> in <npt_fraction_finite>: <r>.<npt_fraction_end> == sec_plus(<r>.<npt_fraction_start>, 3)
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_finite> ::= <npt_start> '-' <npt_end>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_start> ::= <npt_int_small>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_end> ::= <npt_sec>
-where forall <r> in <npt_finite>: <r>.<npt_end> == str(int(<r>.<npt_start>) + 3)
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_second> ::= <npt_int_small>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_second_fraction> ::= <npt_int_small> '.' <npt_fraction_digit>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_int_small> ::= <npt_int> := str(random.randint(0, 5))
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_fraction_digit> ::= <npt_fraction_digits> := str(random.randint(0, 9))
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_fraction_digit_nonzero> ::= <npt_fraction_digits> := str(random.randint(1, 9))
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_hours_small> ::= <npt_hours> := str(random.randint(0, 2))
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_hours_far> ::= <npt_hours> := str(random.choice([10, 24, 99]))
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_hours_start> ::= <npt_hours> := str(random.choice([0, 0, 1, 12]))
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_minutes_start> ::= <npt_minutes> := "%02d" % random.choice([0, 0, 59, 30])
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_minutes_any> ::= <npt_minutes> := "%02d" % random.randint(0, 59)
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_seconds_any> ::= <npt_seconds> := "%02d" % random.randint(0, 59)
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_range_play> ::= <smpte_type> '=' (<smpte_time_start> '-' | <smpte_frames_start> '-' | <smpte_finite> | <smpte_frames_finite>)
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_time_start> ::= <smpte_hours_zero> ':' <smpte_minutes_zero> ':' <smpte_seconds_small>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_frames_start> ::= <smpte_hours_zero> ':' <smpte_minutes_zero> ':' <smpte_seconds_small> ':' <smpte_frames_small> '.' <smpte_subframes_any>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_hours_zero> ::= <smpte_hours> := "00"
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_minutes_zero> ::= <smpte_minutes> := "00"
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_seconds_small> ::= <smpte_seconds> := "%02d" % random.randint(0, 5)
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_frames_small> ::= <smpte_frames> := "%02d" % random.randint(0, 24)
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_subframes_any> ::= <smpte_subframes> := "%02d" % random.randint(0, 99)
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_finite> ::= <smpte_time_start> '-' <smpte_time_end>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_frames_finite> ::= <smpte_frames_start> '-' <smpte_time_end>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_time_end> ::= <smpte_time>
-where forall <r> in <smpte_finite>: <r>.<smpte_time_end> == time_plus(<r>.<smpte_time_start>, 3)
-where forall <r> in <smpte_frames_finite>: <r>.<smpte_time_end> == time_plus(<r>.<smpte_frames_start>, 3)
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<utc_range_play> ::= 'clock=' (<utc_start_sent> '-' | <utc_finite>)
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<utc_finite> ::= <utc_start_sent> '-' <utc_end_sent>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<utc_start_sent> ::= <utc_date_sent> 'T' <utc_clock_sent> ('.' <utc_fraction_sent>)? 'Z'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<utc_date_sent> ::= <utc_date> := random.choice(["20200101", "20200101", "20990101", "19961108"])
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<utc_clock_sent> ::= <utc_clock> := random.choice(["000000", "000000", "142300"])
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<utc_fraction_sent> ::= <utc_fraction> := "25"
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<utc_end_sent> ::= <utc_datetime>
-where forall <r> in <utc_finite>: <r>.<utc_end_sent> == utc_plus(<r>.<utc_start_sent>, 10)
-# PAUSE has exactly one time point (10.6, C22): a time of any unit of 3.5-3.7
-<h_range_pause_sent> ::= 'Range: ' <pause_point> (';time=' <utc_time_param>)? <crlf>
-# RFC 2326
-<pause_point> ::= 'npt=' <npt_time_play> | <smpte_type> '=' (<smpte_time_start> | <smpte_frames_start>) | 'clock=' <utc_start_sent>
-# RECORD: absolute time, open or finite (10.11)
-<h_range_record_sent> ::= 'Range: ' <utc_range_record> (';time=' <utc_time_param>)? <crlf>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<utc_range_record> ::= 'clock=' (<utc_start_sent> '-' | <utc_finite>)
-# RFC 2326 12.34 Scale
-<h_scale_sent> ::= 'Scale: ' <scale_chosen> <crlf>
-# TODO: RFC 2326 12.34, 12.35 - Scale and Speed values (nearest <scale_chosen>, <speed_chosen>): a sample of signs, magnitudes and spellings of the shared rule is sent (including the invalid zero speed);
-#   the servers answer a value they cannot honour with 406/456 or clamp it, which the replies accept.
-<scale_chosen> ::= <scale_value> := random.choice(["1", "2", "0.5", "-1", "1.0", "-3.5", "0", "100", "1.", "-0.25", "0001", "1000000"])
-# RFC 2326 12.35 Speed
-<h_speed_sent> ::= 'Speed: ' <speed_chosen> <crlf>
-# RFC 2326 12.35 Speed
-<speed_chosen> ::= <speed_value> := random.choice(["1", "2.5", "1.0", "0.5", "10", "0", "2.", "0.001", "1000000"])
-
-# Transport (12.39). The accepted forms of the servers are put together from the rules the replies share.
-<h_transport_sent> ::= 'Transport: ' <transport_sent> <crlf>
-# RFC 2326 12.39 Transport
-<h_transport_record_sent> ::= 'Transport: ' <transport_record> <crlf>
-# RFC 2326 12.39 Transport
-<h_transport_any_sent> ::= 'Transport: ' <transport_list> <crlf>
-# TODO: RFC 2326 12.39 - transport-specs the accepted request leaves out (nearest <transport_sent>): destination, source, layers, ssrc, port and ttl on a unicast spec, mode lists, other lower transports.
-#   They are sent by <req_setup_full> with the full rule <transport_list>; the tested servers refuse them with 461 (<code_461>) or 400, which <reply_err> accepts.
-<transport_sent> ::= (<transport_udp_unicast> | <transport_tcp_interleaved> | <transport_udp_unicast_mode>
-    | <transport_tcp_unicast_list> | <transport_both_cast>)
-# RFC 2326 12.39 Transport
-<transport_udp_unicast> ::= <transport_name> '/' <transport_profile> <tp_unicast> <tp_client_port_pair>
-# RFC 2326 12.39 Transport
-<transport_udp_unicast_mode> ::= <transport_name> '/' <transport_profile> '/' <lower_udp> <tp_unicast> <tp_client_port_pair> <tp_mode_play>
-# RFC 2326 12.39 Transport
-<transport_tcp_interleaved> ::= <transport_name> '/' <transport_profile> '/' <lower_tcp> <tp_unicast> <tp_interleaved_pair>
-# RFC 2326 12.39 Transport
-<transport_tcp_unicast_list> ::= <transport_tcp_interleaved> ',' <transport_udp_unicast>
-# A client that handles both unicast and multicast sends two full transport-specs (C13)
-<transport_both_cast> ::= <transport_udp_unicast> ',' <transport_multicast>
-# RFC 2326 12.39 Transport
-<transport_multicast> ::= <transport_name> '/' <transport_profile> <tp_multicast> <tp_destination_multicast> <tp_ttl_sent> <tp_port_pair>
-# TODO: RFC 2326 12.39 - transport-specs of a recording SETUP the narrowed request leaves out (nearest <transport_record>): destination, source, ssrc, ttl, layers, port, multicast and lists; <req_setup_full> sends the whole rule and the servers refuse those forms for RECORD with 461 or 400.
-<transport_record> ::= (<transport_name> '/' <transport_profile> '/' <lower_tcp> <tp_unicast> <tp_interleaved_pair> <tp_mode_record>
-    | <transport_name> '/' <transport_profile> <tp_unicast> <tp_client_port_pair> <tp_mode_record>
-    | <transport_name> '/' <transport_profile> '/' <lower_tcp> <tp_unicast> <tp_interleaved_pair> <tp_mode_record> <tp_append>)
-# RFC 2326 12.39 Transport
-<tp_client_port_pair> ::= ';client_port=' <port_even> '-' <port_odd>
-# RFC 2326 12.39 Transport
-<tp_port_pair> ::= ';port=' <port_even> '-' <port_odd>
-# RFC 2326 12.39 Transport
-<tp_interleaved_pair> ::= ';interleaved=' <channel_even> '-' <channel_odd>
-# RFC 2326 12.39 Transport
-<tp_mode_play> ::= ';mode=PLAY'
-# RFC 2326 12.39 Transport
-<tp_mode_record> ::= ';mode=RECORD'
-# RFC 2326 12.39 Transport
-<tp_destination_multicast> ::= ';destination=' <multicast_address>
-# RFC 2326
-<multicast_address> ::= <address> := multicast_address_pick()
-# RFC 2326
-<multicast_ipv4> ::= <address> := multicast_address_pick(False)
-# RFC 2326 12.39 Transport
-<tp_ttl_sent> ::= ';ttl=' <ttl_sent>
-# RFC 2326
-<ttl_sent> ::= <ttl_number> := str(random.randint(1, 255))
-# RFC 2326 12.39 Transport
-<port_even> ::= <port> := str(random.randrange(20000, 60000, 2))
-# RFC 2326 12.39 Transport
-<port_odd> ::= <port>
-# RFC 2326 12.39 Transport
-<channel_even> ::= <channel> := str(random.randrange(0, 100, 2))
-# RFC 2326 12.39 Transport
-<channel_odd> ::= <channel>
-where forall <p> in <tp_client_port_pair>: <p>.<port_odd> == str(int(<p>.<port_even>) + 1)
-where forall <p> in <tp_port_pair>: <p>.<port_odd> == str(int(<p>.<port_even>) + 1)
-where forall <p> in <tp_interleaved_pair>: <p>.<channel_odd> == str(int(<p>.<channel_even>) + 1)
-where forall <m> in <sdp_content>: <m>.<content_length_sent> == str(len(bytes(<m>.<sdp_sent>)))
-where forall <m> in <sdp_content_publish>: <m>.<content_length_sent> == str(len(bytes(<m>.<sdp_publish>)))
-where forall <m> in <sdp_content_gzip>: <m>.<content_length_sent> == str(len(bytes(<m>.<sdp_gzip>)))
-where forall <m> in <sdp_content_deflate>: <m>.<content_length_sent> == str(len(bytes(<m>.<sdp_deflate>)))
-where forall <m> in <parameter_assignment_content_gzip>: <m>.<content_length_sent> == str(len(bytes(<m>.<parameter_gzip>)))
-where forall <m> in <parameter_names_content>: <m>.<content_length_sent> == str(len(bytes(<m>.<parameter_names>)))
-where forall <m> in <parameter_assignment_content>: <m>.<content_length_sent> == str(len(bytes(<m>.<parameter_assignments>)))
-
-# Session description Fandango announces (Appendix C): every control form of C.1.1 (session-level aggregate, relative, absolute, "*", none for a single stream),
-# several payload types with their rtpmap/fmtp lines, c=/t=/b= variants, a=range in any unit and a=etag. The SETUP that follows names the streams by these controls
-# (<publish_setup_url>: its path is computed from the ANNOUNCE of the session).
-# TODO: RFC 2326 C.1.2-C.1.4 - media types and encodings beyond the six listed (nearest <sdp_codec_set>): the description content is the media format (RFC 4566 and the payload RFCs), another protocol;
-#   a sample of video and audio codecs with their rtpmap/fmtp lines is sent, the received side takes every line (<sdp_description>).
-<sdp_sent> ::= 'v=0' <crlf> <sdp_o_sent> 's=' <sdp_name_sent> <crlf> <sdp_c_sent> <sdp_b_sent>? <sdp_t_sent> <sdp_range_sent>? <sdp_etag_sent>? <sdp_aggregate_sent>? <sdp_media_set>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_c_sent> ::= 'c=IN IP4 0.0.0.0' <crlf> | 'c=IN IP4 ' <multicast_ipv4> '/' <ttl_value> <crlf>
-# RFC 2326
-<ttl_value> ::= r'(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_b_sent> ::= 'b=AS:' <digits> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_t_sent> ::= 't=0 0' <crlf> | 't=2873397496 2873404696' <crlf> | 't=2873397496 0' <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_range_sent> ::= 'a=range:' <range_play_item> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_etag_sent> ::= 'a=etag:' <etag_text> <crlf>
-# RFC 2326
-<etag_text> ::= r'[a-z0-9]{1,16}'
-# TODO: RFC 2326 C.1.1 - a session-level a=control that names another host or another scheme (nearest <sdp_aggregate_sent>): RECORD/PAUSE/TEARDOWN for it would go to another server, a second connection that the test setup does not hold (a session is one connection).
-<sdp_aggregate_sent> ::= 'a=control:' (<publish_url> | <publish_url> '/' | '*' | <aggregate_relative> | <publish_path> '/') <crlf>
-# RFC 2326
-<aggregate_relative> ::= 'aggregate' | 'presentation' | './' | 'live/' | '../' | '?' <control_query>
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<sdp_o_sent> ::= 'o=' <sdp_user> ' ' <digits> ' ' <digits> ' IN IP4 127.0.0.1' <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_user> ::= '-' | r'[a-z]{2,8}'
-# RFC 2326 10.3 ANNOUNCE, Appendix C (SDP)
-<sdp_name_sent> ::= r'[A-Za-z0-9 ]{1,16}'
-# One stream with or without its own a=control (C.3), or two streams that each have one (C.2)
-<sdp_media_set> ::= (<sdp_stream_0> | <sdp_codec_set> | <sdp_stream_0> <sdp_stream_1>)
-# a=range at media level when the streams differ in duration (C.1.5)
-<sdp_stream_0> ::= <sdp_codec_set> <sdp_range_sent>? <sdp_control_0>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_stream_1> ::= <sdp_codec_audio> <sdp_range_sent>? <sdp_control_1>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_control_0> ::= 'a=control:' <control_form_0> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_control_1> ::= 'a=control:' <control_form_1> <crlf>
-# TODO: RFC 2326 C.1.1 - a media-level a=control that names another host or another scheme (nearest <control_form_0>, <control_form_1>): the SETUP for it would go to another server, a second connection that the test setup does not hold (a session is one connection).
-#   Sent are the leaf names streamid=N / trackID=N, the absolute publish URL, absolute-path, dot-segment and query references and "*".
-<control_form_0> ::= 'streamid=0' | 'trackID=0' | <publish_url> '/streamid=0' | '*' | <publish_path> '/streamid=0' | '../streamid=0' | 'streamid=0?' <control_query>
-# RFC 2326 3.2 RTSP URL, 6.1 Request-URI
-<control_form_1> ::= 'streamid=1' | 'trackID=1' | <publish_url> '/streamid=1' | <publish_path> '/streamid=1' | '../streamid=1' | 'streamid=1?' <control_query>
-# RFC 2326 3.2 RTSP URL, 6.1 Request-URI
-<control_query> ::= r'[a-z]{1,6}=[0-9]{1,3}'
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_codec_set> ::= <sdp_codec_video> | <sdp_codec_audio>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_codec_video> ::= <sdp_video_h264> | <sdp_video_h264_b> | <sdp_video_mjpeg>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_codec_audio> ::= <sdp_audio_pcmu> | <sdp_audio_pcma> | <sdp_audio_l16> | <sdp_audio_opus>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_port_sent> ::= '0' | '5004' | '49170'
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_media_c> ::= 'c=IN IP4 0.0.0.0' <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_video_h264> ::= ('m=video ' <sdp_port_sent> ' RTP/AVP 96' <crlf> 'a=rtpmap:96 H264/90000' <crlf>
-    'a=fmtp:96 packetization-mode=1; sprop-parameter-sets=Z2QADKzZQUH7ARAAAAMAEAAAAwHg8UKZYA==,aOvjyyLA; profile-level-id=64000C' <crlf>)
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_video_h264_b> ::= ('m=video ' <sdp_port_sent> ' RTP/AVP 97' <crlf> <sdp_media_c>? 'a=rtpmap:97 H264/90000' <crlf>
-    'a=fmtp:97 packetization-mode=1; sprop-parameter-sets=Z2QADKzZQUH7ARAAAAMAEAAAAwHg8UKZYA==,aOvjyyLA; profile-level-id=64000C' <crlf>)
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_video_mjpeg> ::= 'm=video ' <sdp_port_sent> ' RTP/AVP 26' <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_audio_pcmu> ::= 'm=audio ' <sdp_port_sent> ' RTP/AVP 0' <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_audio_pcma> ::= 'm=audio ' <sdp_port_sent> ' RTP/AVP 8' <crlf> 'a=ptime:20' <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_audio_l16> ::= 'm=audio ' <sdp_port_sent> ' RTP/AVP 97' <crlf> 'a=rtpmap:97 L16/44100/2' <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_audio_opus> ::= 'm=audio ' <sdp_port_sent> ' RTP/AVP 98' <crlf> 'a=rtpmap:98 opus/48000/2' <crlf> 'a=fmtp:98 sprop-stereo=1' <crlf>
-
-# --------------------------------------------------------------------------------------------
-# Responses (7): Status-Line, headers, CRLF, body. The reply class selects the next state.
-# --------------------------------------------------------------------------------------------
-<resp_any> ::= <resp_2xx> | <resp_3xx> | <resp_err>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<resp_non_redirect> ::= <resp_2xx> | <resp_err>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<resp_err> ::= <resp_4xx> | <resp_5xx>
-
-# A reply has no body, or a body of the type its Content-Type names (4.4, 12.14, 12.16): SDP (Appendix C) or any other
-<resp_2xx> ::= <resp_2xx_with_body> | <resp_204>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<resp_3xx> ::= <resp_3xx_with_body> | <resp_304>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<resp_2xx_with_body> ::= <status_line_2xx> <resp_rest>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<resp_3xx_with_body> ::= <status_line_3xx> <resp_rest>
-# 204 and 304 end at the first empty line whatever entity headers they have (4.4); a 204 has no Content-Length (RFC 9110 8.6)
-<resp_204> ::= <rtsp_version> ' ' <code_204> ' ' <reason_phrase>? <crlf> <resp_header_no_length>* <crlf>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<resp_304> ::= <rtsp_version> ' ' <code_304> ' ' <reason_phrase>? <crlf> <resp_headers_any_length> <crlf>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<resp_headers_any_length> ::= (<resp_header_no_length> | <rh_content_length_zero> | <rh_content_length_positive>)*
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<resp_4xx> ::= <status_line_4xx> <resp_rest>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<resp_5xx> ::= <status_line_5xx> <resp_rest>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<resp_1xx> ::= <status_line_1xx> <resp_header_no_length>* <crlf>
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<status_line_1xx> ::= <rtsp_version> ' ' (<code_100> | <code_extension_1xx>) ' ' <reason_phrase>? <crlf>
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_100> ::= '100'
-# TODO: RFC 2326 4.4 rule 3 (nearest <resp_rest>): a body whose end is the server closing the connection is left out. A reply without Content-Length is a reply without body (rule 2, which has precedence:
-#   length zero), and 9.2 makes the Content-Length a MUST of the sender whenever a payload is present (C3, C4), so a body without one breaks a mandatory requirement and is no message of any state:
-#   <split_stream> hands the bytes behind such a reply to the grammar, which rejects them (a violation of the server). Rule 1 (1xx, 204, 304 end at the empty line) is <resp_headers_nobody>.
-<resp_rest> ::= (<resp_headers_nobody> <crlf>
-    | <resp_headers_other_body> <crlf> <body_octet>{clen(<resp_headers_other_body>)}
-    | <resp_headers_sdp_body> <crlf> (<sdp_description> | <sdp_body_coded> | <body_coded>))
-# An SDP reply whose Content-Encoding is gzip or deflate (12.12, RFC 9110 8.4) carries coded octets, which never start with the "v=" of a description: a gzip stream starts with the octet 1F, a zlib
-# stream (deflate) with a CMF octet (compression method 8); the converter pair below decodes them, so that the description is parsed like a plain one (its a=control lines are recorded, C.1.1).
-# Any other coding is opaque octets. The decoded description is the source of the coded octets (Conversion in the Fandango documentation).
-<sdp_body_coded> ::= <coded_first_octet> <body_octet>{clen(<resp_headers_sdp_body>) - 1} := coded_encode(<sdp_body_decoded>)
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_body_decoded> ::= <sdp_description> := coded_decode(<sdp_body_coded>)
-# RFC 2326
-<coded_first_octet> ::= rb'[\x08\x18\x1f\x28\x38\x48\x58\x68\x78]'
-# RFC 2326
-<body_coded> ::= rb'[\x00-\x07\x09-\x17\x19-\x1e\x20-\x27\x29-\x37\x39-\x47\x49-\x57\x59-\x67\x69-\x75\x77\x79-\xff]' <body_octet>{clen(<resp_headers_sdp_body>) - 1}
-# 9.2: the server may answer after the client stopped waiting for the answer (its timer expired). The party hands such a reply over behind a marker as a message of its own (<mark_late> in the
-# party), accepted between two exchanges in every state and inside an exchange before its reply; the checks on the reply pair it with the request of its CSeq (<exchange_request>).
-<server_late_reply> ::= '\x00late\x00' <resp_any>
-
-# Status-Line = RTSP-Version SP Status-Code SP Reason-Phrase CRLF (7.1)
-<status_line_2xx> ::= <rtsp_version> ' ' <status_code_2xx> ' ' <reason_phrase>? <crlf>
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<status_line_3xx> ::= <rtsp_version> ' ' <status_code_3xx> ' ' <reason_phrase>? <crlf>
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<status_line_4xx> ::= <rtsp_version> ' ' <status_code_4xx> ' ' <reason_phrase>? <crlf>
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<status_line_5xx> ::= <rtsp_version> ' ' <status_code_5xx> ' ' <reason_phrase>? <crlf>
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<status_code_2xx> ::= <code_200> | <code_201> | <code_250> | <code_extension_2xx>
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<status_code_3xx> ::= <code_300> | <code_301> | <code_302> | <code_303> | <code_305> | <code_extension_3xx>
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<status_code_4xx> ::= (<code_400> | <code_401> | <code_402> | <code_403> | <code_404> | <code_405> | <code_406> | <code_407>
-    | <code_408> | <code_410> | <code_411> | <code_412> | <code_413> | <code_414> | <code_415> | <code_451> | <code_452>
-    | <code_453> | <code_454> | <code_455> | <code_456> | <code_457> | <code_458> | <code_459> | <code_460> | <code_461>
-    | <code_462> | <code_extension_4xx>)
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<status_code_5xx> ::= <code_500> | <code_501> | <code_502> | <code_503> | <code_504> | <code_505> | <code_551> | <code_extension_5xx>
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_200> ::= '200'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_201> ::= '201'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_204> ::= '204'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_250> ::= '250'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_300> ::= '300'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_301> ::= '301'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_302> ::= '302'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_303> ::= '303'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_304> ::= '304'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_305> ::= '305'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_400> ::= '400'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_401> ::= '401'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_402> ::= '402'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_403> ::= '403'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_404> ::= '404'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_405> ::= '405'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_406> ::= '406'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_407> ::= '407'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_408> ::= '408'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_410> ::= '410'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_411> ::= '411'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_412> ::= '412'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_413> ::= '413'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_414> ::= '414'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_415> ::= '415'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_451> ::= '451'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_452> ::= '452'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_453> ::= '453'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_454> ::= '454'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_455> ::= '455'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_456> ::= '456'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_457> ::= '457'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_458> ::= '458'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_459> ::= '459'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_460> ::= '460'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_461> ::= '461'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_462> ::= '462'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_500> ::= '500'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_501> ::= '501'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_502> ::= '502'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_503> ::= '503'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_504> ::= '504'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_505> ::= '505'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_551> ::= '551'
-# extension-code = 3DIGIT (7.1.1): an unrecognized code is treated as the x00 of its class
-<code_extension_1xx> ::= r'1(?:0[1-9]|1[0-9]|2[0-9]|3[0-9]|4[0-9]|5[0-9]|6[0-9]|7[0-9]|8[0-9]|9[0-9])'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_extension_2xx> ::= r'2(?:0[2356789]|1[0-9]|2[0-9]|3[0-9]|4[0-9]|5[1-9]|6[0-9]|7[0-9]|8[0-9]|9[0-9])'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_extension_3xx> ::= r'3(?:0[6-9]|1[0-9]|2[0-9]|3[0-9]|4[0-9]|5[0-9]|6[0-9]|7[0-9]|8[0-9]|9[0-9])'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_extension_4xx> ::= r'4(?:0[9-9]|1[6-9]|2[0-9]|3[0-9]|4[0-9]|5[0-0]|6[3-9]|7[0-9]|8[0-9]|9[0-9])'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<code_extension_5xx> ::= r'5(?:0[6-9]|1[0-9]|2[0-9]|3[0-9]|4[0-9]|5[023456789]|6[0-9]|7[0-9]|8[0-9]|9[0-9])'
-# RFC 2326 7.1 Status-Line, 7.1.1 Status Code and Reason Phrase, 11 Status Code Definitions
-<reason_phrase> ::= r'[^\r\n]+'
-
-# Header fields of replies, in any order (6, 7.1.2, 8.1). A reply with a body has exactly one positive Content-Length (4.4, 12.14).
-<resp_headers_nobody> ::= (<resp_header_no_length>*
-    | <resp_header_no_length>* <rh_content_length_zero> <resp_header_no_length>*)
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<resp_headers_other_body> ::= (<resp_header_no_type>* <rh_content_length_positive> <resp_header_no_type>*
-    | <resp_header_no_type>* <rh_content_type_other> <resp_header_no_type>* <rh_content_length_positive> <resp_header_no_type>*
-    | <resp_header_no_type>* <rh_content_length_positive> <resp_header_no_type>* <rh_content_type_other> <resp_header_no_type>*)
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<resp_headers_sdp_body> ::= (<resp_header_no_type>* <rh_content_type_sdp> <resp_header_no_type>* <rh_content_length_positive> <resp_header_no_type>*
-    | <resp_header_no_type>* <rh_content_length_positive> <resp_header_no_type>* <rh_content_type_sdp> <resp_header_no_type>*)
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<resp_header_no_length> ::= (<resp_header_no_type> | <rh_content_type_sdp> | <rh_content_type_other>)
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<resp_header_no_type> ::= (<rh_cseq> | <rh_session> | <rh_content_base> | <rh_content_location>
-    | <rh_transport> | <rh_range> | <rh_public> | <rh_allow> | <rh_rtp_info> | <rh_www_authenticate>
-    | <rh_proxy_authenticate> | <rh_unsupported> | <rh_date> | <rh_timestamp> | <rh_scale> | <rh_speed>
-    | <rh_location> | <rh_connection> | <rh_last_modified> | <rh_retry_after> | <rh_content_language>
-    | <rh_content_encoding> | <rh_cache_control> | <rh_vary> | <rh_expires> | <rh_generic>)
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<rh_cseq> ::= <name_cseq> ':' <ows> <cseq_reply> <ows> <crlf>
-# RFC 2326 12.17 CSeq
-<cseq_reply> ::= <cseq_value> := record_cseq(<cseq_src>)
-# RFC 2326 12.17 CSeq
-<cseq_src> ::= <cseq_value> := record_cseq(<cseq_reply>)
-# RFC 2326 12.37 Session, 3.4 Session Identifiers
-<rh_session> ::= <name_session> ':' <ows> <session_reply_value> <ows> <crlf>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<rh_content_length_zero> ::= <name_content_length> ':' <ows> r'0+' <ows> <crlf>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<rh_content_length_positive> ::= <name_content_length> ':' <ows> r'0*[1-9][0-9]{0,9}' <ows> <crlf>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<rh_generic> ::= <generic_name> ':' <ows> <field_value>? <crlf>
-
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<name_cseq> ::= r'(?i:cseq)'
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<name_session> ::= r'(?i:session)'
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<name_content_length> ::= r'(?i:content-length)'
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<generic_name> ::= r"(?:[Aa](?:[Ll](?:[Ll](?:[Oo](?:[Ww](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-VX-Z\^-vx-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-KM-Z\^-km-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-KM-Z\^-km-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Cc](?:[Aa](?:[Cc](?:[Hh](?:[Ee](?:[\-](?:[Cc](?:[Oo](?:[Nn](?:[Tt](?:[Rr](?:[Oo](?:[Ll](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-KM-Z\^-km-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-qs-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-Z\^-bd-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-GI-Z\^-gi-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-Z\^-bd-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Oo](?:[Nn](?:[Nn](?:[Ee](?:[Cc](?:[Tt](?:[Ii](?:[Oo](?:[Nn](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-Z\^-bd-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Tt](?:[Ee](?:[Nn](?:[Tt](?:[\-](?:[Bb](?:[Aa](?:[Ss](?:[Ee](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-RT-Z\^-rt-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Ee](?:[Nn](?:[Cc](?:[Oo](?:[Dd](?:[Ii](?:[Nn](?:[Gg](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-FH-Z\^-fh-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-CE-Z\^-ce-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-Z\^-bd-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Ll](?:[Aa](?:[Nn](?:[Gg](?:[Uu](?:[Aa](?:[Gg](?:[Ee](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-FH-Z\^-fh-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-TV-Z\^-tv-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-FH-Z\^-fh-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Ee](?:[Nn](?:[Gg](?:[Tt](?:[Hh](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-GI-Z\^-gi-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-FH-Z\^-fh-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Oo](?:[Cc](?:[Aa](?:[Tt](?:[Ii](?:[Oo](?:[Nn](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-Z\^-bd-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-DF-NP-Z\^-`b-df-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Tt](?:[Yy](?:[Pp](?:[Ee](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-OQ-Z\^-oq-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-XZ\^-xz|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ACDF-KM-SU-Z\^-acdf-km-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-SU-Z\^-mo-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Ss](?:[Ee](?:[Qq](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-PR-Z\^-pr-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-NP-RT-Z\^-`b-np-rt-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Dd](?:[Aa](?:[Tt](?:[Ee](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Ee](?:[Xx](?:[Pp](?:[Ii](?:[Rr](?:[Ee](?:[Ss](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-RT-Z\^-rt-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-qs-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-OQ-Z\^-oq-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-WYZ\^-wyz|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Ll](?:[Aa](?:[Ss](?:[Tt](?:[\-](?:[Mm](?:[Oo](?:[Dd](?:[Ii](?:[Ff](?:[Ii](?:[Ee](?:[Dd](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-CE-Z\^-ce-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-EG-Z\^-eg-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-CE-Z\^-ce-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-LN-Z\^-ln-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-RT-Z\^-rt-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Oo](?:[Cc](?:[Aa](?:[Tt](?:[Ii](?:[Oo](?:[Nn](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-Z\^-bd-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-NP-Z\^-`b-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Pp](?:[Rr](?:[Oo](?:[Xx](?:[Yy](?:[\-](?:[Aa](?:[Uu](?:[Tt](?:[Hh](?:[Ee](?:[Nn](?:[Tt](?:[Ii](?:[Cc](?:[Aa](?:[Tt](?:[Ee](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-Z\^-bd-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-GI-Z\^-gi-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-TV-Z\^-tv-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-XZ\^-xz|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-WYZ\^-wyz|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Uu](?:[Bb](?:[Ll](?:[Ii](?:[Cc](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9ABD-Z\^-bd-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-KM-Z\^-km-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9AC-Z\^-ac-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QSTV-Z\^-qstv-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Rr](?:[Aa](?:[Nn](?:[Gg](?:[Ee](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-FH-Z\^-fh-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Ee](?:[Tt](?:[Rr](?:[Yy](?:[\-](?:[Aa](?:[Ff](?:[Tt](?:[Ee](?:[Rr](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-QS-Z\^-qs-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-EG-Z\^-eg-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-XZ\^-xz|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-qs-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Tt](?:[Pp](?:[\-](?:[Ii](?:[Nn](?:[Ff](?:[Oo](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-EG-Z\^-eg-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-OQ-Z\^-oq-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-DF-SU-Z\^-`b-df-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Ss](?:[Cc](?:[Aa](?:[Ll](?:[Ee](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-KM-Z\^-km-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Ee](?:[Ss](?:[Ss](?:[Ii](?:[Oo](?:[Nn](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-RT-Z\^-rt-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-RT-Z\^-rt-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Pp](?:[Ee](?:[Ee](?:[Dd](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-CE-Z\^-ce-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABDF-OQ-Z\^-bdf-oq-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Tt](?:[Ii](?:[Mm](?:[Ee](?:[Ss](?:[Tt](?:[Aa](?:[Mm](?:[Pp](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-OQ-Z\^-oq-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-LN-Z\^-ln-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-RT-Z\^-rt-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-LN-Z\^-ln-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Rr](?:[Aa](?:[Nn](?:[Ss](?:[Pp](?:[Oo](?:[Rr](?:[Tt](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-qs-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-OQ-Z\^-oq-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-RT-Z\^-rt-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-QS-Z\^-hj-qs-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Uu](?:[Nn](?:[Ss](?:[Uu](?:[Pp](?:[Pp](?:[Oo](?:[Rr](?:[Tt](?:[Ee](?:[Dd](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-CE-Z\^-ce-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-qs-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-OQ-Z\^-oq-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-OQ-Z\^-oq-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-TV-Z\^-tv-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-RT-Z\^-rt-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Vv](?:[Aa](?:[Rr](?:[Yy](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-XZ\^-xz|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-qs-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Ww](?:[Ww](?:[Ww](?:[\-](?:[Aa](?:[Uu](?:[Tt](?:[Hh](?:[Ee](?:[Nn](?:[Tt](?:[Ii](?:[Cc](?:[Aa](?:[Tt](?:[Ee](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-Z\^-bd-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-GI-Z\^-gi-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-TV-Z\^-tv-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-VX-Z\^-vx-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-VX-Z\^-vx-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9BF-KM-OQX-Z\^-`bf-km-oqx-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)"
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<field_value> ::= r'[^\r\n \t][^\r\n]*' <field_fold>*
-# RFC 2326
-<field_fold> ::= <crlf> r'[ \t]+[^\r\n]*'
-
-# Session = "Session" ":" session-id [ ";" "timeout" "=" delta-seconds ] (12.37); the timeout only in replies
-<session_reply_value> ::= <session_id_reply> (';' <ows> 'timeout' <ows> '=' <ows> <delta_seconds>)?
-# RFC 2326 12.37 Session, 3.4 Session Identifiers
-<session_id_reply> ::= <session_id> := record_session(<session_id_src>)
-# RFC 2326 12.37 Session, 3.4 Session Identifiers
-<session_id_src> ::= <session_id> := record_session(<session_id_reply>)
-# RFC 2326 12.37 Session, 3.4 Session Identifiers
-<session_id> ::= r'[A-Za-z0-9$_.+-]+'
-# RFC 2326 15.1 Base Syntax, RFC 9110 5.6, RFC 3986 3.2.2, RFC 5234 B.1
-<delta_seconds> ::= r'[0-9]{1,10}'
-# RFC 2326 12.17 CSeq
-<cseq_value> ::= r'[0-9]{1,10}'
-
-# Interleaved binary data (10.12): '$', channel, two-byte length; the Client party hands over the frame header only
-# Interleaved data the client sends (10.12): '$', the channel, the two-byte length, one packet of the upper layer
-<interleaved_frame_sent> ::= (<frame_up_rtp> | <frame_up_rtp_long> | <frame_up_rtcp> | <frame_up_rtcp_sr> | <frame_up_empty>)
-# RFC 2326 10.12 Embedded (Interleaved) Binary Data
-<frame_up_rtp> ::= '$' <channel_up> rb'\x00\x0c' <rtp_header_sent>
-# RFC 2326 10.12 Embedded (Interleaved) Binary Data
-<frame_up_rtp_long> ::= '$' <channel_up> rb'\x00\x14' rb'\x80[\x00-\x7f][\x00-\xff]{18}'
-# RFC 2326 10.12 Embedded (Interleaved) Binary Data
-<frame_up_rtcp> ::= '$' <channel_up> rb'\x00\x08' <rtcp_header_sent>
-# RFC 2326 10.12 Embedded (Interleaved) Binary Data
-<frame_up_rtcp_sr> ::= '$' <channel_up> rb'\x00\x1c' rb'\x80\xc8\x00\x06[\x00-\xff]{24}'
-# RFC 2326 10.12 Embedded (Interleaved) Binary Data
-<frame_up_empty> ::= '$' <channel_up> rb'\x00\x00'
-# The channel of RTP is the first of the interleaved pair the SETUP negotiated, the one of RTCP the second (10.12)
-<channel_up> ::= <channel_id>
-where forall <f> in <frame_up_rtp>: <f>.<channel_up> == negotiated_channel_before(<f>, 0)
-where forall <f> in <frame_up_rtp_long>: <f>.<channel_up> == negotiated_channel_before(<f>, 0)
-where forall <f> in <frame_up_empty>: <f>.<channel_up> == negotiated_channel_before(<f>, 0)
-where forall <f> in <frame_up_rtcp>: <f>.<channel_up> == negotiated_channel_before(<f>, 1)
-where forall <f> in <frame_up_rtcp_sr>: <f>.<channel_up> == negotiated_channel_before(<f>, 1)
-# RFC 2326
-<rtp_header_sent> ::= rb'\x80[\x00-\x7f][\x00-\xff]{10}'
-# RFC 2326
-<rtcp_header_sent> ::= rb'\x80\xc9\x00\x01[\x00-\xff]{4}'
-# TODO: RFC 2326 10.12 - the RTP/RTCP packet inside a frame (nearest <interleaved_frame>): the packet is defined by RFC 3550, another protocol; the Client party drops the payload after cutting the stream
-#   by the two-byte length, and hands over at most RTSP_FRAME_LIMIT frame headers per session, so that Fandango does not parse the media flood.
-<interleaved_frame> ::= '$' <channel_id> <frame_length>
-# RFC 2326 10.12 Embedded (Interleaved) Binary Data
-<channel_id> ::= rb'[\x00-\xff]'
-# RFC 2326 10.12 Embedded (Interleaved) Binary Data
-<frame_length> ::= rb'[\x00-\xff]' rb'[\x00-\xff]'
-
-# --------------------------------------------------------------------------------------------
-# Lexical rules (15.1)
-# --------------------------------------------------------------------------------------------
-<crlf> ::= '\r\n'
-# RFC 2326 15.1 Base Syntax, RFC 9110 5.6, RFC 3986 3.2.2, RFC 5234 B.1
-<ows> ::= <ws>? := ' '
-# RFC 2326 15.1 Base Syntax, RFC 9110 5.6, RFC 3986 3.2.2, RFC 5234 B.1
-<ws> ::= r'(?:\r\n)?[ \t]+'
-# RFC 2326 15.1 Base Syntax, RFC 9110 5.6, RFC 3986 3.2.2, RFC 5234 B.1
-<body_octet> ::= rb'[\x00-\xff]'
-
-
-# --------------------------------------------------------------------------------------------
-# Header fields with a structure the grammar knows (12): one rule for the value, shared by what is sent and received
-# --------------------------------------------------------------------------------------------
-<rh_content_type_sdp> ::= <name_content_type> ':' <ows> <media_type_sdp> <media_params> <ows> <crlf>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<rh_content_type_other> ::= <name_content_type> ':' <ows> <media_type_other> <media_params> <ows> <crlf>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<rh_content_base> ::= <name_content_base> ':' <ows> <content_base_uri> <ows> <crlf>
-# RFC 2326
-<content_base_uri> ::= <uri_reference> := record_base(<content_base_src>)
-# RFC 2326
-<content_base_src> ::= <uri_reference> := record_base(<content_base_uri>)
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<rh_content_location> ::= <name_content_location> ':' <ows> <content_location_uri> <ows> <crlf>
-# RFC 2326
-<content_location_uri> ::= <uri_reference> := record_location(<content_location_src>)
-# RFC 2326
-<content_location_src> ::= <uri_reference> := record_location(<content_location_uri>)
-# RFC 2326 12 Header Field Definitions (received form)
-<rh_location> ::= <name_location> ':' <ows> <uri_reference> <ows> <crlf>
-# RFC 2326 12.39 Transport
-<rh_transport> ::= <name_transport> ':' <ows> <transport_list> <ows> <crlf>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<rh_range> ::= <name_range> ':' <ows> <range_value> <ows> <crlf>
-# RFC 2326 12 Header Field Definitions (received form)
-<rh_public> ::= <name_public> ':' <token_list> <crlf>
-# RFC 2326 12 Header Field Definitions (received form)
-<rh_allow> ::= <name_allow> ':' <token_list> <crlf>
-# RFC 2326 12 Header Field Definitions (received form)
-<rh_rtp_info> ::= <name_rtp_info> ':' <ows> <rtp_info_value> <ows> <crlf>
-# RFC 2326 12 Header Field Definitions (received form)
-<rh_www_authenticate> ::= <name_www_authenticate> ':' <challenge_list> <crlf>
-# RFC 2326 12 Header Field Definitions (received form)
-<rh_proxy_authenticate> ::= <name_proxy_authenticate> ':' <challenge_list> <crlf>
-# RFC 2326 12 Header Field Definitions (received form)
-<rh_unsupported> ::= <name_unsupported> ':' <token_list> <crlf>
-# RFC 2326 12 Header Field Definitions (received form)
-<rh_date> ::= <name_date> ':' <ows> <http_date> <ows> <crlf>
-# RFC 2326 12.38 Timestamp
-<rh_timestamp> ::= <name_timestamp> ':' <ows> <timestamp_value> <ows> <crlf>
-# RFC 2326 12.34 Scale
-<rh_scale> ::= <name_scale> ':' <ows> <scale_value> <ows> <crlf>
-# RFC 2326 12.35 Speed
-<rh_speed> ::= <name_speed> ':' <ows> <speed_value> <ows> <crlf>
-# RFC 2326 12 Header Field Definitions (received form)
-<rh_connection> ::= <name_connection> ':' <token_list> <crlf>
-# RFC 2326 12 Header Field Definitions (received form)
-<rh_last_modified> ::= <name_last_modified> ':' <ows> <http_date> <ows> <crlf>
-# RFC 2326 12 Header Field Definitions (received form)
-<rh_retry_after> ::= <name_retry_after> ':' <ows> (<http_date> | <delta_seconds>) <ows> <crlf>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<rh_content_language> ::= <name_content_language> ':' <token_list> <crlf>
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<rh_content_encoding> ::= <name_content_encoding> ':' <token_list> <crlf>
-# RFC 2326 12 Header Field Definitions (received form)
-<rh_cache_control> ::= <name_cache_control> ':' <ows> <cache_directive_list> <ows> <crlf>
-# RFC 2326 12 Header Field Definitions (received form)
-<rh_vary> ::= <name_vary> ':' (<ows> <vary_any> <ows> | <token_list>) <crlf>
-# Expires = "Expires" ":" HTTP-date (12.19); a value in another format is treated as already past, so every field value is accepted
-<rh_expires> ::= <name_expires> ':' <ows> <field_value> <ows> <crlf>
-# RFC 2326 12 Header Field Definitions (received form)
-<name_expires> ::= r'(?i:expires)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_last_modified> ::= r'(?i:last-modified)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_retry_after> ::= r'(?i:retry-after)'
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<name_content_language> ::= r'(?i:content-language)'
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<name_content_encoding> ::= r'(?i:content-encoding)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_cache_control> ::= r'(?i:cache-control)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_vary> ::= r'(?i:vary)'
-# RFC 2326
-<vary_any> ::= '*'
-# Cache-Control = "Cache-Control" ":" 1#cache-directive (12.8)
-<cache_directive_list> ::= <cache_directive> (<ows> ',' <ows> <cache_directive>)*
-# 12.8: cache-directive = cache-request-directive | cache-response-directive; the fixed strings of both (no-cache is in both) are alternatives of their own,
-# and cache-extension = token [ "=" ( token | quoted-string ) ] is every other form (a fixed name with a value, a bare max-age, an unknown name)
-<cache_directive> ::= (<cache_directive_fixed> | <cache_max_age> | <cache_extension>)
-# RFC 2326 12.8 Cache-Control
-<cache_directive_fixed> ::= (<cache_no_cache> | <cache_max_stale> | <cache_min_fresh> | <cache_only_if_cached> | <cache_public> | <cache_private> | <cache_no_transform> | <cache_must_revalidate> | <cache_proxy_revalidate>)
-# RFC 2326 12.8 Cache-Control
-<cache_no_cache> ::= r'(?i:no-cache)'
-# RFC 2326 12.8 Cache-Control
-<cache_max_stale> ::= r'(?i:max-stale)'
-# RFC 2326 12.8 Cache-Control
-<cache_min_fresh> ::= r'(?i:min-fresh)'
-# RFC 2326 12.8 Cache-Control
-<cache_only_if_cached> ::= r'(?i:only-if-cached)'
-# RFC 2326 12.8 Cache-Control
-<cache_public> ::= r'(?i:public)'
-# RFC 2326 12.8 Cache-Control
-<cache_private> ::= r'(?i:private)'
-# RFC 2326 12.8 Cache-Control
-<cache_no_transform> ::= r'(?i:no-transform)'
-# RFC 2326 12.8 Cache-Control
-<cache_must_revalidate> ::= r'(?i:must-revalidate)'
-# RFC 2326 12.8 Cache-Control
-<cache_proxy_revalidate> ::= r'(?i:proxy-revalidate)'
-# RFC 2326 12.8 Cache-Control
-<cache_max_age> ::= r'(?i:max-age)' '=' <delta_seconds>
-# RFC 2326 12.8 Cache-Control
-<cache_extension> ::= (<cache_extension_name> ('=' <cache_extension_value>)?
-    | <cache_directive_fixed_name> '=' <cache_extension_value>
-    | r'(?i:max-age)' ('=' <cache_extension_value_non_delta>)?)
-# RFC 2326 12.8 Cache-Control
-<cache_extension_name> ::= r"(?:[Mm](?:[Aa](?:[Xx](?:[\-](?:[Aa](?:[Gg](?:[Ee](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-FH-Z\^-fh-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Ss](?:[Tt](?:[Aa](?:[Ll](?:[Ee](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-KM-Z\^-km-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-RT-Z\^-`b-rt-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-WYZ\^-wyz|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Ii](?:[Nn](?:[\-](?:[Ff](?:[Rr](?:[Ee](?:[Ss](?:[Hh](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-GI-Z\^-gi-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-RT-Z\^-rt-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-qs-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-EG-Z\^-eg-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Uu](?:[Ss](?:[Tt](?:[\-](?:[Rr](?:[Ee](?:[Vv](?:[Aa](?:[Ll](?:[Ii](?:[Dd](?:[Aa](?:[Tt](?:[Ee](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-CE-Z\^-ce-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-KM-Z\^-km-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-UW-Z\^-uw-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-qs-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-RT-Z\^-rt-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-HJ-TV-Z\^-`b-hj-tv-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Nn](?:[Oo](?:[\-](?:[Cc](?:[Aa](?:[Cc](?:[Hh](?:[Ee](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-GI-Z\^-gi-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-Z\^-bd-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Tt](?:[Rr](?:[Aa](?:[Nn](?:[Ss](?:[Ff](?:[Oo](?:[Rr](?:[Mm](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-LN-Z\^-ln-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-qs-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-EG-Z\^-eg-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-RT-Z\^-rt-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-qs-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-SU-Z\^-bd-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Oo](?:[Nn](?:[Ll](?:[Yy](?:[\-](?:[Ii](?:[Ff](?:[\-](?:[Cc](?:[Aa](?:[Cc](?:[Hh](?:[Ee](?:[Dd](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-CE-Z\^-ce-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-GI-Z\^-gi-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-Z\^-bd-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-Z\^-bd-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-EG-Z\^-eg-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-XZ\^-xz|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-KM-Z\^-km-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Pp](?:[Rr](?:[Ii](?:[Vv](?:[Aa](?:[Tt](?:[Ee](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-UW-Z\^-uw-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Oo](?:[Xx](?:[Yy](?:[\-](?:[Rr](?:[Ee](?:[Vv](?:[Aa](?:[Ll](?:[Ii](?:[Dd](?:[Aa](?:[Tt](?:[Ee](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-CE-Z\^-ce-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-KM-Z\^-km-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-UW-Z\^-uw-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-qs-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-XZ\^-xz|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-WYZ\^-wyz|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-NP-Z\^-hj-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Uu](?:[Bb](?:[Ll](?:[Ii](?:[Cc](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9ABD-Z\^-bd-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-HJ-Z\^-hj-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-KM-Z\^-km-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9AC-Z\^-ac-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QSTV-Z\^-qstv-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-LQ-Z\^-lq-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)"
-# RFC 2326 12.8 Cache-Control
-<cache_directive_fixed_name> ::= r'(?i:no-cache|max-stale|min-fresh|only-if-cached|public|private|no-transform|must-revalidate|proxy-revalidate)'
-# RFC 2326 12.8 Cache-Control
-<cache_extension_value> ::= (<token> | <quoted_string>)
-# RFC 2326 12.8 Cache-Control
-<cache_extension_value_non_delta> ::= (r"[0-9]*[!#$%&'*+.^_`|~A-Za-z-][!#$%&'*+.^_`|~0-9A-Za-z-]*" | <quoted_string>)
-
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<name_content_type> ::= r'(?i:content-type)'
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<name_content_base> ::= r'(?i:content-base)'
-# RFC 2326 7 Response, 4.4 Message Length, 8.1 Entity Header Fields, 12.14 Content-Length
-<name_content_location> ::= r'(?i:content-location)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_location> ::= r'(?i:location)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_transport> ::= r'(?i:transport)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_range> ::= r'(?i:range)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_public> ::= r'(?i:public)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_allow> ::= r'(?i:allow)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_rtp_info> ::= r'(?i:rtp-info)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_www_authenticate> ::= r'(?i:www-authenticate)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_proxy_authenticate> ::= r'(?i:proxy-authenticate)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_unsupported> ::= r'(?i:unsupported)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_date> ::= r'(?i:date)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_timestamp> ::= r'(?i:timestamp)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_scale> ::= r'(?i:scale)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_speed> ::= r'(?i:speed)'
-# RFC 2326 12 Header Field Definitions (received form)
-<name_connection> ::= r'(?i:connection)'
-
-# Transport = "Transport" ":" 1#transport-spec (12.39)
-<transport_list> ::= <transport_spec> (<ows> ',' <ows> <transport_spec>)*
-# RFC 2326 12.39 Transport
-<transport_spec> ::= <transport_name> '/' <transport_profile> ('/' <lower_transport>)? <transport_param>*
-# RFC 2326 12.39 Transport
-<transport_name> ::= 'RTP'
-# RFC 2326 12.39 Transport
-<transport_profile> ::= 'AVP'
-# RFC 2326 12.39 Transport
-<lower_transport> ::= <lower_tcp> | <lower_udp>
-# RFC 2326 12.39 Transport
-<lower_tcp> ::= 'TCP'
-# RFC 2326 12.39 Transport
-<lower_udp> ::= 'UDP'
-# RFC 2326 12.39 Transport
-<transport_param> ::= (<tp_unicast> | <tp_multicast> | <tp_destination> | <tp_source> | <tp_interleaved> | <tp_append>
-    | <tp_ttl> | <tp_layers> | <tp_port> | <tp_client_port> | <tp_server_port> | <tp_ssrc> | <tp_mode>)
-# RFC 2326 12.39 Transport
-<tp_unicast> ::= ';unicast'
-# RFC 2326 12.39 Transport
-<tp_multicast> ::= ';multicast'
-# RFC 2326 12.39 Transport
-<tp_destination> ::= ';destination' ('=' <address>)?
-# RFC 2326 12.39 Transport
-<tp_source> ::= ';source=' <address>
-# RFC 2326 12.39 Transport
-<tp_interleaved> ::= ';interleaved=' <channel> ('-' <channel>)?
-# RFC 2326 12.39 Transport
-<tp_append> ::= ';append'
-# RFC 2326 12.39 Transport
-<tp_ttl> ::= ';ttl=' <ttl_number>
-# RFC 2326
-<ttl_number> ::= r'[0-9]{1,3}'
-# RFC 2326 12.39 Transport
-<tp_layers> ::= ';layers=' r'[0-9]+'
-# RFC 2326 12.39 Transport
-<tp_port> ::= ';port=' <port> ('-' <port>)?
-# RFC 2326 12.39 Transport
-<tp_client_port> ::= ';client_port=' <port> ('-' <port>)?
-# RFC 2326 12.39 Transport
-<tp_server_port> ::= ';server_port=' <port> ('-' <port>)?
-# RFC 2326 12.39 Transport
-<tp_ssrc> ::= ';ssrc=' r'[0-9A-Fa-f]{8}'
-# RFC 2326 12.39 Transport
-<tp_mode> ::= ';mode=' (<dquote> <mode_list>? <dquote> | <mode>)
-# RFC 2326 12.39 Transport
-<mode_list> ::= <mode> (',' <mode>){0,2}
-# RFC 2326 12.39 Transport
-<mode> ::= <mode_play> | <mode_record> | <mode_other>
-# RFC 2326 12.39 Transport
-<mode_other> ::= r"(?:[P](?:[L](?:[A](?:[Y](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-XZ\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-KM-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[R](?:[E](?:[C](?:[O](?:[R](?:[D](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-CE-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABD-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-DF-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-OQS-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)"
-# RFC 2326 12.39 Transport
-<mode_play> ::= 'PLAY'
-# RFC 2326 12.39 Transport
-<mode_record> ::= 'RECORD'
-# RFC 2326 12.39 Transport
-<channel> ::= r'[0-9]{1,3}'
-# RFC 2326 12.39 Transport
-<port> ::= r'[0-9]{1,5}'
-# RFC 2326 12.39 Transport
-<address> ::= <host>
-# RFC 2326 12.39 Transport
-<dquote> ::= '"'
-
-# Range = "Range" ":" 1#ranges-specifier [ ";" "time" "=" utc-time ] (12.29, 3.5-3.7)
-<range_value> ::= <ranges_specifier> (<ows> ',' <ows> <ranges_specifier>)* (';' 'time' '=' <utc_datetime>)?
-# RFC 2326
-<ranges_specifier> ::= <npt_range> | <utc_range> | <smpte_range>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_range> ::= 'npt=' (<npt_time> '-' <npt_time>? | '-' <npt_time>)
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_time> ::= <npt_now> | <npt_sec> | <npt_hhmmss>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_now> ::= 'now'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_sec> ::= <npt_int> ('.' <npt_fraction_digits>?)?
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_int> ::= r'[0-9]+'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_fraction_digits> ::= r'[0-9]+'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_hhmmss> ::= <npt_hours> ':' <npt_minutes> ':' <npt_seconds> ('.' <npt_fraction_digits>?)?
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_hours> ::= r'[0-9]+'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_minutes> ::= r'[0-9]{1,2}'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<npt_seconds> ::= r'[0-9]{1,2}'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_range> ::= <smpte_type> '=' <smpte_time> '-' <smpte_time>?
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_type> ::= <smpte_30> | <smpte_30_drop> | <smpte_25>
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_30> ::= 'smpte'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_30_drop> ::= 'smpte-30-drop'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_25> ::= 'smpte-25'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_time> ::= <smpte_hours> ':' <smpte_minutes> ':' <smpte_seconds> (':' <smpte_frames>)? ('.' <smpte_subframes>)?
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_hours> ::= r'[0-9]{1,2}'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_minutes> ::= r'[0-9]{1,2}'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_seconds> ::= r'[0-9]{1,2}'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_frames> ::= r'[0-9]{1,2}'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<smpte_subframes> ::= r'[0-9]{1,2}'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<utc_range> ::= 'clock=' <utc_datetime> '-' <utc_datetime>?
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<utc_datetime> ::= <utc_date> 'T' <utc_clock> ('.' <utc_fraction>)? 'Z'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<utc_date> ::= r'[0-9]{8}'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<utc_clock> ::= r'[0-9]{6}'
-# RFC 2326 12.29 Range, 3.5-3.7 (SMPTE, NPT, absolute time)
-<utc_fraction> ::= r'[0-9]+'
-
-# Scale, Speed, Timestamp (12.34, 12.35, 12.38)
-<scale_value> ::= '-'? r'[0-9]+' ('.' r'[0-9]+'?)?
-# RFC 2326 12.35 Speed
-<speed_value> ::= r'[0-9]+' ('.' r'[0-9]+'?)?
-# RFC 2326 12.38 Timestamp
-<timestamp_value> ::= <timestamp_number> (r'[ \t]+' <timestamp_number>)?
-# RFC 2326 12.38 Timestamp
-<timestamp_number> ::= r'[0-9]+' ('.' r'[0-9]+'?)? | '.' r'[0-9]+'?
-
-# RTP-Info = "RTP-Info" ":" 1#stream-url 1*parameter (12.33)
-<rtp_info_value> ::= <rtp_info_entry> (<ows> ',' <ows> <rtp_info_entry>)*
-# RFC 2326
-<rtp_info_entry> ::= 'url' '=' <rtp_info_url> <rtp_info_param>+
-# RFC 2326
-<rtp_info_url> ::= r'[^;, \t\r\n]+'
-# RFC 2326
-<rtp_info_param> ::= ';seq=' r'[0-9]+' | ';rtptime=' r'[0-9]+'
-
-# Challenges (RFC 9110 11.3, 11.6.1, 11.7.1)
-# challenge-list = #challenge: empty list elements are accepted (RFC 9110 5.6.1.2)
-<challenge_list> ::= <challenge_elem> (',' <challenge_elem>)*
-# RFC 9110 11.3 Challenge and Response, 11.6.1, 11.7.1
-<challenge_elem> ::= <ws>? | <ws>? <challenge> <ws>?
-# RFC 9110 11.3 Challenge and Response, 11.6.1, 11.7.1
-<challenge> ::= <auth_scheme> (' '+ (<auth_params> | <token68>)?)?
-# RFC 9110 11.3 Challenge and Response, 11.6.1, 11.7.1
-<auth_scheme> ::= <token>
-# RFC 9110 11.3 Challenge and Response, 11.6.1, 11.7.1
-<auth_params> ::= <auth_param_elem> (',' <auth_param_elem>)*
-# RFC 9110 11.3 Challenge and Response, 11.6.1, 11.7.1
-<auth_param_elem> ::= <ws>? | <ws>? <auth_param> <ws>?
-# RFC 9110 11.3 Challenge and Response, 11.6.1, 11.7.1
-<auth_param> ::= <token> <ows> '=' <ows> (<token> | <quoted_string>)
-
-# HTTP-date (RFC 9110 5.6.7): the preferred IMF-fixdate and the two obsolete forms a recipient must accept
-<http_date> ::= <imf_fixdate> | <rfc850_date> | <asctime_date> | <date_month_first>
-# Tolerated deviation "date_month_first": the month before the day, "Sat, Nov 07 2026 17:33:56 GMT" (not a HTTP-date)
-<date_month_first> ::= <day_name> ',' ' ' <month> ' ' r'[0-9]{2}' ' ' r'[0-9]{4}' ' ' <time_of_day> ' ' 'GMT'
-where forall <x> in <date_month_first>: tolerated("date_month_first")
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<imf_fixdate> ::= <day_name> ',' ' ' <date1> ' ' <time_of_day> ' ' 'GMT'
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<rfc850_date> ::= <day_name_long> ',' ' ' <date2> ' ' <time_of_day> ' ' 'GMT'
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<asctime_date> ::= <day_name> ' ' <date3> ' ' <time_of_day> ' ' r'[0-9]{4}'
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<date1> ::= <day_of_month> ' ' <month> ' ' r'[0-9]{4}'
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<day_of_month> ::= r'(?:0[1-9]|[12][0-9]|3[01])'
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<date2> ::= <day_of_month> '-' <month> '-' r'[0-9]{2}'
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<date3> ::= <month> ' ' (<day_of_month> | ' ' r'[1-9]')
-# 00:00:00 - 23:59:60 (leap second)
-<time_of_day> ::= r'(?:[01][0-9]|2[0-3])' ':' r'[0-5][0-9]' ':' r'(?:[0-5][0-9]|60)'
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<day_name> ::= r'(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)'
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<day_name_long> ::= r'(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)'
-# RFC 9110 5.6.7 Date/Time Formats (RFC 2326 12.18 Date, 12.19 Expires)
-<month> ::= r'(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)'
-
-# Basic values (RFC 9110 5.6, RFC 3986)
-<media_type_sdp> ::= r'(?i:application/sdp)'
-# RFC 2326 12.16 Content-Type (RFC 9110 8.3.1)
-<media_type_other> ::= r"(?:[Aa](?:[Pp](?:[Pp](?:[Ll](?:[Ii](?:[Cc](?:[Aa](?:[Tt](?:[Ii](?:[Oo](?:[Nn](?:[/](?:[Ss](?:[Dd](?:[Pp](?:[!#-'*+\--9A-Z\^-z|~][!#-'*+\--9A-Z\^-z|~]*)|[!#-'*+\--9A-OQ-Z\^-oq-z|~][!#-'*+\--9A-Z\^-z|~]*|)|[!#-'*+\--9A-CE-Z\^-ce-z|~][!#-'*+\--9A-Z\^-z|~]*|)|[!#-'*+\--9A-RT-Z\^-rt-z|~][!#-'*+\--9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\--9A-Z\^-z|~]*|)|[!#-'*+\--9A-MO-Z\^-mo-z|~][!#-'*+\--9A-Z\^-z|~]*|)|[!#-'*+\--9A-NP-Z\^-np-z|~][!#-'*+\--9A-Z\^-z|~]*|)|[!#-'*+\--9A-HJ-Z\^-hj-z|~][!#-'*+\--9A-Z\^-z|~]*|)|[!#-'*+\--9A-SU-Z\^-su-z|~][!#-'*+\--9A-Z\^-z|~]*|)|[!#-'*+\--9B-Z\^-`b-z|~][!#-'*+\--9A-Z\^-z|~]*|)|[!#-'*+\--9ABD-Z\^-bd-z|~][!#-'*+\--9A-Z\^-z|~]*|)|[!#-'*+\--9A-HJ-Z\^-hj-z|~][!#-'*+\--9A-Z\^-z|~]*|)|[!#-'*+\--9A-KM-Z\^-km-z|~][!#-'*+\--9A-Z\^-z|~]*|)|[!#-'*+\--9A-OQ-Z\^-oq-z|~][!#-'*+\--9A-Z\^-z|~]*|)|[!#-'*+\--9A-OQ-Z\^-oq-z|~][!#-'*+\--9A-Z\^-z|~]*|)|[!#-'*+\--9B-Z\^-`b-z|~][!#-'*+\--9A-Z\^-z|~]*)"
-# RFC 2326 12.16 Content-Type (RFC 9110 8.3.1)
-<media_params> ::= (<ows> ';' <ows> <token> '=' (<token> | <quoted_string>))*
-# #element = [ element ] *( OWS "," OWS [ element ] ): a recipient parses and ignores empty list elements (RFC 9110 5.6.1.2)
-<token_list> ::= <token_elem> (',' <token_elem>)*
-# RFC 2326 15.1 Base Syntax, RFC 9110 5.6, RFC 3986 3.2.2, RFC 5234 B.1
-<token_elem> ::= <ws>? (<token> <ws>?)?
-# RFC 2326 15.1 Base Syntax, RFC 9110 5.6, RFC 3986 3.2.2, RFC 5234 B.1
-<token> ::= r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
-# RFC 2326 15.1 Base Syntax, RFC 9110 5.6, RFC 3986 3.2.2, RFC 5234 B.1
-<quoted_string> ::= '"' (<qd_run> | <quoted_pair>)* '"'
-# RFC 2326
-<qd_run> ::= r'[^"\\\x00-\x08\x0a-\x1f\x7f]+'
-# RFC 2326
-<quoted_pair> ::= r'\\[\t \x21-\x7e\x80-\xff]'
-# RFC 2326 15.1 Base Syntax, RFC 9110 5.6, RFC 3986 3.2.2, RFC 5234 B.1
-<uri_reference> ::= r'[^\s]+'
-# RFC 2326 15.1 Base Syntax, RFC 9110 5.6, RFC 3986 3.2.2, RFC 5234 B.1
-<host> ::= <ip_literal> | <reg_name>
-# RFC 2326 15.1 Base Syntax, RFC 9110 5.6, RFC 3986 3.2.2, RFC 5234 B.1
-<ip_literal> ::= '[' r'[0-9A-Fa-f:.]+' ']'
-# RFC 2326 15.1 Base Syntax, RFC 9110 5.6, RFC 3986 3.2.2, RFC 5234 B.1
-<reg_name> ::= r"[A-Za-z0-9._-]+"
-
-
-# --------------------------------------------------------------------------------------------
-# Session descriptions (Appendix C): SDP (RFC 4566), received by a looser rule than the one Fandango sends with.
-# The control URLs the description names are recorded for the SETUP requests that follow (C.1.1).
-# --------------------------------------------------------------------------------------------
-<sdp_description> ::= (<sdp_v> <sdp_o> <sdp_s> <sdp_i>? <sdp_u>? <sdp_e>* <sdp_p>* <sdp_c>? <sdp_b>* <sdp_time>+ <sdp_z>? <sdp_k>?
-    <sdp_session_attr>* <sdp_media>*)
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_v> ::= 'v=' <sdp_v_text> <crlf>
-# a new description replaces the controls, aggregate control and entity tag of the earlier one
-<sdp_v_text> ::= <sdp_text> := reset_description(<sdp_v_src>)
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_v_src> ::= <sdp_text> := reset_description(<sdp_v_text>)
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_o> ::= 'o=' <sdp_text> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_s> ::= 's=' <sdp_text>? <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_i> ::= 'i=' <sdp_text> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_u> ::= 'u=' <sdp_text> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_e> ::= 'e=' <sdp_text> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_p> ::= 'p=' <sdp_text> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_c> ::= 'c=' <sdp_text> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_b> ::= 'b=' <sdp_text> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_time> ::= <sdp_t> <sdp_r>*
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_t> ::= 't=' <sdp_text> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_r> ::= 'r=' <sdp_text> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_z> ::= 'z=' <sdp_text> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_k> ::= 'k=' <sdp_text> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_session_attr> ::= <sdp_attr_control_aggregate> | <sdp_attr_etag> | <sdp_attr_range> | <sdp_attr_other>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_media> ::= <sdp_m> <sdp_i>? <sdp_c>* <sdp_b>* <sdp_k>? <sdp_media_attr>*
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_m> ::= 'm=' <sdp_text> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_media_attr> ::= <sdp_attr_control> | <sdp_attr_range> | <sdp_attr_other>
-# C.1.1: a control attribute at session level is the URL for aggregate control, one in a media section the URL of that stream
-<sdp_attr_control_aggregate> ::= 'a=control:' <sdp_aggregate_url> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_aggregate_url> ::= <uri_reference> := record_aggregate(<sdp_aggregate_src>)
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_aggregate_src> ::= <uri_reference> := record_aggregate(<sdp_aggregate_url>)
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_attr_control> ::= 'a=control:' <sdp_control_url> <crlf>
-# C.1.8: the entity tag of the description, returned in If-Match of a SETUP
-<sdp_attr_etag> ::= 'a=etag:' <sdp_etag_value> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_etag_value> ::= <sdp_text> := record_etag(<sdp_etag_src>)
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_etag_src> ::= <sdp_text> := record_etag(<sdp_etag_value>)
-# C.1.5: the range of the presentation, in any unit of 3.5-3.7
-<sdp_attr_range> ::= 'a=range:' <ranges_specifier> <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_control_url> ::= <uri_reference> := record_control(<sdp_control_src>)
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_control_src> ::= <uri_reference> := record_control(<sdp_control_url>)
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_attr_other> ::= 'a=' <sdp_attr_name> (':' <sdp_text>)? <crlf>
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_attr_name> ::= r"(?:[Cc](?:[Oo](?:[Nn](?:[Tt](?:[Rr](?:[Oo](?:[Ll](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-KM-Z\^-km-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-QS-Z\^-qs-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-NP-Z\^-np-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Ee](?:[Tt](?:[Aa](?:[Gg](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-FH-Z\^-fh-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-SU-Z\^-su-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[Rr](?:[Aa](?:[Nn](?:[Gg](?:[Ee](?:[!#-'*+\-.0-9A-Z\^-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)|[!#-'*+\-.0-9A-DF-Z\^-df-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-FH-Z\^-fh-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9A-MO-Z\^-mo-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9B-Z\^-`b-z|~][!#-'*+\-.0-9A-Z\^-z|~]*|)|[!#-'*+\-.0-9ABDF-QS-Z\^-bdf-qs-z|~][!#-'*+\-.0-9A-Z\^-z|~]*)"
-# RFC 2326 Appendix C (SDP), C.1.1 Control URL
-<sdp_text> ::= r'[^\r\n]+'
-# RFC 2326 15.1 Base Syntax, RFC 9110 5.6, RFC 3986 3.2.2, RFC 5234 B.1
-<digits> ::= r'[0-9]{1,10}'
-
-
-# --------------------------------------------------------------------------------------------
-# Requirements on replies that the grammar cannot express (every one is a MUST of the cited text)
-# --------------------------------------------------------------------------------------------
-HEADER_LINE = re.compile(r"^([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*(.*?)[ \t]*$")
-# Headers whose definition is a comma-separated list (#/1#) may repeat (RFC 9110 5.3); every other header occurs at most once
-LIST_HEADERS = ("allow", "public", "transport", "rtp-info", "via", "accept", "accept-encoding", "accept-language", "accept-charset",
-                "cache-control", "connection", "content-encoding", "content-language", "require", "proxy-require", "unsupported",
-                "vary", "www-authenticate", "proxy-authenticate", "warning", "pragma", "trailer", "upgrade", "te", "if-match", "if-none-match")
-
-
-def header_pairs(node):
-    head = re.sub(r"\r\n[ \t]+", " ", str(node).split("\r\n\r\n", 1)[0])
-    pairs = []
-    for line in head.split("\r\n"):
-        m = HEADER_LINE.match(line)
-        if m and not line.startswith("RTSP/"):
-            pairs.append((m.group(1).lower(), m.group(2)))
-    return pairs
-
-
-def header_values(node, name):
-    return [value for key, value in header_pairs(node) if key == name]
-
-
-def status_code(node):
-    m = re.match(r"RTSP/\d+\.\d+ (\d{3})", str(node))
-    return int(m.group(1)) if m else 0
-
-
-def exchange_request(node):
-    """The request a reply answers: the request of its exchange, or, when the reply echoes the CSeq of an earlier request that has had no final reply
-    (the server answered after the client's timer expired, 9.2: the reply may come late), that request."""
-    late = node
-    while late is not None and not (late.symbol.is_non_terminal and late.symbol.name() == "<server_late_reply>"):
-        late = late.parent
-    if late is not None:
-        got = header_values(node, "cseq")
-        return unanswered_request(node, got[0]) if len(got) == 1 else None
-    current = node
-    while current is not None and not (current.symbol.is_non_terminal and current.symbol.name().startswith("<x_")):
-        current = current.parent
-    own = None
-    if current is None:
-        for message in reversed(earlier_messages(node)):
-            if is_client(message) and re.match(r"[A-Z_-]+ \S+ RTSP/", str(message.msg)):
-                own = message.msg
-                break
-    else:
-        for child in current.children:
-            if child.symbol.is_non_terminal and child.symbol.name().startswith("<req_"):
-                own = child
-                break
-    if own is None or not str(node).startswith("RTSP/"):
-        return own
-    got = header_values(node, "cseq")
-    sent = header_values(own, "cseq")
-    if len(got) != 1 or not sent or got[0] == sent[0]:
-        return own
-    return unanswered_request(node, got[0]) or own
-
-
-def unanswered_request(reply, cseq):
-    """The last earlier request of the session with this CSeq that no earlier final reply has answered."""
-    found = None
-    for message in earlier_messages(reply):
-        text = str(message.msg)
-        if text.startswith("\x00late\x00"):
-            text = text[6:]
-        if is_client(message) and re.match(r"[A-Z_-]+ \S+ RTSP/", text):
-            if header_values(message.msg, "cseq") == [cseq]:
-                found = message.msg
-        elif is_server(message) and text.startswith("RTSP/"):
-            final = re.split(r"(?m)^(?=RTSP/\d)", text)[-1]
-            if status_code(final) >= 200 and header_values(final, "cseq") == [cseq]:
-                found = None
+        if n.symbol.is_non_terminal and n.symbol == symbol:
+            found.append(n)
+        stack.extend(reversed(n.children))
     return found
 
 
-def is_client(message):
-    name = message.msg.symbol.name() if message.msg.symbol.is_non_terminal else ""
-    return name.startswith("<req_") or name.startswith("<cli_reply")
+def extension_ok(x):
+    """10: a server that does not support a method MUST answer 501.  Whether the server supports the extension method
+    is shown only by an earlier Public header of the session that does not list it (12.28); until then every reply is
+    accepted."""
+    method = re.match(r"(\S+)", str(x))
+    publics = trees_before(x, "rh_public")
+    if not method or not publics:
+        return True
+    listed = [t.strip() for t in re.split(r"[,\s]+", str(publics[-1]).split(":", 1)[1]) if t.strip()]
+    if method.group(1) in listed or not has_reply(x):
+        return True
+    return count_of(x, "code_501") > 0
 
 
-def is_server(message):
-    name = message.msg.symbol.name() if message.msg.symbol.is_non_terminal else ""
-    return not is_client(message) and not name.startswith("<timer_")
+def body_len(tail):
+    """Octets after the header lines of a message tail (headers, empty line, body)."""
+    t = str(tail)
+    return len(t.split("\r\n\r\n", 1)[1]) if "\r\n\r\n" in t else 0
 
 
-def earlier_messages(node):
-    """The messages of the session before the one that holds `node`."""
-    ancestors = set()
-    current = node
-    while current is not None:
-        ancestors.add(id(current))
-        current = current.parent
-    earlier = []
-    for message in node.get_root().protocol_msgs():
-        if id(message.msg) in ancestors:
+def srv_cseq(exchange):
+    """CSeq of the request a server sent (the first CSeq of the exchange)."""
+    c = _trees(exchange, "cseq_resp_value", root=False)
+    return str(c[0]) if c else "0"
+
+
+def etag_of(node):
+    """The entity tag the server announced in an a=etag attribute (C.1.8) before this message, or "*"."""
+    tags = [str(a) for a in trees_before(node, "sdp_attr_other") if str(a).startswith("etag:")]
+    return tags[-1].split(":", 1)[1].strip() if tags else "*"
+
+
+def _transport_class(spec):
+    """(profile with lower transport, cast) of one transport-spec (12.39): RTP/AVP without lower transport is UDP."""
+    parts = [p.strip() for p in spec.strip().split(";")]
+    ident = parts[0].upper()
+    if ident == "RTP/AVP/UDP":
+        ident = "RTP/AVP"
+    cast = "unicast" if "unicast" in [p.lower() for p in parts[1:]] else "multicast"   # 12.39: the default is multicast
+    return ident, cast
+
+
+def transport_choice_ok(x):
+    """12.39: the server MUST return a single option which was actually chosen from the offered transport-specs."""
+    sent = re.search(r"Transport: ([^\r\n]*)", str(x))
+    got = _trees(x, "rh_transport", root=False)
+    if not sent or not got:
+        return True
+    offered = {_transport_class(o) for o in sent.group(1).split(",")}
+    chosen = _transport_class(str(got[0]).split(":", 1)[1].strip())
+    return chosen in offered
+
+
+def has_one(node, name):
+    return count_of(node, name) == 1
+
+
+# every exchange that holds the reply to a SETUP (2xx): the SETUP of the described stream, of the stream in Ready, the first SETUP of
+# a session, the SETUP for recording, the SETUP pipelined with a PLAY (answered 2xx, whatever follows: PLAY refused, redirected or the
+# connection closed), the SETUP with a zero Blocksize and the SETUPs that name a session in their Session header (also when the
+# server may refuse them: <keep_reply>)
+SETUP_EXCHANGES = frozenset(["<xchg_setup_ok>", "<xchg_setup_init_ok>", "<xchg_setup_after_describe_ok>", "<xchg_setup_record_ok>",
+                             "<xchg_setup_before_play_ok>", "<xchg_setup_session_ok>", "<xchg_setup_record_session_ok>",
+                             "<xchg_setup_stale_ok>", "<xchg_setup_stale_keep>", "<xchg_blocksize_zero>", "<xchg_setup_before_play>",
+                             "<xchg_setup_before_play_redirect>", "<xchg_setup_before_play_closed_after_reply>"])
+
+
+def _first_reply(x):
+    """The reply message of the first request of exchange `x` (the exchange of a SETUP pipelined with a PLAY holds two replies)."""
+    stack = [x]
+    while stack:
+        n = stack.pop()
+        if n.symbol.is_non_terminal and str(n.symbol) in ("<reply_ok>", "<reply_keep>", "<reply_redirect>", "<reply_error>"):
+            return n
+        stack.extend(reversed(n.children))
+    return None
+
+
+def _setup_session_start(x):
+    """(URL, session id) of the user session that the SETUP opening exchange `x` started, or None: the request has no Session
+    header, or its reply carries another id than the one the request names (a SETUP that names the session it extends gets that
+    session's own id back and starts none)."""
+    reply = _first_reply(x)
+    ids = _trees(reply, "rh_session_id", root=False) if reply is not None else []
+    head = str(x).split("\r\n\r\n", 1)[0]
+    m = re.match(r"SETUP (\S+)", head)
+    if not ids or not m:
+        return None
+    named = re.search(r"(?im)^Session:[ \t]*([^;\r\n]*)", head)
+    sid = str(ids[0]).strip()
+    if named and named.group(1).strip() == sid:
+        return None
+    return m.group(1), sid
+
+
+def setup_session_unique(x):
+    """12.37: multiple user sessions for the same URL from the same client MUST use different session identifiers: the Session
+    id of the reply to a SETUP that starts a user session differs from the id of every earlier session started for the same URL,
+    whatever exchange carried the SETUP (SETUP_EXCHANGES)."""
+    cur = _setup_session_start(x)
+    if cur is None:
+        return True
+    stack = [x.get_root()]
+    while stack:
+        n = stack.pop()
+        if n is x:
             break
-        earlier.append(message)
-    return earlier
-
-
-# C1: the CSeq of a reply is the one of the request (12.17)
-def cseq_echoed(reply):
-    request = exchange_request(reply)
-    if request is None:
-        return True
-    sent = header_values(request, "cseq")
-    got = header_values(reply, "cseq")
-    return len(got) == 1 and (not sent or got[0] == sent[0])
-
-
-# C17
-def method_unsupported_gets_501(reply):
-    """C17: a method the server's Public header (an earlier reply of the session) does not list gets 501 (Notes on Table 2, 10); a method that Public lists may get a 405
-    (11.3.1: not allowed for the resource or, after SETUP, for the mode); an interim reply and the authentication challenges (401, 407), which come first, are not the final answer."""
-    status = status_code(reply)
-    if status < 200 or status in (401, 407):
-        return True
-    request = exchange_request(reply)
-    if request is None:
-        return True
-    method = str(request).split(" ", 1)[0]
-    if method == "OPTIONS":
-        return True
-    public = None
-    for message in earlier_messages(reply):
-        if is_server(message) and str(message.msg).startswith("RTSP/"):
-            for value in header_values(message.msg, "public"):
-                public = (public or set()) | {name.strip() for name in value.split(",")}
-    if public is None or method in public:
-        return True
-    # a request with a Session header may be refused for its session (454, 12.37) or as a bad request: the RFC puts no order on the checks
-    if header_values(request, "session") and 400 <= status < 500:
-        return True
-    return status == 501
-
-
-def request_uri(request):
-    parts = str(request).split(" ", 2)
-    return parts[1] if len(parts) > 2 else ""
-
-
-def cseq_present(message):
-    return len(header_values(message, "cseq")) == 1
-
-
-def server_cseq_before(header):
-    """The CSeq of the last request of the server before `header` (12.17)."""
-    found = None
-    for message in earlier_messages(header):
-        if is_server(message) and not str(message.msg).startswith(("RTSP/", "\x00")):
-            values = header_values(message.msg, "cseq")
-            if values:
-                found = values[0]
-    return found if found else str(header.children[1])
-
-
-def next_client_cseq(header):
-    """One more than the CSeq of the last request Fandango sent (12.17)."""
-    last = 0
-    for message in earlier_messages(header):
-        if is_client(message) and re.match(r"[A-Z_-]+ \S+ RTSP/", str(message.msg)):
-            values = header_values(message.msg, "cseq")
-            if values and values[0].isdigit():
-                last = int(values[0])
-    return str(last + 1)
-
-
-# C20 (header)
-def allow_on_405(reply):
-    return status_code(reply) != 405 or bool(header_values(reply, "allow"))
-
-
-# C29, C30: 401 and 407 replies carry a challenge (RFC 9110 15.5.2, 15.5.8)
-def challenge_on_401(reply):
-    return status_code(reply) != 401 or bool(header_values(reply, "www-authenticate"))
-
-
-def challenge_on_407(reply):
-    return status_code(reply) != 407 or bool(header_values(reply, "proxy-authenticate"))
-
-
-# C18: a 551 reply names the options it does not support, and only options of the request (12.32, 12.40)
-def unsupported_named(reply):
-    if status_code(reply) == 551 and not header_values(reply, "unsupported"):
-        return False
-    request = exchange_request(reply)
-    named = [tag.strip().lower() for value in header_values(reply, "unsupported") for tag in value.split(",")]
-    if request is None or not named:
-        return True
-    required = [tag.strip().lower() for key in ("require", "proxy-require")
-                for value in header_values(request, key) for tag in value.split(",")]
-    return all(tag in required for tag in named)
-
-
-# C20: a reply to a request with a Timestamp echoes its value (12.38)
-def timestamp_echoed(reply):
-    request = exchange_request(reply)
-    if request is None or not header_values(request, "timestamp"):
-        return True
-    got = header_values(reply, "timestamp")
-    return bool(got) and got[0].split()[0] == header_values(request, "timestamp")[0].split()[0]
-
-
-# C21: the reply to a request with a Scale carries the scale the server chose (12.34)
-def scale_given(reply):
-    request = exchange_request(reply)
-    if request is None or not header_values(request, "scale") or not (200 <= status_code(reply) < 300):
-        return True
-    return bool(header_values(reply, "scale"))
-
-
-# C31: an origin server with a clock sends Date in every 2xx, 3xx and 4xx reply; the clock is shown by an earlier Date (RFC 9110 6.6.1)
-def date_given(reply):
-    if not (200 <= status_code(reply) < 500):
-        return True
-    if header_values(reply, "date"):
-        return True
-    return not any(is_server(message) and header_values(message.msg, "date") for message in earlier_messages(reply))
-
-
-# C33: a header that is not a list occurs once (RFC 9110 5.3)
-def headers_once(reply):
-    keys = [key for key, _ in header_pairs(reply) if key not in LIST_HEADERS]
-    return len(keys) == len(set(keys))
-
-
-# C12: the reply to a SETUP names the one transport the server chose (12.39)
-def one_transport(reply):
-    """C12: the successful reply to a SETUP names the one transport the server chose (12.39), however many Transport headers carry it."""
-    return len(list(reply.find_subtrees("<transport_spec>"))) <= 1
-
-
-# C4: the SDP body is as long as the Content-Length says (4.4, 12.14)
-def sdp_length_ok(reply):
-    bodies = list(reply.find_subtrees("<sdp_description>"))
-    # a coded body is counted octet by octet (<sdp_body_coded>); the description inside it is the decoded source, whose length the Content-Length does not give
-    return not bodies or next(iter(reply.find_subtrees("<sdp_body_coded>")), None) is not None or len(bytes(bodies[0])) == clen(reply)
-
-
-# C7: a request returns the session identifier of the last reply that gave one (12.37)
-def sdp_media_controls(sdp):
-    """C35, C36: with more than one media section, every one has its own a=control (Appendix C.2, C.3)."""
-    medias = list(sdp.find_subtrees("<sdp_media>"))
-    return len(medias) <= 1 or all("a=control:" in str(media) for media in medias)
-
-
-# C32: Last-Modified is not later than Date (RFC 9110 8.8.2.1)
-def last_modified_ok(reply):
-    from email.utils import parsedate_to_datetime
-    modified, date = header_values(reply, "last-modified"), header_values(reply, "date")
-    if not modified or not date:
-        return True
-    try:
-        return parsedate_to_datetime(modified[0]) <= parsedate_to_datetime(date[0])
-    except (TypeError, ValueError):
-        return True
-
-
-# C9: the timeout parameter of Session is for replies only (12.37)
-def session_without_timeout(request):
-    return not any("timeout" in value.lower() for value in header_values(request, "session"))
-
-
-def gzip_encode(plain):
-    import gzip
-    return gzip.compress(bytes(plain), mtime=0)
-
-
-def gzip_decode(coded):
-    import gzip
-    return gzip.decompress(bytes(coded))
-
-
-UNDECODABLE_DESCRIPTION = b"v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n"
-
-
-def coded_encode(plain):
-    return gzip_encode(plain)
-
-
-def coded_decode(coded):
-    """The description inside a gzip or a deflate (zlib) stream. A body that starts like one but is no such stream (another coding, a cut stream) has no description
-    to read controls from: a description without any stands for it."""
-    for decode in (gzip_decode, deflate_decode):
-        try:
-            return decode(coded)
-        except Exception:
-            pass
-    return UNDECODABLE_DESCRIPTION
-
-
-def deflate_encode(plain):
-    import zlib
-    return zlib.compress(bytes(plain))
-
-
-def deflate_decode(coded):
-    import zlib
-    return zlib.decompress(bytes(coded))
-
-
-def time_plus(value, seconds):
-    """hh:mm:ss (with a SMPTE frame field after it, if any) `seconds` later."""
-    parts = str(value).split(":")
-    total = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2].split(".")[0]) + seconds
-    hours, rest = divmod(total, 3600)
-    minutes, secs = divmod(rest, 60)
-    parts[0], parts[1], parts[2] = "%02d" % hours, "%02d" % minutes, "%02d" % secs
-    return ":".join(parts)
-
-
-def sec_plus(value, seconds):
-    """npt-sec with a fraction, `seconds` later, with the same number of decimals."""
-    text = str(value)
-    decimals = len(text.split(".")[1]) if "." in text else 0
-    return "%.*f" % (decimals, float(text) + seconds)
-
-
-def utc_plus(value, seconds):
-    from datetime import datetime, timedelta
-    value = str(value)
-    m = re.match(r"^(\d{8}T\d{6})(\.\d+)?Z$", value)
-    if not m:
-        return value
-    moment = datetime.strptime(m.group(1), "%Y%m%dT%H%M%S") + timedelta(seconds=seconds)
-    return moment.strftime("%Y%m%dT%H%M%S") + (m.group(2) or "") + "Z"
-
-
-def multicast_address_pick(ipv6=True):
-    choices = ["224.2.0.1", "232.%d.%d.%d" % (random.randint(0, 255), random.randint(0, 255), random.randint(1, 254)),
-               "239.255.%d.%d" % (random.randint(0, 255), random.randint(1, 254))]
-    if ipv6:
-        choices += ["[ff02::1]", "[ff15::%x]" % random.randint(1, 65535)]
-    return random.choice(choices)
-
-
-def other_rtsp_version():
-    while True:
-        major, minor = random.choice(["0", "1", "2", "3", "10", "99", "01"]), random.choice(["0", "1", "2", "9", "10", "00", "5"])
-        if (int(major), int(minor)) != (1, 0):
-            return "RTSP/%s.%s" % (major, minor)
-
-
-def past_weekday(date, form):
-    """The weekday name (short, or long for the RFC 850 form) of the date a Last-Modified value names."""
-    import datetime
-    months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    text = str(date)
-    if form == "imf":
-        m = re.search(r"(\d\d) ([A-Z][a-z]{2}) (\d{4})", text)
-        day, month, year = m.group(1), m.group(2), m.group(3)
-    elif form == "rfc850":
-        m = re.search(r"(\d\d)-([A-Z][a-z]{2})-(\d\d)", text)
-        day, month, year = m.group(1), m.group(2), (1900 if int(m.group(3)) >= 90 else 2000) + int(m.group(3))
-    else:
-        m = re.search(r"^[A-Za-z]{3} ([A-Z][a-z]{2}) (\d\d) \d\d:\d\d:\d\d (\d{4})", text)
-        month, day, year = m.group(1), m.group(2), m.group(3)
-    names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-    name = names[datetime.date(int(year), months.index(month) + 1, int(day)).weekday()]
-    return name if form == "rfc850" else name[:3]
-
-
-def conference_before(header):
-    """12.9, 3.3: the identifier of an earlier Conference header of the session; the header's own when the session has none yet."""
-    for message in earlier_messages(header):
-        if is_client(message):
-            found = header_values(str(message.msg), "conference")
-            if found:
-                return found[0]
-    return str(header.children[1])
-
-
-TRANSPORT_NAMES = ("transport", "unicast", "multicast", "destination", "source", "interleaved", "append", "ttl", "layers", "port",
-                   "client_port", "server_port", "ssrc", "mode")
-
-
-def no_transport_parameters(request):
-    """C23: a SET_PARAMETER sets no transport parameter: not in a header, not as a name in the text/parameters body."""
-    if header_values(request, "transport"):
-        return False
-    body = str(request).split("\r\n\r\n", 1)[1] if "\r\n\r\n" in str(request) else ""
-    for line in body.split("\r\n"):
-        name = re.split(r"[:=;\s]", line.strip(), 1)[0].lower()
-        if name in TRANSPORT_NAMES:
+        if n.symbol.is_non_terminal and str(n.symbol) in SETUP_EXCHANGES and _setup_session_start(n) == cur:
+            return False
+        stack.extend(reversed(n.children))
+    return True
+
+
+def sdp_ok(s):
+    """8866 5.7: a connection field is present in every media description or at the session level; RFC 2326 C.2/C.3:
+    with several media sections each has its own a=control."""
+    media = [m for m in s.children if str(m.symbol) == "<sdp_media>"]
+    session_level_conn = any(str(c.symbol) == "<sdp_conn>" for c in s.children)
+    for m in media:
+        if not session_level_conn and count_of(m, "sdp_conn") == 0:
+            return False
+        if len(media) > 1 and count_of(m, "sdp_attr_control") == 0:
             return False
     return True
 
 
-def new_session_differs(reply):
-    """C8: the session a second SETUP opens has an identifier no earlier SETUP reply of the connection gave (12.37)."""
-    finals = list(reply.find_subtrees("<resp_2xx>"))
-    new = [value.split(";")[0].strip() for value in header_values(finals[0] if finals else reply, "session")]
-    if not new:
-        return True
-    earlier = set()
-    method = ""
-    for message in earlier_messages(reply):
-        text = str(message.msg)
-        if text.startswith("\x00late\x00"):
-            text = text[6:]
-        if is_client(message):
-            m = re.match(r"([A-Z_-]+) \S+ RTSP/", text)
-            method = m.group(1) if m else method
-        elif is_server(message) and method == "SETUP" and text.startswith("RTSP/"):
-            # only a SETUP opens a session (10.4): a Session header in another reply (DESCRIBE, OPTIONS) names none
-            earlier.update(value.split(";")[0].strip() for value in header_values(text, "session"))
-    return not any(identifier in earlier for identifier in new)
+def basic_token(user, password):
+    return base64.b64encode(("%s:%s" % (user, password)).encode()).decode()
 
 
-def negotiated_channel_before(frame, which):
-    """The channel of an interleaved pair the 2xx reply to a SETUP chose (one pair per stream set up, 10.4 and 10.12); `which` 0 is RTP, 1 is RTCP.
-    The frames the client has sent so far walk through the pairs, so that every stream gets its frames."""
-    pairs, frames = [], 0
-    for message in earlier_messages(frame):
-        name = message.msg.symbol.name() if message.msg.symbol.is_non_terminal else ""
-        if "interleaved_frame_sent" in name or name.startswith("<frame_up"):
-            frames += 1
-            continue
-        text = str(message.msg)
-        if is_client(message) or not text.startswith("RTSP/1.0 2"):
-            continue
-        m = re.search(r"(?im)^transport:.*?interleaved=(\d+)(?:-(\d+))?", text)
-        if m:
-            first = int(m.group(1))
-            pair = (first, int(m.group(2)) if m.group(2) else first + 1)
-            if pair not in pairs:
-                pairs.append(pair)
-    pair = pairs[(frames // 2) % len(pairs)] if pairs else (0, 1)
-    return bytes([pair[which] & 0xFF])
+def basic_token_wrong(wrong_user):
+    """A user name (or password) the server is not configured with, with the other value as configured."""
+    wrong = "x" + hashlib.md5(os.urandom(8)).hexdigest()[:8]
+    return basic_token(wrong, PASSWORD) if wrong_user else basic_token(USER, wrong)
 
 
-def last_etag_before(node):
-    """The opaque value of the last a=etag line of a description the server sent (C.1.8)."""
-    found = None
-    for message in earlier_messages(node):
-        if is_server(message):
-            for m in re.finditer(r"(?m)^a=etag:(.*?)\r?$", str(message.msg)):
-                found = m.group(1)
-    return found if found else str(node.children[1])
+def describe_uri():
+    return "rtsp://%s:%s%s" % (HOST, PORT, session_path())
 
 
-def announce_parts(message):
-    """The header block and the description of an ANNOUNCE Fandango sent: a body with Content-Encoding gzip or deflate (12.12) is decoded first, so that the media
-    sections and a=control lines of a coded description are found like those of a plain one."""
-    head, _, body = bytes(message).partition(b"\r\n\r\n")
-    head = head.decode("latin-1")
-    for coding in header_values(head, "content-encoding"):
-        try:
-            if coding.strip().lower() == "gzip":
-                body = gzip_decode(body)
-            elif coding.strip().lower() == "deflate":
-                body = deflate_decode(body)
-        except (OSError, ValueError, EOFError):
-            pass
-    return head, body.decode("latin-1")
+def _digest_hash(algorithm):
+    base = algorithm.upper().replace("-SESS", "")
+    if base == "SHA-256":
+        return lambda s: hashlib.sha256(s.encode()).hexdigest()
+    if base == "SHA-512-256":
+        return lambda s: hashlib.new("sha512_256", s.encode()).hexdigest()
+    return lambda s: hashlib.md5(s.encode()).hexdigest()
 
 
-def announce_base(head):
-    """C.1.1: the Content-Base, else the Content-Location (a relative reference is resolved against the request URL), else the request URL of an ANNOUNCE Fandango sent."""
+def digest_cnonce():
+    """The cnonce of a Digest response: derived from the server's nonce, so that the response and the header agree."""
+    return hashlib.md5((History.challenge.get("nonce", "0") + "cnonce").encode()).hexdigest()[:16]
+
+
+def digest_response(qop, user=None, password=None):
+    """RFC 7616 3.4.1 request-digest of a DESCRIBE for describe_uri(): qop is "" (RFC 2069 form), "auth" or "auth-int"
+    (the DESCRIBE has no body: H("") for the entity)."""
+    c = History.challenge
+    algorithm = c.get("algorithm", "MD5")
+    h = _digest_hash(algorithm)
+    realm, nonce = c.get("realm", "rtsp"), c.get("nonce", "0")
+    user = USER if user is None else user
+    password = PASSWORD if password is None else password
+    cnonce = digest_cnonce()
+    ha1 = h("%s:%s:%s" % (user, realm, password))
+    if algorithm.upper().endswith("-SESS"):
+        ha1 = h("%s:%s:%s" % (ha1, nonce, cnonce))
+    a2 = "DESCRIBE:%s" % describe_uri()
+    if qop == "auth-int":
+        a2 += ":" + h("")
+    ha2 = h(a2)
+    if qop:
+        return h("%s:%s:00000001:%s:%s:%s" % (ha1, nonce, cnonce, qop, ha2))
+    return h("%s:%s:%s" % (ha1, nonce, ha2))
+
+
+def digest_wrong_user():
+    """A user name the server is not configured with (one per session)."""
+    if SessionState.wrong is None:
+        SessionState.wrong = "x" + hashlib.md5(os.urandom(8)).hexdigest()[:8]
+    return SessionState.wrong
+
+
+def digest_response_wrong_user():
+    return digest_response("auth", user=digest_wrong_user())
+
+
+def digest_response_wrong_password():
+    return digest_response("auth", password=digest_wrong_user())
+
+
+def digest_userhash():
+    c = History.challenge
+    return _digest_hash(c.get("algorithm", "MD5"))("%s:%s" % (USER, c.get("realm", "rtsp")))
+
+
+def digest_userhash_wrong():
+    """The user hash of a user name the server is not configured with (3.4.4: H(username ":" realm))."""
+    c = History.challenge
+    return _digest_hash(c.get("algorithm", "MD5"))("%s:%s" % (digest_wrong_user(), c.get("realm", "rtsp")))
+
+
+class History:
+    challenge = {}              # parameters of the latest Digest challenge received
+    current_session = None      # Session id received in this connection
+    previous_session = None     # Session id of the previous connection (stale for the server after its restart)
+
+
+def stale_session_id():
+    return History.previous_session or "5ta1e5e5510n"
+
+
+def cseq_of(node):
+    """CSeq of the request `node` belongs to: its position among the requests of the connection."""
+    nodes = _trees(node, "<hdr_cseq>")
+    for i, n in enumerate(nodes):
+        if n is node:
+            return str(i + 1)
+    return str(len(nodes) + 1)
+
+
+def last_cseq_before(node):
+    """CSeq of the request sent before the one `node` belongs to (a repeated request keeps it, 12.17)."""
+    nodes = _trees(node, "<hdr_cseq>")
+    return str(max(len(nodes), 1))
+
+
+def frame_len(node):
+    s = str(node)
+    return ord(s[0]) * 256 + ord(s[1]) if len(s) == 2 else 0
+
+
+def frame_len_chars(node):
+    n = len(str(node))
+    return chr((n >> 8) & 255) + chr(n & 255)
+
+
+def _trees(node, name, root=True):
+    """All nodes named `name` below the root of the session tree (or below `node`), in document order."""
+    start = node.get_root() if root else node
+    symbol = NonTerminal(name if name.startswith("<") else "<%s>" % name)
+    found, stack = [], [start]
+    while stack:
+        n = stack.pop()
+        if n.symbol.is_non_terminal and n.symbol == symbol:
+            found.append(n)
+        stack.extend(reversed(n.children))
+    return found
+
+
+REPLY_NODES = ("<reply_ok>", "<reply_redirect>", "<reply_error>", "<reply_501>", "<reply_455>",
+               "<reply_454>")
+REQUEST_CSEQ_NODES = ("<hdr_cseq>", "<hdr_cseq_repeat>")
+
+
+def cseq_expected_for(node):
+    """CSeq the reply `node` must carry: the requests of a connection are answered in order (9.1, 12.17)."""
+    queue, stack = [], [node.get_root()]
+    while stack:
+        n = stack.pop()
+        if n is node:
+            return queue[0] if queue else None
+        if n.symbol.is_non_terminal:
+            name = str(n.symbol)
+            if name in REQUEST_CSEQ_NODES:
+                queue.append(re.search(r"[0-9]+", str(n)).group(0))
+                continue
+            if name == "<req_options_no_cseq>":
+                queue.append(None)
+            elif name in REPLY_NODES and queue:
+                queue.pop(0)
+                continue
+        stack.extend(reversed(n.children))
+    return None
+
+
+def cseq_echo_ok(node):
+    """12.17: every response (each interim 1xx reply and the final reply of the node) carries the CSeq of its request."""
+    expected = cseq_expected_for(node)
+    got = [str(x) for x in _trees(node, "cseq_resp_value", root=False)]
+    messages = count_of(node, "reply_info") + 1
+    if expected is None and not got:
+        return True            # a request without CSeq cannot be echoed
+    if expected is None:
+        return len(got) <= messages
+    return len(got) == messages and all(g == expected for g in got)
+
+
+def has_header(node, name):
+    return count_of(node, name) > 0
+
+
+def count_of(node, name):
+    return len(_trees(node, name, root=False))
+
+
+def record_target(node):
+    """URL of the stream a SETUP for recording addresses: control URL of the SDP the client announced (C.1.1)."""
+    controls = [str(c) for c in _trees(node, "sdp_control_s")]
+    base = "rtsp://%s:%s%s" % (HOST, PORT, session_record_path())
+    if not controls:
+        return base + "/streamid=0"
+    m = re.search(r"control:(.*)", controls[-1])
+    value = m.group(1).strip() if m else "streamid=0"
+    return value if value.startswith("rtsp://") else base + "/" + value
+
+
+def session_id_of(node):
+    """The Session id the server named last (12.37); the client must return it for every request of the session."""
+    ids = _trees(node, "<rh_session_id>")
+    return str(ids[-1]) if ids else "00000000"
+
+
+def _nodes_before(node, names):
+    """Nodes named in `names` that come before `node` in the session tree, in document order."""
+    symbols = {NonTerminal("<%s>" % n) for n in names}
+    found, stack = [], [node.get_root()]
+    while stack:
+        n = stack.pop()
+        if n is node:
+            break
+        if n.symbol.is_non_terminal and n.symbol in symbols:
+            found.append(n)
+        stack.extend(reversed(n.children))
+    return found
+
+
+def stream_url_of(node):
+    """URL of the stream the session set up last (the URL of its latest SETUP request, 10.4); before any SETUP a control
+    URL of the SDP."""
+    lines = _nodes_before(node, ("line_setup", "line_setup_blind", "line_setup_record", "line_setup_aggregate"))
+    for l in reversed(lines):
+        m = re.match(r"SETUP (\S+)", str(l))
+        if m and not m.group(1).endswith("/") and "://" in m.group(1):
+            return m.group(1)
+    return setup_target(node)
+
+
+def aggregate_target(node):
+    """The aggregate control URL of the presentation (C.1.1, C.3): the session-level a=control of the latest SDP resolved
+    against the base URL; "*" and a missing control name the base URL itself."""
     from urllib.parse import urljoin
-    request = head.split(" ", 2)[1]
-    given = header_values(head, "content-base") or header_values(head, "content-location")
-    return urljoin(request, given[0]) if given else request
-
-
-def announced_stream_path_before(url):
-    """C.1.1: the path of the stream the next SETUP names: the a=control of the media section the session announced, resolved as RFC 1808 does against the
-    Content-Base, else the Content-Location, else the request URL of the ANNOUNCE ("*" is the entire base, a section without control is the presentation URL)."""
-    from urllib.parse import urljoin
-    announce, setups = None, 0
-    for message in earlier_messages(url):
-        if not is_client(message):
-            continue
-        text = str(message.msg)
-        if text.startswith("ANNOUNCE "):
-            announce, setups = announce_parts(message.msg), 0
-        elif announce and text.startswith("SETUP "):
-            setups += 1
-    own = str(url.children[-1])
-    if announce is None:
-        return own
-    head, body = announce
-    request = head.split(" ", 2)[1]
-    base = announce_base(head)
-    sections = []
-    for line in body.split("\r\n"):
-        if line.startswith("m="):
-            sections.append(None)
-        elif line.startswith("a=control:") and sections:
-            sections[-1] = line[len("a=control:"):]
-    if not sections or sections[setups % len(sections)] is None:
-        return url_path(request) or "/"
-    control = sections[setups % len(sections)]
-    return url_path(base if control == "*" else urljoin(base, control)) or own
-
-
-def presentation_path_before(url):
-    """The presentation of a session that announced a description and set a stream up for recording is the aggregate control URL of that description, else the
-    announced URL (10.7, 10.11, C.1.1: the aggregate control is resolved as RFC 1808 does against the Content-Base, else the Content-Location, else the request URL)."""
-    from urllib.parse import urljoin
-    announce, recording = None, False
-    for message in earlier_messages(url):
-        if not is_client(message):
-            continue
-        text = str(message.msg)
-        if text.startswith("ANNOUNCE "):
-            announce, recording = announce_parts(message.msg), False
-        elif announce and text.startswith("SETUP ") and "mode=RECORD" in text:
-            recording = True
-    if announce and recording:
-        head, body = announce
-        request = head.split(" ", 2)[1]
-        base = announce_base(head)
-        for line in body.split("\r\n"):
-            if line.startswith("m="):
+    base = None
+    for name in ("<rh_content_base>", "<rh_content_location>"):
+        found = _trees(node, name)
+        if found:
+            m = re.search(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s,;]*", str(found[-1]))
+            base = m.group(0) if m else None
+            if base:
                 break
-            if line.startswith("a=control:"):
-                control = line[len("a=control:"):]
-                return url_path(base if control == "*" else urljoin(base, control)) or str(url.children[-1])
-        return url_path(request) or str(url.children[-1])
-    return str(url.children[-1])
+    if base is None:
+        base = "rtsp://%s:%s%s" % (HOST, PORT, session_path())
+    sdps = _trees(node, "<sdp>")
+    if sdps:
+        for a in sdps[-1].children:
+            if str(a.symbol) == "<sdp_attr>":
+                cs = _trees(a, "<sdp_control_value>", root=False)
+                if cs:
+                    c = str(cs[0])
+                    if c == "*":
+                        return base
+                    return c if re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", c) else urljoin(base, c)
+    return base
 
 
-def last_setup_path_before(url):
-    """The path of the stream the last SETUP of the session named."""
-    found = None
-    for message in earlier_messages(url):
-        m = re.match(r"SETUP rtsp://[^/ ]*(/\S*) RTSP/", str(message.msg))
-        if is_client(message) and m:
-            found = m.group(1)
-    return found if found else str(url.children[-1])
+def setup_target(node):
+    """The URL of a media stream: the media-level control URL of the latest SDP only (C.1.1, C.3) resolved against the base URL (C.1.1: the
+    Content-Base header, else the Content-Location header, else the request URL; a "*" control names the base itself and
+    is left to <req_setup_aggregate>)."""
+    from urllib.parse import urljoin
+    base = None
+    for name in ("<rh_content_base>", "<rh_content_location>"):
+        found = _trees(node, name)
+        if found:
+            m = re.search(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s,;]*", str(found[-1]))
+            base = m.group(0) if m else None
+            if base:
+                break
+    if base is None:
+        base = "rtsp://%s:%s%s" % (HOST, PORT, session_path())
+    sdps = _trees(node, "<sdp>")
+    controls = []
+    if sdps:
+        for m in sdps[-1].children:
+            if str(m.symbol) == "<sdp_media>":
+                controls.extend(str(c) for c in _trees(m, "<sdp_control_value>", root=False))
+    media = [c for c in controls if c != "*"]
+    if not media:
+        return base.rstrip("/") + "/streamid=0"
+    control = random.choice(media)
+    if re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", control):
+        return control
+    return urljoin(base, control)
 
 
-def last_session_before(header):
-    found = None
-    for message in earlier_messages(header):
-        if is_server(message):
-            values = header_values(message.msg, "session")
-            if values:
-                found = values[-1].split(";")[0].strip()
-    return found if found else str(header.children[1])
+class FrameDropper:
+    """Tracks the message boundaries of the server's byte stream only as far as needed to find the interleaved
+    binary data frames of 10.12 ("$" channel length payload). Their payload is RTP/RTCP (another protocol), so the
+    frames are dropped, except the first one after an RTSP message, which is delivered with the message so that the
+    grammar sees the framing; every other byte is delivered unchanged.  `allow` is False while no request waits for its
+    reply (the party class sets it): a frame the server sends between two exchanges reaches Fandango while it plans the next
+    request, where no rule can take it (a race), so it is dropped like the frames that follow it."""
+
+    def __init__(self):
+        self.mode = "boundary"
+        self.head = b""
+        self.frame_header = b""
+        self.need = 0
+        self.deliver_frame = True       # the next frame is the first since the last RTSP message
+        self.delivering = False
+        self.allow = True
+
+    def feed(self, data):
+        out = bytearray()
+        i, n = 0, len(data)
+        while i < n:
+            if self.mode == "boundary":
+                if data[i] == 0x24:
+                    self.mode, self.frame_header = "frame_header", b""
+                    self.delivering, self.deliver_frame = self.deliver_frame and self.allow, False
+                    if self.delivering:
+                        out.append(0x24)
+                    i += 1
+                else:
+                    self.mode, self.head = "head", b""
+            elif self.mode == "frame_header":
+                self.frame_header += data[i:i + 1]
+                if self.delivering:
+                    out.append(data[i])
+                i += 1
+                if len(self.frame_header) == 3:
+                    self.need = self.frame_header[1] * 256 + self.frame_header[2]
+                    self.mode = "frame_body" if self.need else "boundary"
+            elif self.mode == "frame_body":
+                take = min(self.need, n - i)
+                if self.delivering:
+                    out += data[i:i + take]
+                i += take
+                self.need -= take
+                if self.need == 0:
+                    self.mode = "boundary"
+            elif self.mode == "head":
+                self.deliver_frame = True
+                out.append(data[i])
+                self.head += data[i:i + 1]
+                i += 1
+                if self.head.endswith(b"\r\n\r\n") or self.head.endswith(b"\n\n"):
+                    m = re.search(rb"(?im)^content-length:[ \t]*([0-9]+)", self.head)
+                    self.need = int(m.group(1)) if m else 0
+                    self.mode = "body" if self.need else "boundary"
+            else:
+                take = min(self.need, n - i)
+                out += data[i:i + take]
+                i += take
+                self.need -= take
+                if self.need == 0:
+                    self.mode = "boundary"
+        return bytes(out)
 
 
-where forall <r> in <resp_1xx>: cseq_echoed(<r>)
-where forall <r> in <resp_2xx>: cseq_echoed(<r>)
-where forall <r> in <resp_3xx>: cseq_echoed(<r>)
-where forall <r> in <resp_4xx>: cseq_echoed(<r>)
-where forall <r> in <resp_5xx>: cseq_echoed(<r>)
-where forall <r> in <resp_1xx>: method_unsupported_gets_501(<r>)
-where forall <r> in <resp_2xx>: method_unsupported_gets_501(<r>)
-where forall <r> in <resp_3xx>: method_unsupported_gets_501(<r>)
-where forall <r> in <resp_4xx>: method_unsupported_gets_501(<r>)
-where forall <r> in <resp_5xx>: method_unsupported_gets_501(<r>)
-where forall <q> in <srv_options>: cseq_present(<q>)
-where forall <q> in <srv_get_parameter>: cseq_present(<q>)
-where forall <q> in <srv_set_parameter>: cseq_present(<q>)
-where forall <q> in <srv_announce>: cseq_present(<q>)
-where forall <q> in <srv_extension>: cseq_present(<q>)
-where forall <q> in <srv_redirect>: cseq_present(<q>)
-where forall <h> in <h_cseq_echo>: <h>.<cseq_echoed> == server_cseq_before(<h>)
-where forall <h> in <h_cseq_sent>: <h>.<cseq_next> == next_client_cseq(<h>)
-where forall <r> in <resp_1xx>: headers_once(<r>)
-where forall <r> in <resp_2xx>: headers_once(<r>)
-where forall <r> in <resp_3xx>: headers_once(<r>)
-where forall <r> in <resp_4xx>: headers_once(<r>)
-where forall <r> in <resp_5xx>: headers_once(<r>)
-where forall <r> in <resp_1xx>: unsupported_named(<r>)
-where forall <r> in <resp_2xx>: unsupported_named(<r>)
-where forall <r> in <resp_3xx>: unsupported_named(<r>)
-where forall <r> in <resp_4xx>: unsupported_named(<r>)
-where forall <r> in <resp_5xx>: unsupported_named(<r>)
-where forall <r> in <resp_1xx>: timestamp_echoed(<r>)
-where forall <r> in <resp_2xx>: timestamp_echoed(<r>)
-where forall <r> in <resp_3xx>: timestamp_echoed(<r>)
-where forall <r> in <resp_4xx>: timestamp_echoed(<r>)
-where forall <r> in <resp_5xx>: timestamp_echoed(<r>)
-where forall <r> in <resp_1xx>: date_given(<r>)
-where forall <r> in <resp_2xx>: date_given(<r>)
-where forall <r> in <resp_3xx>: date_given(<r>)
-where forall <r> in <resp_4xx>: date_given(<r>)
-where forall <r> in <resp_5xx>: date_given(<r>)
-where forall <r> in <resp_4xx>: allow_on_405(<r>)
-where forall <r> in <resp_4xx>: challenge_on_401(<r>)
-where forall <r> in <resp_4xx>: challenge_on_407(<r>)
-where forall <r> in <resp_2xx>: scale_given(<r>)
-where forall <r> in <resp_2xx_with_body>: sdp_length_ok(<r>)
-where forall <r> in <resp_3xx_with_body>: sdp_length_ok(<r>)
-where forall <r> in <resp_4xx>: sdp_length_ok(<r>)
-where forall <r> in <resp_5xx>: sdp_length_ok(<r>)
-where forall <r> in <resp_2xx>: one_transport(<r>)
-# C24: a REDIRECT names the new location (10.10)
-where forall <q> in <srv_redirect>: bool(header_values(<q>, 'location'))
-where forall <h> in <session_line>: <h>.<session_recalled> == last_session_before(<h>)
-where forall <r> in <resp_1xx>: last_modified_ok(<r>)
-where forall <r> in <resp_2xx>: last_modified_ok(<r>)
-where forall <r> in <resp_3xx>: last_modified_ok(<r>)
-where forall <r> in <resp_4xx>: last_modified_ok(<r>)
-where forall <r> in <resp_5xx>: last_modified_ok(<r>)
-where forall <q> in <srv_options>: last_modified_ok(<q>)
-where forall <q> in <srv_get_parameter>: last_modified_ok(<q>)
-where forall <q> in <srv_set_parameter>: last_modified_ok(<q>)
-where forall <q> in <srv_announce>: last_modified_ok(<q>)
-where forall <q> in <srv_extension>: last_modified_ok(<q>)
-where forall <q> in <srv_redirect>: last_modified_ok(<q>)
-where forall <q> in <srv_options>: headers_once(<q>)
-where forall <q> in <srv_get_parameter>: headers_once(<q>)
-where forall <q> in <srv_set_parameter>: headers_once(<q>)
-where forall <q> in <srv_announce>: headers_once(<q>)
-where forall <q> in <srv_extension>: headers_once(<q>)
-where forall <q> in <srv_redirect>: headers_once(<q>)
-# C23: transport parameters are set by SETUP only (10.9): neither a header nor a parameter of the body of a SET_PARAMETER names them
-where forall <q> in <srv_set_parameter>: no_transport_parameters(<q>)
-# C26: the request URI "*" is for methods that need no resource (6.2)
-where forall <d> in <sdp_description>: sdp_media_controls(<d>)
-where forall <q> in <srv_options>: session_without_timeout(<q>)
-where forall <q> in <srv_get_parameter>: session_without_timeout(<q>)
-where forall <q> in <srv_set_parameter>: session_without_timeout(<q>)
-where forall <q> in <srv_announce>: session_without_timeout(<q>)
-where forall <q> in <srv_extension>: session_without_timeout(<q>)
-where forall <q> in <srv_redirect>: session_without_timeout(<q>)
+class ClientNetworkParty(NetworkParty):
+    """RTSP over TCP also carries binary interleaved frames: octets <-> latin-1 text, one char per octet.
+    The interleaved frames (RTP/RTCP data of another protocol) are dropped; a closed connection reaches the grammar
+    as the event message <conn_closed>.
+    9 Connections, "one connection per request/response transaction": a request whose nonterminal is one of the
+    <req_nc_*> requests is sent unchanged, but over a connection of its own that this party opens to the endpoint of
+    the session; the party reads that one reply (a closing of the connection before the reply reaches the grammar as
+    the message "closed_nc" between two NUL bytes, which no rule accepts) and closes the connection.  The first connection stays open and is the one the server's own
+    requests arrive on."""
+
+    NEW_CONNECTION_PREFIX = "<req_nc_"
+    NEW_CONNECTION_TIMEOUT_S = 30.0
+
+    def start(self):
+        History.previous_session = History.current_session or History.previous_session
+        History.current_session = None
+        History.challenge = {}
+        self.dropper = FrameDropper()
+        self.awaiting = 0               # requests sent on the first connection whose final reply was not delivered yet
+        self.extra_sockets = []
+        self.is_stopped = False
+        reset_session()
+        super().start()
+
+    def stop(self):
+        self.is_stopped = True
+        for sock in list(getattr(self, "extra_sockets", [])):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        super().stop()
+
+    def send(self, message, recipient):
+        is_new_connection = isinstance(message, DerivationTree) and str(message.symbol).startswith(self.NEW_CONNECTION_PREFIX)
+        if isinstance(message, DerivationTree):
+            message = message.to_string(encoding="latin-1")
+        if isinstance(message, str):
+            message = message.encode("latin-1", errors="replace")
+        if is_new_connection:
+            self._send_on_new_connection(message)
+            return
+        if not message.startswith(b"$"):
+            self.awaiting += len(re.findall(rb"(?m)^[!#$%&'*+.^_`|~0-9A-Za-z-]+ [^ \r\n]+ RTSP/1\.0\r?$", message))
+        super().send(message, recipient)
+
+    def _send_on_new_connection(self, data):
+        sock = socket.create_connection((self.ip, self.port), timeout=10)
+        self.extra_sockets.append(sock)
+        sock.sendall(data)
+        try:
+            from fandango_driver.sources.wire_recording_party import WireRecordingNetworkParty
+            if WireRecordingNetworkParty.record_written is not None:
+                WireRecordingNetworkParty.record_written(self.party_name, data)
+        except ImportError:
+            pass
+        threading.Thread(target=self._read_one_reply, args=(sock,), daemon=True).start()
+
+    def _read_one_reply(self, sock):
+        dropper = FrameDropper()
+        received = False
+        deadline = time.monotonic() + self.NEW_CONNECTION_TIMEOUT_S
+        sock.settimeout(0.25)
+        try:
+            while not self.is_stopped and time.monotonic() < deadline:
+                try:
+                    chunk = sock.recv(65536)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    if not received and not self.is_stopped:
+                        self._deliver("\x00closed_nc\x00")
+                    return
+                text = dropper.feed(chunk)
+                if text:
+                    received = True
+                    self._deliver(text.decode("latin-1"))
+                if received and dropper.mode == "boundary":
+                    return
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def receive(self, message, sender):
+        if message is None:
+            super().receive("\x00closed\x00", sender)
+            return
+        if isinstance(message, str):
+            message = message.encode("latin-1", errors="replace")
+        self.dropper.allow = self.awaiting > 0
+        message = self.dropper.feed(message)
+        if not message:
+            return
+        self.awaiting = max(0, self.awaiting - len(re.findall(rb"RTSP/1\.0 [2-5][0-9]{2} ", message)))
+        self._deliver(message.decode("latin-1"), sender)
+
+    def _deliver(self, text, sender=None):
+        m = re.search(r"(?im)^session:[ \t]*([^;\r\n ]+)", text) if text[:5] == "RTSP/" else None
+        if m:
+            History.current_session = m.group(1)
+        d = parse_digest_challenge(text) if text[:5] == "RTSP/" else None
+        if d is not None:
+            History.challenge = d
+        super().receive(text, sender)
+
+
+# ===================================================================================================
+# Lexical elements (RFC 2326 15.1, RFC 9110 5.6)
+# ===================================================================================================
+<crlf> ::= "\r\n"
+<sp> ::= " "
+<digits> ::= r"[0-9]+"
+<token> ::= r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+<text_line> ::= <text_char_star>
+<text_char> ::= r"[^\r\n]"
+<hex2> ::= r"[0-9A-Fa-f]{2}"
+
+# ===================================================================================================
+# URLs (RFC 2326 3.2, RFC 3986)
+# ===================================================================================================
+# Request-URI = "*" | absolute_URI
+<request_uri> ::= <uri_star> | <abs_uri>
+# absolute_URI: the rtsp_URL forms of 3.2 (port and path optional, the port may be empty; <rtsp_url> and <rtsp_url_alt>) | any other URL
+<abs_uri> ::= <rtsp_url> | <rtsp_url_alt> | <abs_uri_other>
+# a Request-URI ends at the SP of the request line, so "," and ";" are valid in it (the exclusion of them belongs to <any_url>, which stands inside header lists)
+<abs_uri_other> ::= r"(?!rtsp://[0-9a-zA-Z.-]+(:[0-9]{0,5})?((/[0-9a-zA-Z._~-]{1,16}){1,4})?(?![^\s]))[A-Za-z][A-Za-z0-9+.-]*://[^\s]*"
+<rtsp_url_alt> ::= "rtsp://" <host> <path_target> | "rtsp://" <host> ":" <path_target> | "rtsp://" <host> ":" <port> | "rtsp://" <host> | "rtsp://" <host> ":"
+# TODO: 6.1 Request-URI: sent requests carry <rtsp_url> (the configured presentation, with port and path); "*" only in OPTIONS
+# (<line_options_star>), the other forms of rtsp_URL (no port, empty port, no path) only in OPTIONS and DESCRIBE (<rtsp_url_alt>):
+# in the other requests a URL with another host/port/path than the one the session is about names another resource and the
+# servers answer 404 (GStreamer, MediaMTX) or close the connection (ZLMediaKit), so no deeper state is reached.
+<req_uri> ::= <rtsp_url>
+# RFC 2326 3.2 RTSP URL
+<rtsp_url> ::= "rtsp://" <host> ":" <port> <path_target>
+<host> ::= r"[0-9a-zA-Z.-]+" := HOST
+<port> ::= r"[0-9]{1,5}" := PORT
+<path_target> ::= r"(/[0-9a-zA-Z._~-]{1,16}){1,4}" := session_path()
+<path_record> ::= r"(/[0-9a-zA-Z._~-]{1,16}){1,4}" := session_record_path()
+# ANNOUNCE and RECORD address the presentation the client publishes: the URL of the shared rule <rtsp_url> narrowed to the session's
+# publishing target (RTSP_RECORD_PATHS) by the `where` equalities at <line_announce> and <line_record>
+<req_uri_record> ::= <rtsp_url>
+<path_missing> ::= r"(/[0-9a-zA-Z._~-]{1,16}){1,4}" := session_missing_path()
+<rtsp_url_missing> ::= "rtsp://" <host> ":" <port> <path_missing>
+# permissive URL accepted in received headers (Content-Base, RTP-Info url=, Location, control)
+<any_url> ::= r"[A-Za-z][A-Za-z0-9+.-]*://[^\s,;]*"
+
+# ===================================================================================================
+# Header lines shared by requests and responses (RFC 2326 12)
+# ===================================================================================================
+<hdr_cseq> ::= "CSeq: " <cseq_value> <crlf>
+<cseq_value> ::= r"[0-9]{1,9}"
+# CSeq numbers the requests of the connection 1, 2, 3, ... (12.17)
+where forall <c> in <hdr_cseq>: <c>.<cseq_value> == cseq_of(<c>)
+
+# RFC 2326 3.4 Session Identifiers
+<session_id> ::= r"[A-Za-z0-9$_.+-]{8,}"
+
+# Range (12.29, 3.5-3.7): Range = "Range" ":" 1#ranges-specifier [ ";" "time" "=" utc-time ]
+<range_value> ::= <range_spec> ("," <range_spec>)* (";time=" <utc_time>)?
+<range_spec> ::= <npt_range> | <utc_range> | <smpte_range>
+# RFC 2326 3.6 Normal Play Time.  The formal grammar has no "npt=" prefix but every example in the text has it (12.29, 3.6):
+# both are accepted.
+<npt_range> ::= <npt_unit>? (<npt_time> "-" <npt_time>? | "-" <npt_time>)
+<npt_unit> ::= "npt="
+<npt_time> ::= <npt_now> | <npt_sec> | <npt_hhmmss>
+<npt_now> ::= "now"
+<npt_sec> ::= r"[0-9]+(\.[0-9]*)?"
+<npt_hhmmss> ::= r"[0-9]+:[0-5]?[0-9]:[0-5]?[0-9](\.[0-9]*)?"
+# RFC 2326 3.7 Absolute Time.  The text's own examples (C.1.5, 12.29) also have "clock=19971113T2115-19971113T2203": the
+# seconds and the "Z" are optional here.
+<utc_range> ::= "clock=" <utc_time> "-" <utc_time>?
+<utc_time> ::= r"[0-9]{8}T[0-9]{4}([0-9]{2}(\.[0-9]+)?)?Z?"
+# RFC 2326 3.5 SMPTE Relative Timestamps
+<smpte_range> ::= <smpte_type> "=" <smpte_time> "-" <smpte_time>?
+<smpte_type> ::= "smpte-30-drop" | "smpte-25" | "smpte"
+<smpte_time> ::= r"[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}(:[0-9]{1,2})?(\.[0-9]{1,2})?"
+
+# ===================================================================================================
+# SDP (RFC 8866 9) - the payload of DESCRIBE responses and ANNOUNCE requests (Content-Type application/sdp)
+# ===================================================================================================
+<sdp> ::= <sdp_version> <sdp_origin> <sdp_session_name> <sdp_info>? <sdp_uri>? <sdp_email>* <sdp_phone>* <sdp_conn>? <sdp_bandwidth>* <sdp_time>+ <sdp_key>? <sdp_attr>* <sdp_media>*
+# Every field is "the forms the sent messages use | every other string the ABNF derives": the sent SDP (<sdp_sent> in parts/30_requests.fan)
+# is built from the first alternatives, the last alternative excludes them (no string parses two ways).
+# RFC 8866 5.1 Protocol Version
+<sdp_version> ::= "v=" <sdp_version_value> <crlf>
+<sdp_version_value> ::= <sdp_version_zero> | <sdp_version_other>
+<sdp_version_zero> ::= "0"
+<sdp_version_other> ::= r"(?!0(?![0-9]))[0-9]+"
+# RFC 8866 5.2 Origin
+<sdp_origin> ::= "o=" <sdp_username> " " <sdp_id> " " <sdp_id> " " <sdp_nettype> " " <sdp_addrtype> " " <sdp_address> <crlf>
+<sdp_username> ::= <sdp_user_dash> | <sdp_user_word> | <sdp_user_other>
+<sdp_user_dash> ::= "-"
+<sdp_user_word> ::= r"[A-Za-z0-9]{1,8}"
+<sdp_user_other> ::= r"(?!(-|[A-Za-z0-9]{1,8})(?![!-~\x80-\xff]))[!-~\x80-\xff]+"
+<sdp_id> ::= <sdp_id_num> | <sdp_id_other>
+<sdp_id_num> ::= r"[1-9][0-9]{0,9}"
+<sdp_id_other> ::= r"(?![1-9][0-9]{0,9}(?![0-9]))[0-9]+"
+# RFC 8866 5.3 Session Name
+<sdp_session_name> ::= "s=" <sdp_text> <crlf>
+# RFC 8866 5.4 Information
+<sdp_info> ::= "i=" <sdp_text> <crlf>
+# RFC 8866 5.5 URI
+<sdp_uri> ::= "u=" <sdp_uri_value>? <crlf>
+<sdp_uri_value> ::= <sdp_uri_http> | <sdp_uri_other>
+<sdp_uri_http> ::= r"http://[a-z]{3,8}\.example/[a-z]{1,8}"
+<sdp_uri_other> ::= r"(?!http://[a-z]{3,8}\.example/[a-z]{1,8}(?![!-~\x80-\xff]))(?:[A-Za-z][A-Za-z0-9+.-]*:(?://(?:(?:[A-Za-z0-9\-._~!$&'()*+,;=:]|%[0-9A-Fa-f]{2})*@)?(?:\[(?:(([0-9A-Fa-f]{1,4}:){6}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|::([0-9A-Fa-f]{1,4}:){5}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|([0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){4}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){3}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){2}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}:([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}|(([0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?::)|v[0-9A-Fa-f]+\.[A-Za-z0-9\-._~!$&'()*+,;=:]+)\]|(?:[A-Za-z0-9\-._~!$&'()*+,;=]|%[0-9A-Fa-f]{2})*)(?::[0-9]*)?(?:/(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})*)*|/(?:(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})+(?:/(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})*)*)?|(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})+(?:/(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})*)*)?(?:\?(?:(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})|[/?])*)?(?:#(?:(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})|[/?])*)?|(?:(?://(?:(?:[A-Za-z0-9\-._~!$&'()*+,;=:]|%[0-9A-Fa-f]{2})*@)?(?:\[(?:(([0-9A-Fa-f]{1,4}:){6}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|::([0-9A-Fa-f]{1,4}:){5}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|([0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){4}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){3}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){2}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}:([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}|(([0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?::)|v[0-9A-Fa-f]+\.[A-Za-z0-9\-._~!$&'()*+,;=:]+)\]|(?:[A-Za-z0-9\-._~!$&'()*+,;=]|%[0-9A-Fa-f]{2})*)(?::[0-9]*)?(?:/(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})*)*|/(?:(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})+(?:/(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})*)*)?|(?:[A-Za-z0-9\-._~!$&'()*+,;=@]|%[0-9A-Fa-f]{2})+(?:/(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})*)*)(?:\?(?:(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})|[/?])*)?(?:#(?:(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})|[/?])*)?|\?(?:(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})|[/?])*(?:#(?:(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})|[/?])*)?|#(?:(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})|[/?])*))"
+# RFC 8866 5.6 Email and Phone: addr-spec, address-and-comment, dispname-and-address
+<sdp_email> ::= "e=" <sdp_email_value> <crlf>
+<sdp_email_value> ::= <sdp_email_addr> | <sdp_email_comment> | <sdp_email_disp> | <sdp_email_other>
+<sdp_email_addr> ::= r"[a-z]{3,8}@[a-z]{3,8}\.example"
+<sdp_email_comment> ::= r"[a-z]{3,8}@[a-z]{3,8}\.example \([A-Za-z ]{1,12}\)"
+<sdp_email_disp> ::= r"[A-Za-z]{1,8} <[a-z]{3,8}@[a-z]{3,8}\.example>"
+<sdp_email_other> ::= r"(?!([a-z]{3,8}@[a-z]{3,8}\.example|[a-z]{3,8}@[a-z]{3,8}\.example \([A-Za-z ]{1,12}\)|[A-Za-z]{1,8} <[a-z]{3,8}@[a-z]{3,8}\.example>)(?![^\x00\r\n]))[^\x00\r\n]+"
+<sdp_phone> ::= "p=" <sdp_phone_value> <crlf>
+<sdp_phone_value> ::= <sdp_phone_num> | <sdp_phone_comment> | <sdp_phone_disp> | <sdp_phone_other>
+<sdp_phone_num> ::= r"\+[0-9]{6,12}"
+<sdp_phone_comment> ::= r"\+[0-9]{6,12} \([A-Za-z ]{1,12}\)"
+<sdp_phone_disp> ::= r"[A-Za-z]{1,8} <\+[0-9]{6,12}>"
+<sdp_phone_other> ::= r"(?!(\+[0-9]{6,12}|\+[0-9]{6,12} \([A-Za-z ]{1,12}\)|[A-Za-z]{1,8} <\+[0-9]{6,12}>)(?![^\x00\r\n]))(?:\+?[0-9][ 0-9-]+ *\([\x01-\x09\x0b\x0c\x0e-\x27\x2a-\x3b\x3d\x3f-\xff]+\)|[\x01-\x09\x0b\x0c\x0e-\x27\x2a-\x3b\x3d\x3f-\xff]+<\+?[0-9][ 0-9-]+>|\+?[0-9][ 0-9-]+)"
+# RFC 8866 5.7 Connection Data (RFC 2326 C.1.7): nettype, addrtype and connection-address (unicast or multicast, with ttl and count)
+<sdp_conn> ::= "c=" <sdp_nettype> " " <sdp_addrtype> " " <sdp_address> <crlf>
+<sdp_nettype> ::= <sdp_nettype_in> | <sdp_nettype_other>
+<sdp_nettype_in> ::= "IN"
+<sdp_nettype_other> ::= r"(?!IN(?![!#$%&'*+.^_`{|}~0-9A-Za-z-]))[!#$%&'*+.^_`{|}~0-9A-Za-z-]+"
+<sdp_addrtype> ::= <sdp_addrtype_ip4> | <sdp_addrtype_ip6> | <sdp_addrtype_other>
+<sdp_addrtype_ip4> ::= "IP4"
+<sdp_addrtype_ip6> ::= "IP6"
+<sdp_addrtype_other> ::= r"(?!IP[46](?![!#$%&'*+.^_`{|}~0-9A-Za-z-]))[!#$%&'*+.^_`{|}~0-9A-Za-z-]+"
+<sdp_address> ::= <sdp_addr_ip4> | <sdp_addr_ip6> | <sdp_addr_fqdn> | <sdp_addr_mc4> | <sdp_addr_mc6> | <sdp_addr_other>
+<sdp_addr_ip4> ::= r"(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}"
+# RFC 8866 9 IP6-address: the nine forms of the ABNF (6(h16 ":") ls32, "::" ..., h16 = 1*4HEXDIG, ls32 = h16 ":" h16 | IP4-address); every form
+# contains ":" so it overlaps neither <sdp_addr_fqdn> nor <sdp_addr_ip4>; a bare "1" or "dead" is an FQDN or <sdp_addr_other> (extn-addr), not an IP6-address
+<sdp_addr_ip6> ::= r"(([0-9A-Fa-f]{1,4}:){6}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|::([0-9A-Fa-f]{1,4}:){5}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|([0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){4}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){3}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){2}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}:([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}|(([0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?::)"
+<sdp_addr_fqdn> ::= r"(?!(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}(?![A-Za-z0-9.-]))[A-Za-z0-9.-]{4,}"
+<sdp_addr_mc4> ::= r"(22[4-9]|23[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}/(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(/[1-9][0-9]{0,2})?"
+<sdp_addr_mc6> ::= r"(([0-9A-Fa-f]{1,4}:){6}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|::([0-9A-Fa-f]{1,4}:){5}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|([0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){4}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){3}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){2}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}:([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}|(([0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?::)/[1-9][0-9]{0,2}"
+<sdp_addr_other> ::= r"(?!((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}|(([0-9A-Fa-f]{1,4}:){6}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|::([0-9A-Fa-f]{1,4}:){5}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|([0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){4}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){3}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){2}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}:([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}|(([0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?::)|(?!(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}(?![A-Za-z0-9.-]))[A-Za-z0-9.-]{4,}|(22[4-9]|23[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}/(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(/[1-9][0-9]{0,2})?|(([0-9A-Fa-f]{1,4}:){6}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|::([0-9A-Fa-f]{1,4}:){5}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|([0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){4}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,1}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){3}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,2}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:){2}([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,3}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}:([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,4}[0-9A-Fa-f]{1,4})?::([0-9A-Fa-f]{1,4}:[0-9A-Fa-f]{1,4}|(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})|(([0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4})?::[0-9A-Fa-f]{1,4}|(([0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4})?::)/[1-9][0-9]{0,2})(?![!-~\x80-\xff]))[!-~\x80-\xff]+"
+# RFC 8866 5.8 Bandwidth
+<sdp_bandwidth> ::= "b=" <sdp_bwtype> ":" <sdp_bw_value> <crlf>
+<sdp_bwtype> ::= <sdp_bw_as> | <sdp_bw_ct> | <sdp_bw_other>
+<sdp_bw_as> ::= "AS"
+<sdp_bw_ct> ::= "CT"
+<sdp_bw_other> ::= r"(?!(AS|CT)(?![!#$%&'*+.^_`{|}~0-9A-Za-z-]))[!#$%&'*+.^_`{|}~0-9A-Za-z-]+"
+<sdp_bw_value> ::= <sdp_bw_num> | <sdp_bw_value_other>
+<sdp_bw_num> ::= r"[1-9][0-9]{1,4}"
+<sdp_bw_value_other> ::= r"(?![1-9][0-9]{1,4}(?![0-9]))[0-9]+"
+# RFC 8866 5.9 Timing (RFC 2326 C.1.6)
+<sdp_time> ::= "t=" <sdp_timeval> " " <sdp_timeval> <crlf> (<sdp_repeat>+ <sdp_zone>?)?
+# RFC 8866 5.10 Repeat Times: repeat-interval = POS-DIGIT *DIGIT [unit], typed-time = 1*DIGIT [unit]
+<sdp_repeat> ::= "r=" <sdp_repeat_interval> " " <sdp_typed_time> (" " <sdp_typed_time>)+ <crlf>
+<sdp_repeat_interval> ::= <sdp_interval_small> | <sdp_interval_big>
+<sdp_interval_small> ::= r"[1-9][0-9]{0,17}[dhms]?"
+<sdp_interval_big> ::= r"[1-9][0-9]{18,}[dhms]?"
+# RFC 8866 5.11 Time Zones: time = POS-DIGIT 9*DIGIT
+<sdp_zone> ::= "z=" <sdp_zone_adj> (" " <sdp_zone_adj>)* <crlf>
+<sdp_zone_adj> ::= <sdp_time_num> " " "-"? <sdp_typed_time>
+# RFC 8866 5.12 Encryption Keys (obsolete: "MUST NOT be used", but a receiver has to accept and discard it)
+<sdp_key> ::= "k=" <sdp_key_type> <crlf>
+<sdp_key_type> ::= <sdp_key_prompt> | <sdp_key_clear> | <sdp_key_base64> | <sdp_key_uri>
+<sdp_key_prompt> ::= "prompt"
+<sdp_key_clear> ::= "clear:" <sdp_text>
+<sdp_key_base64> ::= "base64:" <sdp_b64_unit>* <sdp_b64_pad>?
+<sdp_b64_unit> ::= r"[A-Za-z0-9+/]{4}"
+<sdp_b64_pad> ::= r"[A-Za-z0-9+/]{2}==" | r"[A-Za-z0-9+/]{3}="
+<sdp_key_uri> ::= "uri:" <sdp_uri_value>?
+<sdp_timeval> ::= <sdp_time_zero> | <sdp_time_num>
+<sdp_time_zero> ::= "0"
+<sdp_time_num> ::= <sdp_time_early> | <sdp_time_late> | <sdp_time_other>
+<sdp_time_early> ::= r"30[0-9]{8}"
+<sdp_time_late> ::= r"31[0-9]{8}"
+<sdp_time_other> ::= r"(?!(30[0-9]{8}|31[0-9]{8})(?![0-9]))[1-9][0-9]{9,}"
+<sdp_typed_time> ::= <sdp_typed_small> | <sdp_typed_big>
+<sdp_typed_small> ::= r"[0-9]{1,18}[dhms]?"
+<sdp_typed_big> ::= r"[0-9]{19,}[dhms]?"
+# RFC 8866 5.13 Attributes (att-value = 1*byte): the attributes of section 6 and RFC 2326 C.1 are alternatives of their own
+<sdp_attr> ::= "a=" <sdp_attr_body> <crlf>
+<sdp_attr_body> ::= <sdp_attr_control> | <sdp_attr_range> | <sdp_attr_flag> | <sdp_attr_tool> | <sdp_attr_type> | <sdp_attr_charset> | <sdp_attr_lang> | <sdp_attr_sdplang> | <sdp_attr_keywds> | <sdp_attr_cat> | <sdp_attr_ptime> | <sdp_attr_maxptime> | <sdp_attr_orient> | <sdp_attr_framerate> | <sdp_attr_quality> | <sdp_attr_rtpmap> | <sdp_attr_fmtp> | <sdp_attr_other>
+# RFC 2326 C.1.1 Control URL: "*" (aggregate), a relative URL (stream id, track id, path) or an absolute URL
+<sdp_attr_control> ::= "control:" <sdp_control_value>
+<sdp_control_value> ::= <sdp_control_star> | <sdp_control_rel> | <sdp_control_path> | <sdp_control_abs> | <sdp_control_abs_agg> | <sdp_control_other>
+<sdp_control_star> ::= "*"
+<sdp_control_rel> ::= r"(streamid|trackID)=[0-9]"
+<sdp_control_path> ::= r"[a-z]{3,8}/(streamid|trackID)=[0-9]"
+<sdp_control_abs> ::= "rtsp://" <host> ":" <port> <path_record> "/" r"(streamid|trackID)=[0-9]"
+# the absolute control URL of the whole presentation (C.1.1: aggregate control), without a stream suffix
+<sdp_control_abs_agg> ::= "rtsp://" <host> ":" <port> <path_record>
+<sdp_control_other> ::= r"(?!(\*|(streamid|trackID)=[0-9]|[a-z]{3,8}/(streamid|trackID)=[0-9]|rtsp://[0-9a-zA-Z.-]+:[0-9]{1,5}(/[0-9a-zA-Z._~-]{1,16}){1,4}/(streamid|trackID)=[0-9]|rtsp://[0-9a-zA-Z.-]+:[0-9]{1,5}(/[0-9a-zA-Z._~-]{1,16}){1,4})(?![^\x00\r\n]))[^\x00\r\n]+"
+# RFC 2326 C.1.5 Range of presentation
+# RFC 2326 C.1.5: the value of a=range is a range-spec; RFC 8866 9 derives any byte-string as attribute-value, so every other
+# value is accepted as well (the fallback excludes what <range_spec> derives: no value parses two ways)
+<sdp_attr_range> ::= "range:" (<range_spec> | <sdp_range_other>)
+<sdp_range_other> ::= r"(?!((?:(?:npt=)?(?:(?:now|[0-9]+(?:\.[0-9]*)?|[0-9]+:[0-5]?[0-9]:[0-5]?[0-9](?:\.[0-9]*)?)-(?:(?:now|[0-9]+(?:\.[0-9]*)?|[0-9]+:[0-5]?[0-9]:[0-5]?[0-9](?:\.[0-9]*)?))?|-(?:now|[0-9]+(?:\.[0-9]*)?|[0-9]+:[0-5]?[0-9]:[0-5]?[0-9](?:\.[0-9]*)?))|clock=[0-9]{8}T[0-9]{4}(?:[0-9]{2}(?:\.[0-9]+)?)?Z?-(?:[0-9]{8}T[0-9]{4}(?:[0-9]{2}(?:\.[0-9]+)?)?Z?)?|(?:smpte-30-drop|smpte-25|smpte)=[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}(?::[0-9]{1,2})?(?:\.[0-9]{1,2})?-(?:[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}(?::[0-9]{1,2})?(?:\.[0-9]{1,2})?)?))(?![^\x00\r\n]))[^\x00\r\n]+"
+# RFC 8866 6: direction, tool, type, charset, lang, sdplang, keywds, cat, ptime, maxptime, orient, framerate, quality, rtpmap, fmtp
+<sdp_attr_flag> ::= "sendrecv" | "recvonly" | "sendonly" | "inactive"
+<sdp_attr_tool> ::= r"tool:[A-Za-z0-9._-]{1,12}"
+<sdp_attr_type> ::= "type:" ("broadcast" | "meeting" | "moderated" | "test" | "H332")
+<sdp_attr_charset> ::= r"charset:(ISO-8859-1|UTF-8)"
+<sdp_attr_lang> ::= r"lang:[a-z]{2}"
+<sdp_attr_sdplang> ::= r"sdplang:[a-z]{2}"
+<sdp_attr_keywds> ::= r"keywds:[a-z]{3,10}"
+<sdp_attr_cat> ::= r"cat:[a-z]{3,8}"
+<sdp_attr_ptime> ::= r"ptime:[1-9][0-9]{1,2}"
+<sdp_attr_maxptime> ::= r"maxptime:[1-9][0-9]{1,2}"
+<sdp_attr_orient> ::= "orient:" ("portrait" | "landscape" | "seascape")
+<sdp_attr_framerate> ::= r"framerate:[1-9][0-9]?"
+<sdp_attr_quality> ::= r"quality:[0-9]"
+# rtpmap:<payload type> <encoding name>/<clock rate>[/<encoding parameters>] for the payload formats RFC 3551 / RFC 7587 and others name
+<sdp_attr_rtpmap> ::= "rtpmap:" <sdp_rtpmap_value>
+<sdp_rtpmap_value> ::= <sdp_rtpmap_pcmu> | <sdp_rtpmap_pcma> | <sdp_rtpmap_l16> | <sdp_rtpmap_opus> | <sdp_rtpmap_h264> | <sdp_rtpmap_h265> | <sdp_rtpmap_vp8> | <sdp_rtpmap_jpeg> | <sdp_rtpmap_t140> | <sdp_rtpmap_mpeg4> | <sdp_rtpmap_other>
+<sdp_rtpmap_pcmu> ::= "0 PCMU/8000"
+<sdp_rtpmap_pcma> ::= "8 PCMA/8000"
+<sdp_rtpmap_l16> ::= "11 L16/44100"
+<sdp_rtpmap_opus> ::= "97 opus/48000/2"
+<sdp_rtpmap_h264> ::= "96 H264/90000"
+<sdp_rtpmap_h265> ::= "98 H265/90000"
+<sdp_rtpmap_vp8> ::= "99 VP8/90000"
+<sdp_rtpmap_jpeg> ::= "26 JPEG/90000"
+<sdp_rtpmap_t140> ::= "100 t140/1000"
+<sdp_rtpmap_mpeg4> ::= "101 mpeg4-generic/90000"
+<sdp_rtpmap_other> ::= r"(?!(0\ PCMU/8000|8\ PCMA/8000|11\ L16/44100|97\ opus/48000/2|96\ H264/90000|98\ H265/90000|99\ VP8/90000|26\ JPEG/90000|100\ t140/1000|101\ mpeg4\-generic/90000)(?![^\x00\r\n]))[^\x00\r\n]+"
+<sdp_attr_fmtp> ::= "fmtp:" <sdp_fmtp_value>
+<sdp_fmtp_value> ::= <sdp_fmtp_opus> | <sdp_fmtp_h264> | <sdp_fmtp_other>
+<sdp_fmtp_opus> ::= "97 stereo=1;maxplaybackrate=48000"
+<sdp_fmtp_h264> ::= "96 packetization-mode=1"
+<sdp_fmtp_other> ::= r"(?!(97\ stereo=1;maxplaybackrate=48000|96\ packetization\-mode=1)(?![^\x00\r\n]))[^\x00\r\n]+"
+# every other attribute: name, or name:value with a non-empty value; the known forms above are excluded (prefixes of the control and range attributes, whole strings of the others)
+# a=rtpmap: and a=fmtp: lines are derived by <sdp_attr_rtpmap> / <sdp_attr_fmtp> alone (their own fallbacks take every other value), so no a= line parses two ways
+<sdp_attr_other> ::= r"(?!control:|range:|rtpmap:|fmtp:)(?!((tool:[A-Za-z0-9._-]{1,12}|charset:(ISO-8859-1|UTF-8)|lang:[a-z]{2}|sdplang:[a-z]{2}|keywds:[a-z]{3,10}|cat:[a-z]{3,8}|ptime:[1-9][0-9]{1,2}|maxptime:[1-9][0-9]{1,2}|framerate:[1-9][0-9]?|quality:[0-9]|(sendrecv|recvonly|sendonly|inactive)|type:(broadcast|meeting|moderated|test|H332)|orient:(portrait|landscape|seascape)|rtpmap:(0\ PCMU/8000|8\ PCMA/8000|11\ L16/44100|97\ opus/48000/2|96\ H264/90000|98\ H265/90000|99\ VP8/90000|26\ JPEG/90000|100\ t140/1000|101\ mpeg4\-generic/90000)|fmtp:(97\ stereo=1;maxplaybackrate=48000|96\ packetization\-mode=1)))(?![^\x00\r\n]))[!#$%&'*+.^_`{|}~0-9A-Za-z-]+(:[^\x00\r\n]+)?"
+# RFC 8866 5.14 Media Descriptions (RFC 2326 C.1.2)
+<sdp_media> ::= "m=" <sdp_media_type> " " <sdp_port> ("/" <sdp_port_count>)? " " <sdp_proto> (" " <sdp_fmt>)+ <crlf> <sdp_info>? <sdp_conn>* <sdp_bandwidth>* <sdp_key>? <sdp_attr>*
+<sdp_media_type> ::= <sdp_mt_audio> | <sdp_mt_video> | <sdp_mt_text> | <sdp_mt_application> | <sdp_mt_message> | <sdp_mt_other>
+<sdp_mt_audio> ::= "audio"
+<sdp_mt_video> ::= "video"
+<sdp_mt_text> ::= "text"
+<sdp_mt_application> ::= "application"
+<sdp_mt_message> ::= "message"
+<sdp_mt_other> ::= r"(?!(audio|video|text|application|message)(?![!#$%&'*+.^_`{|}~0-9A-Za-z-]))[!#$%&'*+.^_`{|}~0-9A-Za-z-]+"
+<sdp_port> ::= <sdp_port_zero> | <sdp_port_udp> | <sdp_port_other>
+<sdp_port_zero> ::= "0"
+<sdp_port_udp> ::= r"[1-9][0-9]{3,4}"
+<sdp_port_other> ::= r"(?!(0|[1-9][0-9]{3,4})(?![0-9]))[0-9]+"
+<sdp_port_count> ::= <sdp_port_count_num> | <sdp_port_count_other>
+<sdp_port_count_num> ::= r"[2-4]"
+<sdp_port_count_other> ::= r"(?![2-4](?![0-9]))[1-9][0-9]*"
+<sdp_proto> ::= <sdp_proto_udp> | <sdp_proto_avp> | <sdp_proto_avpf> | <sdp_proto_savp> | <sdp_proto_savpf> | <sdp_proto_other>
+<sdp_proto_udp> ::= "udp"
+<sdp_proto_savpf> ::= "RTP/SAVPF"
+<sdp_proto_avp> ::= "RTP/AVP"
+<sdp_proto_avpf> ::= "RTP/AVPF"
+<sdp_proto_savp> ::= "RTP/SAVP"
+<sdp_proto_other> ::= r"(?!(udp|RTP/AVP|RTP/AVPF|RTP/SAVP|RTP/SAVPF)(?![!#$%&'*+.^_`{|}~0-9A-Za-z/-]))[!#$%&'*+.^_`{|}~0-9A-Za-z-]+(/[!#$%&'*+.^_`{|}~0-9A-Za-z-]+)*"
+<sdp_fmt> ::= <sdp_fmt_name_pcmu> | <sdp_fmt_name_h264> | <sdp_fmt_pcmu> | <sdp_fmt_pcma> | <sdp_fmt_l16> | <sdp_fmt_opus> | <sdp_fmt_h264> | <sdp_fmt_h265> | <sdp_fmt_vp8> | <sdp_fmt_jpeg> | <sdp_fmt_t140> | <sdp_fmt_mpeg4> | <sdp_fmt_other>
+# the media subtype a udp media line names (8866 5.14: for proto udp the fmt references a media type)
+<sdp_fmt_name_pcmu> ::= "pcmu"
+<sdp_fmt_name_h264> ::= "h264"
+<sdp_fmt_pcmu> ::= "0"
+<sdp_fmt_pcma> ::= "8"
+<sdp_fmt_l16> ::= "11"
+<sdp_fmt_opus> ::= "97"
+<sdp_fmt_h264> ::= "96"
+<sdp_fmt_h265> ::= "98"
+<sdp_fmt_vp8> ::= "99"
+<sdp_fmt_jpeg> ::= "26"
+<sdp_fmt_t140> ::= "100"
+<sdp_fmt_mpeg4> ::= "101"
+<sdp_fmt_other> ::= r"(?!(0|8|11|97|96|98|99|26|100|101|pcmu|h264)(?![!#$%&'*+.^_`{|}~0-9A-Za-z-]))[!#$%&'*+.^_`{|}~0-9A-Za-z-]+"
+<sdp_token> ::= r"[!#$%&'*+.^_`{|}~0-9A-Za-z-]+"
+<sdp_text> ::= <sdp_text_word> | <sdp_text_other>
+<sdp_text_word> ::= r"[A-Za-z0-9 ._-]{1,20}"
+<sdp_text_other> ::= r"(?![A-Za-z0-9 ._-]{1,20}(?![^\x00\r\n]))[^\x00\r\n]+"
+
+# ===================================================================================================
+# Transport header (12.39)
+# ===================================================================================================
+<transport_spec> ::= <transport_id> <tp_param>*
+<transport_id> ::= <tid_avp> | <tid_avp_udp> | <tid_avp_tcp> | <transport_id_other>
+<tid_avp> ::= "RTP/AVP"
+<tid_avp_udp> ::= "RTP/AVP/UDP"
+<tid_avp_tcp> ::= "RTP/AVP/TCP"
+# transport protocols and profiles that a version or extension adds (accepted, never sent)
+<transport_id_other> ::= r"(?!RTP/AVP(/TCP|/UDP)?(?![A-Za-z0-9!#$%&'*+.^_`|~/-]))[A-Za-z0-9!#$%&'*+.^_`|~-]+(/[A-Za-z0-9!#$%&'*+.^_`|~-]+)+"
+<tp_param> ::= ";" <tp_body>
+<tp_body> ::= <tp_cast> | <tp_destination> | <tp_source> | <tp_interleaved> | <tp_append> | <tp_ttl> | <tp_layers> | <tp_port> | <tp_client_port> | <tp_server_port> | <tp_ssrc> | <tp_mode> | <tp_other>
+# parameters that a version or extension adds (accepted, never sent)
+<tp_other> ::= r"(?!(?:[Uu][Nn][Ii][Cc][Aa][Ss][Tt]|[Mm][Uu][Ll][Tt][Ii][Cc][Aa][Ss][Tt]|[Dd][Ee][Ss][Tt][Ii][Nn][Aa][Tt][Ii][Oo][Nn]|[Ss][Oo][Uu][Rr][Cc][Ee]|[Ii][Nn][Tt][Ee][Rr][Ll][Ee][Aa][Vv][Ee][Dd]|[Aa][Pp][Pp][Ee][Nn][Dd]|[Tt][Tt][Ll]|[Ll][Aa][Yy][Ee][Rr][Ss]|[Pp][Oo][Rr][Tt]|[Cc][Ll][Ii][Ee][Nn][Tt]_[Pp][Oo][Rr][Tt]|[Ss][Ee][Rr][Vv][Ee][Rr]_[Pp][Oo][Rr][Tt]|[Ss][Ss][Rr][Cc]|[Mm][Oo][Dd][Ee])(?![!#$%&'*+.^_`|~0-9A-Za-z:-]))[!#$%&'*+.^_`|~0-9A-Za-z-]+" ("=" (<token> | <quoted_string>))?
+# RFC 2326 12.39 Transport parameters (the generators of the values give numbers a server can use when a request is built from these rules)
+<tp_cast> ::= <tp_unicast> | <tp_multicast>
+<tp_unicast> ::= "unicast"
+<tp_multicast> ::= "multicast"
+<tp_destination> ::= "destination" ("=" <tp_address>)?
+<tp_source> ::= "source=" <tp_address>
+<tp_address> ::= <tp_addr_valid> | <tp_addr_text>
+<tp_addr_valid> ::= <tp_addr_loopback> | <tp_addr_any> | <tp_addr_localhost>
+<tp_addr_loopback> ::= "127.0.0.1"
+<tp_addr_any> ::= "0.0.0.0"
+<tp_addr_localhost> ::= "localhost"
+<tp_addr_text> ::= r"(?!(?:127\.0\.0\.1|0\.0\.0\.0|localhost)(?![!#$%&'*+.^_`|~0-9A-Za-z:-]))[0-9A-Za-z.:-]+"
+<tp_interleaved> ::= "interleaved=" <tp_channel> ("-" <tp_channel_hi>)?
+<tp_channel> ::= r"[0-9]{1,3}" := random_channel()
+<tp_channel_hi> ::= r"[0-9]{1,3}"
+<tp_append> ::= "append"
+<tp_ttl> ::= "ttl=" <tp_ttl_value>
+<tp_ttl_value> ::= r"[0-9]{1,3}" := random_ttl()
+<tp_layers> ::= "layers=" <tp_layers_value>
+<tp_layers_value> ::= r"[0-9]+" := random_layers()
+<tp_port> ::= "port=" <tp_portnum> ("-" <tp_portnum_hi>)?
+<tp_client_port> ::= "client_port=" <tp_portnum> ("-" <tp_portnum_hi>)?
+<tp_server_port> ::= "server_port=" <tp_portnum> ("-" <tp_portnum_hi>)?
+<tp_portnum> ::= r"[0-9]{1,5}" := random_port()
+<tp_portnum_hi> ::= r"[0-9]{1,5}"
+<tp_ssrc> ::= "ssrc=" r"[0-9A-Fa-f]{8}"
+<tp_mode> ::= "mode=" ("\"" <tp_mode_list> "\"" | <tp_mode_method>)
+<tp_mode_list> ::= <tp_mode_method> ("," <tp_mode_method>)*
+<tp_mode_method> ::= <m_play> | <m_record> | <token>
+
+
+# ===================================================================================================
+# Responses (Server) - RFC 2326 7, 11, Table 1.  A response is Status-Line *header CRLF [body].
+# ===================================================================================================
+<rtsp_version> ::= "RTSP/1.0"
+
+# Status codes (7.1.1): one nonterminal per code; extension codes are treated as x00 of their class.
+<code_100> ::= "100"
+<code_200> ::= "200"
+<code_201> ::= "201"
+<code_250> ::= "250"
+<code_300> ::= "300"
+<code_301> ::= "301"
+<code_302> ::= "302"
+<code_303> ::= "303"
+<code_304> ::= "304"
+<code_305> ::= "305"
+<code_400> ::= "400"
+<code_401> ::= "401"
+<code_402> ::= "402"
+<code_403> ::= "403"
+<code_404> ::= "404"
+<code_405> ::= "405"
+<code_406> ::= "406"
+<code_407> ::= "407"
+<code_408> ::= "408"
+<code_410> ::= "410"
+<code_411> ::= "411"
+<code_412> ::= "412"
+<code_413> ::= "413"
+<code_414> ::= "414"
+<code_415> ::= "415"
+<code_451> ::= "451"
+<code_452> ::= "452"
+<code_453> ::= "453"
+<code_454> ::= "454"
+<code_455> ::= "455"
+<code_456> ::= "456"
+<code_457> ::= "457"
+<code_458> ::= "458"
+<code_459> ::= "459"
+<code_460> ::= "460"
+<code_461> ::= "461"
+<code_462> ::= "462"
+<code_500> ::= "500"
+<code_501> ::= "501"
+<code_502> ::= "502"
+<code_503> ::= "503"
+<code_504> ::= "504"
+<code_505> ::= "505"
+<code_551> ::= "551"
+<code_1xx_ext> ::= r"1(?!00)[0-9][0-9]"
+<code_2xx_ext> ::= r"2(?!00|01|50)[0-9][0-9]"
+<code_3xx_ext> ::= r"3(?!0[0-5])[0-9][0-9]"
+<code_4xx_ext> ::= r"4(?!0[0-8]|1[0-5]|5[1-9]|6[0-2]|10)[0-9][0-9]"
+<code_5xx_ext> ::= r"5(?!0[0-5]|51)[0-9][0-9]"
+
+<code_info> ::= <code_100> | <code_1xx_ext>
+<code_redirect> ::= <code_300> | <code_301> | <code_302> | <code_303> | <code_305> | <code_3xx_ext>
+<code_client_error> ::= <code_400> | <code_401> | <code_402> | <code_403> | <code_404> | <code_406> | <code_407> | <code_408> | <code_410> | <code_411> | <code_412> | <code_413> | <code_414> | <code_415> | <code_451> | <code_452> | <code_453> | <code_454> | <code_455> | <code_456> | <code_457> | <code_458> | <code_459> | <code_460> | <code_461> | <code_462> | <code_4xx_ext>
+<code_server_error> ::= <code_500> | <code_501> | <code_502> | <code_503> | <code_504> | <code_505> | <code_551> | <code_5xx_ext>
+
+# Reason-Phrase = *<TEXT, excluding CR, LF>
+<reason> ::= <text_char_star>
+
+# Status-Line variants.  1xx, 204 and 304 never carry a body (4.4); every other status line may.
+<status_line_info> ::= <rtsp_version> " " <code_info> " " <reason> <crlf>
+<status_line_ok> ::= <rtsp_version> " " <code_success_body> " " <reason> <crlf>
+<status_line_204> ::= <rtsp_version> " " <code_204> " " <reason> <crlf>
+<status_line_304> ::= <rtsp_version> " " <code_304> " " <reason> <crlf>
+<status_line_redirect> ::= <rtsp_version> " " <code_redirect> " " <reason> <crlf>
+<status_line_error> ::= <rtsp_version> " " <code_error> " " <reason> <crlf>
+<status_line_405> ::= <rtsp_version> " " <code_405> " " <reason> <crlf>
+<code_204> ::= "204"
+<code_success_body> ::= <code_200> | <code_201> | <code_250> | r"2(?!00|01|04|50)[0-9][0-9]"
+<code_error> ::= <code_client_error> | <code_server_error>
+
+# Reply classes
+<reply_info> ::= <status_line_info> <rhdr_any_star> <crlf>
+# RFC 2326 7.1.1 Status Code (2xx)
+<reply_ok> ::= <data_frame>? <reply_info_star> <status_line_ok> <resp_tail> | <data_frame>? <reply_info_star> <status_line_204> <rhdr_any_star> <crlf>
+# RFC 2326 7.1.1 Status Code (3xx), A.1: every 3xx (304 Not Modified included, 12.23, 4.4 no body) leads to Init
+<reply_redirect> ::= <data_frame>? <reply_info_star> <status_line_redirect> <resp_tail> | <data_frame>? <reply_info_star> <status_line_304> <rhdr_any_star> <crlf>
+# RFC 2326 7.1.1 Status Code (4xx, 5xx), 11.3
+<reply_error> ::= <data_frame>? <reply_info_star> <status_line_error> <resp_tail> | <data_frame>? <reply_info_star> <status_line_405> <resp_tail>
+<reply_keep> ::= <reply_ok> | <reply_error>
+
+# Replies a mandatory requirement singles out
+<reply_501> ::= <data_frame>? <reply_info_star> <rtsp_version> " " <code_501> " " <reason> <crlf> <resp_tail>
+<reply_455> ::= <data_frame>? <reply_info_star> <rtsp_version> " " <code_455> " " <reason> <crlf> <resp_tail>
+
+# The body is selected by the Content-Type header: SDP and text/parameters have grammars of their own, any other (or no)
+# type is carried as opaque octets; Content-Length gives the length (4.4, 12.14).  Header lines come in every order.
+<resp_tail> ::= <rhdr_nobody>* <crlf> | <resp_tail_sdp> | <resp_tail_params> | <resp_tail_opaque>
+<resp_tail_sdp> ::= <rhdr_other_star> (<rh_ct_sdp> <rhdr_other_star> <rhdr_length> | <rhdr_length> <rhdr_other_star> <rh_ct_sdp>) <rhdr_other_star> <crlf> <sdp>?
+<resp_tail_params> ::= <rhdr_other_star> (<rh_ct_params> <rhdr_other_star> <rhdr_length> | <rhdr_length> <rhdr_other_star> <rh_ct_params>) <rhdr_other_star> <crlf> <params_body>?
+<resp_tail_opaque> ::= <rhdr_other_star> (<rh_ct_other> <rhdr_other_star> <rhdr_length> | <rhdr_length> <rhdr_other_star> <rh_ct_other>) <rhdr_other_star> <crlf> <opaque_body> | <rhdr_other_star> <rhdr_length> <rhdr_other_star> <crlf> <opaque_body>
+<opaque_body> ::= <octet>{int(<rhdr_length>.<content_length_value>)}
+# RFC 2326 10.8 GET_PARAMETER (text/parameters)
+# (the format is not defined in the sources: looser than what is sent; the last line may lack the line end)
+<params_body> ::= <param_line>* <param_last>?
+<param_line> ::= <param_name> (":" <param_value>)? <crlf>
+<param_last> ::= <param_name> (":" <param_value>)?
+<param_name> ::= r"[^\r\n:]+"
+<param_value> ::= <text_char_star>
+where forall <b> in <resp_tail_sdp>: int(<b>.<rhdr_length>.<content_length_value>) == body_len(<b>)
+where forall <b> in <resp_tail_params>: int(<b>.<rhdr_length>.<content_length_value>) == body_len(<b>)
+
+# header lines of responses; every order is accepted
+<rhdr_nobody> ::= <rhdr_other> | <rh_ct_sdp> | <rh_ct_params> | <rh_ct_other>
+<rhdr_any> ::= <rhdr_nobody> | <rhdr_length>
+<rhdr_other> ::= <rh_cseq> | <rh_session> | <rh_transport> | <rh_content_base> | <rh_content_location> | <rh_public> | <rh_allow> | <rh_range> | <rh_rtp_info> | <rh_scale> | <rh_unsupported> | <rh_www_authenticate> | <rh_proxy_authenticate> | <rh_authentication_info> | <rh_location> | <rh_timestamp> | <rh_generic>
+# RFC 2326 12.14 Content-Length
+<rhdr_length> ::= r"[Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Ll][Ee][Nn][Gg][Tt][Hh]" ":" <ows> <content_length_value> <ows> <crlf>
+<content_length_value> ::= r"[0-9]+"
+# LWS = [CRLF] 1*( SP | HT ): a field value may be folded over several lines (2.2, RFC 9110 5.2)
+<ows> ::= (<ws_char> | <fold>)*
+<ws_char> ::= " " | "\t"
+<fold> ::= <crlf> <ws_char>+
+
+# RFC 2326 12.17 CSeq
+<rh_cseq> ::= r"[Cc][Ss][Ee][Qq]" ":" <ows> <cseq_resp_value> <ows> <crlf>
+<cseq_resp_value> ::= r"[0-9]+"
+# RFC 2326 12.37 Session
+<rh_session> ::= r"[Ss][Ee][Ss][Ss][Ii][Oo][Nn]" ":" <ows> <rh_session_id> (<ows> ";" <ows> "timeout=" <digits>)? <ows> <crlf>
+<rh_session_id> ::= <session_id>
+# RFC 2326 12.39 Transport
+<rh_transport> ::= r"[Tt][Rr][Aa][Nn][Ss][Pp][Oo][Rr][Tt]" ":" <ows> <transport_spec> <ows> <crlf>
+# RFC 2326 12.11 Content-Base
+<rh_content_base> ::= r"[Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Bb][Aa][Ss][Ee]" ":" <ows> <any_url> <ows> <crlf>
+# RFC 2326 12.13 Content-Location
+# (an absolute or a relative URL: accepted as text; the base for control URLs is taken from an absolute one)
+<rh_content_location> ::= r"[Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]" ":" (<text_char> | <fold>)* <crlf>
+# RFC 2326 12.16 Content-Type
+<rh_ct_sdp> ::= r"[Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Tt][Yy][Pp][Ee]" ":" <ows> <mt_sdp> <mt_params> <ows> <crlf>
+<rh_ct_params> ::= r"[Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Tt][Yy][Pp][Ee]" ":" <ows> <mt_params_type> <mt_params> <ows> <crlf>
+<rh_ct_other> ::= r"[Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Tt][Yy][Pp][Ee]" ":" <ows> <mt_other> <mt_params> <ows> <crlf>
+<mt_sdp> ::= r"[Aa][Pp][Pp][Ll][Ii][Cc][Aa][Tt][Ii][Oo][Nn]/[Ss][Dd][Pp]"
+<mt_params_type> ::= r"[Tt][Ee][Xx][Tt]/[Pp][Aa][Rr][Aa][Mm][Ee][Tt][Ee][Rr][Ss]"
+<mt_other> ::= r"(?!(?:[Aa][Pp][Pp][Ll][Ii][Cc][Aa][Tt][Ii][Oo][Nn]/[Ss][Dd][Pp]|[Tt][Ee][Xx][Tt]/[Pp][Aa][Rr][Aa][Mm][Ee][Tt][Ee][Rr][Ss])(?![!#$%&'*+.^_`|~0-9A-Za-z/-]))[!#$%&'*+.^_`|~0-9A-Za-z-]+/[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+<mt_params> ::= (<ows> ";" <ows> <token> "=" (<token> | <quoted_string>))*
+# RFC 2326 12.28 Public
+<rh_public> ::= r"[Pp][Uu][Bb][Ll][Ii][Cc]" ":" <ows> <method_list> <ows> <crlf>
+# RFC 2326 12.4 Allow
+<rh_allow> ::= r"[Aa][Ll][Ll][Oo][Ww]" ":" <ows> <method_list> <ows> <crlf>
+# RFC 2326 12.4 Allow, 12.28 Public
+<method_list> ::= <token> (<ows> "," <ows> <token>)*
+# RFC 2326 12.29 Range
+<rh_range> ::= r"[Rr][Aa][Nn][Gg][Ee]" ":" <ows> <range_value> <ows> <crlf>
+# RFC 2326 12.33 RTP-Info
+<rh_rtp_info> ::= r"[Rr][Tt][Pp]-[Ii][Nn][Ff][Oo]" ":" <ows> <rtp_info_entry> (<ows> "," <ows> <rtp_info_entry>)* <ows> <crlf>
+<rtp_info_entry> ::= "url=" <any_url> (";" <rtp_info_param>)+
+<rtp_info_param> ::= "seq=" <digits> | "rtptime=" <digits>
+# RFC 2326 12.34 Scale
+<rh_scale> ::= r"[Ss][Cc][Aa][Ll][Ee]" ":" <ows> <scale_value> <ows> <crlf>
+<scale_value> ::= r"-?[0-9]+(\.[0-9]*)?"
+# RFC 2326 12.40 Unsupported
+<rh_unsupported> ::= r"[Uu][Nn][Ss][Uu][Pp][Pp][Oo][Rr][Tt][Ee][Dd]" ":" <ows> <option_tag> (<ows> "," <ows> <option_tag>)* <ows> <crlf>
+# RFC 2326 3.8 Option Tags
+<option_tag> ::= r"[A-Za-z0-9$_.+!*'()/?:@&=%;-]+"
+# RFC 2326 12.44 WWW-Authenticate, RFC 7616 3.3 / RFC 7617 2
+<rh_www_authenticate> ::= r"[Ww][Ww][Ww]-[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ee]" ":" <ows> <challenge_list> <ows> <crlf>
+# RFC 2326 12.26 Proxy-Authenticate
+<rh_proxy_authenticate> ::= r"[Pp][Rr][Oo][Xx][Yy]-[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ee]" ":" <ows> <challenge_list> <ows> <crlf>
+# RFC 7616 3.5: nextnonce, qop, rspauth, cnonce, nc
+<rh_authentication_info> ::= r"[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ii][Oo][Nn]-[Ii][Nn][Ff][Oo]" ":" <ows> <auth_param> (<ows> "," <ows> <auth_param>)* <ows> <crlf>
+# RFC 2326 12.25 Location
+<rh_location> ::= r"[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]" ":" <ows> <any_url> <ows> <crlf>
+# RFC 2326 12.38 Timestamp
+<rh_timestamp> ::= r"[Tt][Ii][Mm][Ee][Ss][Tt][Aa][Mm][Pp]" ":" <ows> <timestamp_value> <crlf>
+<timestamp_value> ::= <ts_num> (" " <ts_num>)?
+<ts_num> ::= <ts_digit_star> ("." <ts_digit_star>)?
+<ts_digit> ::= r"[0-9]"
+# RFC 2326 12 (headers not listed here have no well-defined meaning and are ignored); RFC 9110 5.1
+<rh_generic> ::= <hdr_name_other> ":" (<text_char> | <fold>)* <crlf>
+<hdr_name_other> ::= r"(?!(?:[Cc][Ss][Ee][Qq]|[Ss][Ee][Ss][Ss][Ii][Oo][Nn]|[Tt][Rr][Aa][Nn][Ss][Pp][Oo][Rr][Tt]|[Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Bb][Aa][Ss][Ee]|[Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]|[Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Tt][Yy][Pp][Ee]|[Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Ll][Ee][Nn][Gg][Tt][Hh]|[Pp][Uu][Bb][Ll][Ii][Cc]|[Aa][Ll][Ll][Oo][Ww]|[Rr][Aa][Nn][Gg][Ee]|[Rr][Tt][Pp]-[Ii][Nn][Ff][Oo]|[Ss][Cc][Aa][Ll][Ee]|[Uu][Nn][Ss][Uu][Pp][Pp][Oo][Rr][Tt][Ee][Dd]|[Ww][Ww][Ww]-[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ee]|[Pp][Rr][Oo][Xx][Yy]-[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ee]|[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ii][Oo][Nn]-[Ii][Nn][Ff][Oo]|[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]|[Tt][Ii][Mm][Ee][Ss][Tt][Aa][Mm][Pp])(?![!#$%&'*+.^_`|~0-9A-Za-z:-]))[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+
+# HTTP authentication challenge (RFC 7617 2, RFC 7616 3.3): Basic or Digest with their parameters
+# RFC 9110 11.6.1: WWW-Authenticate = #challenge (a comma-separated list)
+<challenge_list> ::= <challenge> (<ows> "," <ows> <challenge>)*
+<challenge> ::= <basic_challenge> | <digest_challenge> | <other_challenge>
+<basic_challenge> ::= "Basic" " " <auth_param> (<ows> "," <ows> <auth_param>)*
+<digest_challenge> ::= "Digest" " " <auth_param> (<ows> "," <ows> <auth_param>)*
+<other_challenge> ::= r"(?!([Bb][Aa][Ss][Ii][Cc]|[Dd][Ii][Gg][Ee][Ss][Tt])(?![A-Za-z0-9._~+/-]))[A-Za-z0-9._~+/-]+" (" " <auth_param> (<ows> "," <ows> <auth_param>)*)?
+# RFC 9110 11.2: auth-param = token BWS "=" BWS ( token / quoted-string )
+<auth_param> ::= <token> <bws> "=" <bws> (<token> | <quoted_string>)
+<bws> ::= <ws_char>*
+<quoted_string> ::= "\"" <qs_char>* "\""
+<qs_char> ::= r"[^\"\\\r\n]|\\."
+
+# ---------------------------------------------------------------------------------------------------
+# Mandatory requirements on responses (enforced on received messages only)
+# ---------------------------------------------------------------------------------------------------
+# 12.17: every response carries the CSeq of its request; responses follow the order of the requests (9.1)
+where forall <r> in <reply_ok>: cseq_echo_ok(<r>)
+where forall <r> in <reply_redirect>: cseq_echo_ok(<r>)
+where forall <r> in <reply_error>: cseq_echo_ok(<r>)
+where forall <r> in <reply_501>: cseq_echo_ok(<r>)
+where forall <r> in <reply_455>: cseq_echo_ok(<r>)
+where forall <r> in <reply_454>: cseq_echo_ok(<r>)
+# 11.3.1: a 405 response MUST include an Allow header
+where forall <r> in <status_line_405>: has_header(<r>.parent, "rh_allow")
+# 3.4: a session identifier MUST be at least eight octets long
+where forall <s> in <rh_session_id>: len(str(<s>)) >= 8
+# 8866 5.7 and RFC 2326 C.2/C.3: connection information and per-media control URLs in the SDP
+where forall <s> in <sdp>: sdp_ok(<s>)
+
+# ===================================================================================================
+# Requests (Client) - RFC 2326 6, 10.  Request = Request-Line *header CRLF [body]
+# ===================================================================================================
+# Methods (6.1, 10): one nonterminal per method
+<m_options> ::= "OPTIONS"
+<m_describe> ::= "DESCRIBE"
+<m_announce> ::= "ANNOUNCE"
+<m_setup> ::= "SETUP"
+<m_play> ::= "PLAY"
+<m_pause> ::= "PAUSE"
+<m_teardown> ::= "TEARDOWN"
+<m_get_parameter> ::= "GET_PARAMETER"
+<m_set_parameter> ::= "SET_PARAMETER"
+<m_record> ::= "RECORD"
+<m_redirect> ::= "REDIRECT"
+# extension-method = token (6.1); a server that does not support it must answer 501 (10)
+<m_extension> ::= <m_ext_x> | <m_ext_token> | <m_ext_lower> | <m_ext_capital>
+# the known method names in other letter case are extension methods (6.1, 10: the method is case-sensitive)
+<m_ext_lower> ::= r"options|describe|announce|setup|play|pause|teardown|get_parameter|set_parameter|record|redirect"
+<m_ext_capital> ::= r"Options|Describe|Announce|Setup|Play|Pause|Teardown|Get_Parameter|Set_Parameter|Record|Redirect"
+<m_ext_x> ::= r"X-[A-Z]{3,10}"
+# any other token that is not one of the siblings above (the exclusion lists them: no message parses two ways).  The method is case-sensitive (6.1, 10): "Options" and "play" are
+# extension methods and are sent.  Same token characters as the shared <token>, and the same exclusion as the received
+# <srv_ext_method>.  TODO: 6.1 extension-method = token: the sent form starts with no "$" (a message that starts with "$" is an
+# interleaved binary frame, 10.12: GStreamer waits for the frame to end and never answers, reproduced by hand) and is at most
+# 20 characters long (longer tokens add nothing: the servers only compare the method with their list).
+<m_ext_token> ::= r"(?!(?:OPTIONS|DESCRIBE|ANNOUNCE|SETUP|PLAY|PAUSE|TEARDOWN|GET_PARAMETER|SET_PARAMETER|RECORD|REDIRECT|options|describe|announce|setup|play|pause|teardown|get_parameter|set_parameter|record|redirect|Options|Describe|Announce|Setup|Play|Pause|Teardown|Get_Parameter|Set_Parameter|Record|Redirect|X-[A-Z]{3,10})(?![!#$%&'*+.^_`|~0-9A-Za-z:-]))[!#%&'*+.^_`|~0-9A-Za-z-][!#$%&'*+.^_`|~0-9A-Za-z-]{0,19}"
+
+# RFC 2326 6.1 Request-URI '*'
+<uri_star> ::= "*"
+
+# --- request lines -------------------------------------------------------------------------------
+<line_options> ::= <m_options> <sp> <req_uri> <sp> <rtsp_version> <crlf>
+<line_options_star> ::= <m_options> <sp> <uri_star> <sp> <rtsp_version> <crlf>   # Request-URI = "*" | absolute_URI (6.1)
+<line_describe> ::= <m_describe> <sp> <req_uri> <sp> <rtsp_version> <crlf>
+<line_announce> ::= <m_announce> <sp> <req_uri_record> <sp> <rtsp_version> <crlf>
+<line_setup> ::= <m_setup> <sp> <setup_url> <sp> <rtsp_version> <crlf>
+<line_play> ::= <m_play> <sp> <req_uri> <sp> <rtsp_version> <crlf>
+<line_pause> ::= <m_pause> <sp> <req_uri> <sp> <rtsp_version> <crlf>
+<line_teardown> ::= <m_teardown> <sp> <req_uri> <sp> <rtsp_version> <crlf>
+<line_get_parameter> ::= <m_get_parameter> <sp> <req_uri> <sp> <rtsp_version> <crlf>
+<line_set_parameter> ::= <m_set_parameter> <sp> <req_uri> <sp> <rtsp_version> <crlf>
+<line_record> ::= <m_record> <sp> <req_uri_record> <sp> <rtsp_version> <crlf>
+where forall <r> in <line_announce>: <r>.<req_uri_record> == record_uri()
+where forall <r> in <line_record>: <r>.<req_uri_record> == record_uri()
+# PLAY, PAUSE and TEARDOWN may address one stream (a stream URL from the SDP) or the presentation (3.2, 10.7)
+<stream_url> ::= <abs_uri>
+<line_play_stream> ::= <m_play> <sp> <stream_url> <sp> <rtsp_version> <crlf>
+<line_pause_stream> ::= <m_pause> <sp> <stream_url> <sp> <rtsp_version> <crlf>
+<line_teardown_stream> ::= <m_teardown> <sp> <stream_url> <sp> <rtsp_version> <crlf>
+where forall <r> in <line_play_stream>: <r>.<stream_url> == stream_url_of(<r>.<m_play>)
+where forall <r> in <line_pause_stream>: <r>.<stream_url> == stream_url_of(<r>.<m_pause>)
+where forall <r> in <line_teardown_stream>: <r>.<stream_url> == stream_url_of(<r>.<m_teardown>)
+# the same requests addressed to the aggregate control URL of the presentation (session-level a=control of the SDP, else the base URL)
+<aggregate_url> ::= <abs_uri>
+<line_play_aggregate> ::= <m_play> <sp> <aggregate_url> <sp> <rtsp_version> <crlf>
+<line_pause_aggregate> ::= <m_pause> <sp> <aggregate_url> <sp> <rtsp_version> <crlf>
+<line_teardown_aggregate> ::= <m_teardown> <sp> <aggregate_url> <sp> <rtsp_version> <crlf>
+where forall <r> in <line_play_aggregate>: <r>.<aggregate_url> == aggregate_target(<r>.<m_play>)
+where forall <r> in <line_pause_aggregate>: <r>.<aggregate_url> == aggregate_target(<r>.<m_pause>)
+where forall <r> in <line_teardown_aggregate>: <r>.<aggregate_url> == aggregate_target(<r>.<m_teardown>)
+# RECORD, GET_PARAMETER and SET_PARAMETER may address one stream too (10.8, 10.9, 10.11: "the stream specified in the URI")
+<line_record_stream> ::= <m_record> <sp> <stream_url> <sp> <rtsp_version> <crlf>
+<line_get_parameter_stream> ::= <m_get_parameter> <sp> <stream_url> <sp> <rtsp_version> <crlf>
+<line_set_parameter_stream> ::= <m_set_parameter> <sp> <stream_url> <sp> <rtsp_version> <crlf>
+where forall <r> in <line_record_stream>: <r>.<stream_url> == stream_url_of(<r>.<m_record>)
+where forall <r> in <line_get_parameter_stream>: <r>.<stream_url> == stream_url_of(<r>.<m_get_parameter>)
+where forall <r> in <line_set_parameter_stream>: <r>.<stream_url> == stream_url_of(<r>.<m_set_parameter>)
+<line_extension> ::= <m_extension> <sp> <req_uri> <sp> <rtsp_version> <crlf>
+
+# The URL a SETUP addresses is named by the SDP of an earlier DESCRIBE response of the session (C.1.1 control URL);
+# without one it is a guessed stream URL under the presentation.
+<setup_url> ::= <abs_uri>
+where forall <r> in <line_setup>: <r>.<setup_url> == setup_target(<r>.<m_setup>)
+
+# --- headers: general / request (5, 6.2, 12) --------------------------------------------------------
+<hdr_session_req> ::= "Session: " <session_id_sent> <crlf>
+# RFC 2326 12.37 Session
+<session_id_sent> ::= <session_id>
+where forall <r> in <session_id_sent>: <r> == session_id_of(<r>)
+
+# RFC 2326 12.41 User-Agent
+<hdr_user_agent> ::= "User-Agent: " <token> "/" <digits> "." <digits> <crlf>
+# RFC 2326 12.20 From
+<hdr_from> ::= "From: " r"[a-z]{3,8}@[a-z]{3,8}\.example" <crlf>
+# RFC 2326 12.30 Referer
+<hdr_referer> ::= "Referer: " <rtsp_url> <crlf>
+# RFC 2326 12.18 Date
+<hdr_date> ::= "Date: " <http_date> <crlf>
+# RFC 2326 12.19 Expires (RFC1123-date)
+<http_date> ::= <day_name> ", " r"[0-3][0-9]" " " <month_name> " " r"20[0-9]{2}" " " r"[0-2][0-9]:[0-5][0-9]:[0-5][0-9]" " GMT"
+<day_name> ::= "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+<month_name> ::= "Jan" | "Feb" | "Mar" | "Apr" | "May" | "Jun" | "Jul" | "Aug" | "Sep" | "Oct" | "Nov" | "Dec"
+# RFC 2326 12.43 Via
+<hdr_via> ::= "Via: " "RTSP/1.0 " r"[a-z]{3,8}" <crlf>
+# RFC 2326 12.10 Connection
+<hdr_connection> ::= "Connection: " (<conn_close> | <conn_keep_alive>) <crlf>
+<conn_close> ::= "close"
+<conn_keep_alive> ::= "keep-alive"
+# RFC 2326 12.3 Accept-Language (RFC 9110 12.5.4: language ranges with weights)
+<hdr_accept_language> ::= "Accept-Language: " <lang_item> ("," <lang_item>){0,2} <crlf>
+<lang_item> ::= <lang_range> (";q=" <qvalue>)?
+<lang_range> ::= <lang_tag> | <lang_any>
+# a language tag (Content-Language, RFC 9110 8.5: no wildcard, no weight)
+<lang_tag> ::= <lang_en> | <lang_de> | <lang_fr> | <lang_en_us>
+<lang_en> ::= "en"
+<lang_de> ::= "de"
+<lang_fr> ::= "fr"
+<lang_en_us> ::= "en-US"
+<lang_any> ::= "*"
+# RFC 9110 12.4.2 weights
+<qvalue> ::= "0" ("." r"[0-9]{1,3}")? | "1" ("." r"0{1,3}")?
+# RFC 2326 12.2 Accept-Encoding (RFC 9110 12.5.3)
+<hdr_accept_encoding> ::= "Accept-Encoding: " <enc_item> ("," <enc_item>){0,2} <crlf>
+<enc_item> ::= <enc_coding> (";q=" <qvalue>)?
+<enc_coding> ::= <enc_identity> | <enc_gzip> | <enc_deflate> | <enc_compress> | <enc_any>
+<enc_identity> ::= "identity"
+<enc_gzip> ::= "gzip"
+<enc_deflate> ::= "deflate"
+<enc_compress> ::= "compress"
+<enc_any> ::= "*"
+# RFC 2326 12.38 Timestamp
+# the sent value is the shared <timestamp_value> (12.38: *(DIGIT) [ "." *(DIGIT) ] [ delay ], the empty value included)
+<hdr_timestamp> ::= "Timestamp: " <timestamp_value> <crlf>
+# RFC 2326 12.32 Require
+<hdr_require> ::= "Require: " <option_tag_sent> ("," <option_tag_sent>){0,2} <crlf>
+# RFC 2326 12.27 Proxy-Require
+<hdr_proxy_require> ::= "Proxy-Require: " <option_tag_sent> ("," <option_tag_sent>){0,2} <crlf>
+<option_tag_sent> ::= r"[a-z]{3,8}\.[a-z]{3,8}"
+# RFC 2326 12.6 Bandwidth
+<hdr_bandwidth> ::= "Bandwidth: " r"[1-9][0-9]{2,7}" <crlf>
+# RFC 2326 12.7 Blocksize
+<hdr_blocksize> ::= "Blocksize: " r"[1-9][0-9]{2,4}" <crlf>
+# RFC 2326 12.9 Conference
+<hdr_conference> ::= "Conference: " <conference_id> <crlf>
+<conference_id> ::= r"[0-9A-Za-z.@%_-]{8,60}" := unique_conference_id()
+# RFC 2326 12.8 Cache-Control
+<hdr_cache_control> ::= "Cache-Control: " <cache_directive> ("," <cache_directive>){0,2} <crlf>
+<cache_directive> ::= <cd_no_cache> | <cd_public> | <cd_private> | <cd_no_transform> | <cd_only_if_cached> | <cd_max_stale> | <cd_min_fresh> | <cd_must_revalidate> | <cd_proxy_revalidate> | <cd_max_age> | <cd_extension>
+<cd_no_cache> ::= "no-cache"
+<cd_public> ::= "public"
+<cd_private> ::= "private"
+<cd_no_transform> ::= "no-transform"
+<cd_only_if_cached> ::= "only-if-cached"
+<cd_max_stale> ::= "max-stale" ("=" <digits>)?
+<cd_min_fresh> ::= "min-fresh" ("=" <digits>)?
+<cd_must_revalidate> ::= "must-revalidate"
+<cd_proxy_revalidate> ::= "proxy-revalidate"
+<cd_max_age> ::= "max-age=" <digits>
+# cache-extension = token [ "=" ( token | quoted-string ) ]
+<cd_extension> ::= r"(?!(?:[Nn][Oo]-[Cc][Aa][Cc][Hh][Ee]|[Pp][Uu][Bb][Ll][Ii][Cc]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee]|[Nn][Oo]-[Tt][Rr][Aa][Nn][Ss][Ff][Oo][Rr][Mm]|[Oo][Nn][Ll][Yy]-[Ii][Ff]-[Cc][Aa][Cc][Hh][Ee][Dd]|[Mm][Aa][Xx]-[Ss][Tt][Aa][Ll][Ee]|[Mm][Ii][Nn]-[Ff][Rr][Ee][Ss][Hh]|[Mm][Uu][Ss][Tt]-[Rr][Ee][Vv][Aa][Ll][Ii][Dd][Aa][Tt][Ee]|[Pp][Rr][Oo][Xx][Yy]-[Rr][Ee][Vv][Aa][Ll][Ii][Dd][Aa][Tt][Ee]|[Mm][Aa][Xx]-[Aa][Gg][Ee])(?![!#$%&'*+.^_`|~0-9A-Za-z:-]))[!#$%&'*+.^_`|~0-9A-Za-z-]+" ("=" (<token> | <quoted_string>))?
+# RFC 2326 12.23 If-Modified-Since
+<hdr_if_modified_since> ::= "If-Modified-Since: " <http_date> <crlf>
+# RFC 2326 12.22 If-Match
+# a tag that matches nothing (the wrong-value request), "*", and the tag the server announced in a=etag (C.1.8)
+<hdr_if_match> ::= "If-Match: " "\"" r"[0-9a-f]{4,16}" "\"" <crlf>
+<hdr_if_match_any> ::= "If-Match: *" <crlf>
+<hdr_if_match_etag> ::= "If-Match: " <etag_value> <crlf>
+# RFC 9110 13.1.1: If-Match = "*" / #entity-tag, entity-tag = [ weak ] opaque-tag (strong comparison: a weak tag never matches)
+<hdr_if_match_etag_quoted> ::= "If-Match: " "\"" <etag_value> "\"" <crlf>
+<hdr_if_match_etag_weak> ::= "If-Match: W/\"" <etag_value> "\"" <crlf>
+<hdr_if_match_list> ::= "If-Match: \"" r"[0-9a-f]{4,16}" "\", \"" <etag_value> "\"" <crlf>
+where forall <h> in <hdr_if_match_etag_quoted>: <h>.<etag_value> == etag_of(<h>)
+where forall <h> in <hdr_if_match_etag_weak>: <h>.<etag_value> == etag_of(<h>)
+where forall <h> in <hdr_if_match_list>: <h>.<etag_value> == etag_of(<h>)
+<etag_value> ::= r"[^\r\n]+"
+where forall <h> in <hdr_if_match_etag>: <h>.<etag_value> == etag_of(<h>)
+# RFC 2326 12.19 Expires
+<hdr_expires> ::= "Expires: " <http_date> <crlf>
+# RFC 2326 12.34 Scale
+<hdr_scale> ::= "Scale: " <scale_value> <crlf>
+# RFC 2326 12.35 Speed
+<hdr_speed> ::= "Speed: " <speed_value> <crlf>
+# 12.35: 1*DIGIT [ "." *DIGIT ], "a speed of zero is invalid"
+<speed_value> ::= r"(?!0+(\.0*)?$)[0-9]+(\.[0-9]*)?"
+# RFC 2326 12.29 Range
+<hdr_range_req> ::= "Range: " <range_value> <crlf>
+# RFC 2326 10.6 PAUSE (one pause point)
+<hdr_range_pause> ::= "Range: " <range_point> <crlf>
+# a pause point is one time value in any of the range formats
+<range_point> ::= <npt_unit>? <npt_time> "-" | "clock=" <utc_time> "-" | <smpte_type> "=" <smpte_time> "-"
+# RFC 2326 12.1 Accept
+<hdr_accept> ::= "Accept: " <accept_type> ("," <accept_type>){0,2} <crlf>
+<accept_type> ::= <accept_mt> (";q=" <qvalue>)?
+<accept_mt> ::= <at_sdp> | <at_rtsl> | <at_mheg> | <at_sdp_level> | <at_any> | <at_app_any>
+<at_any> ::= "*/*"
+<at_app_any> ::= "application/*"
+<at_sdp> ::= "application/sdp"
+<at_rtsl> ::= "application/rtsl"
+<at_mheg> ::= "application/mheg"
+<at_sdp_level> ::= "application/sdp;level=" <digits>
+# RFC 2326 12.16 Content-Type
+<hdr_content_type_sdp> ::= "Content-Type: application/sdp" <crlf>
+<hdr_content_type_params> ::= "Content-Type: text/parameters" <crlf>
+# RFC 2326 12.14 Content-Length
+<hdr_content_length> ::= "Content-Length: " <content_length_sent> <crlf>
+<content_length_sent> ::= r"[0-9]{1,9}"
+
+# one general/request header (used by the exchange that carries the feature on its own)
+<hdr_feature> ::= <hdr_user_agent> | <hdr_from> | <hdr_referer> | <hdr_date> | <hdr_via> | <hdr_connection> | <hdr_accept_language> | <hdr_timestamp> | <hdr_proxy_require>
+
+# --- Transport offers (12.39) ----------------------------------------------------------------------
+# The offers are built from the shared rules of the Transport header (<transport_id>, <tp_cast>, <tp_client_port>, <tp_port>,
+# <tp_interleaved>, <tp_ttl>, <tp_ssrc>, <tp_layers>, <tp_append>, <tp_destination>, <tp_source>, <tp_mode>): every
+# alternative picks transport-id and parameters from them in the order of the RFC examples; the RTCP port (channel) is the RTP
+# port (channel) plus one where a pair is sent, and the generators of the values inside the shared rules give valid numbers.
+# TODO: 12.39 forms left out of the offers: repeated parameters in one spec, parameters in other orders, "port" and
+# "server_port" on unicast offers, "mode" as a list with RECORD in a SETUP for playing, profiles other than RTP/AVP; the tested
+# servers answer 461 Unsupported Transport or 400 to offers that combine parameters the transport does not use (e.g.
+# "interleaved" with UDP, "client_port" with TCP; GStreamer, MediaMTX), which are replies the spec allows and lead no further.
+<tid_udp> ::= <tid_avp> | <tid_avp_udp>
+<ts_udp> ::= <tid_udp> ";" <tp_unicast> ";" <tp_client_port>
+<ts_tcp> ::= <tid_avp_tcp> ";" <tp_unicast> ";" <tp_interleaved>
+<ts_multicast> ::= <tid_udp> ";" <tp_multicast> (";" <tp_destination_mc>)? ";" <tp_port> ";" <tp_ttl>
+<ts_record> ::= <tid_avp_tcp> ";" <tp_unicast> ";" <tp_interleaved> ";" <tp_mode_record>
+<ts_record_append> ::= <tid_avp_tcp> ";" <tp_unicast> ";" <tp_interleaved> ";" <tp_append> ";" <tp_mode_record>
+# the server chooses the multicast address (1.6, 12.39); transport-specs without parameters, destination and source named
+<ts_multicast_bare> ::= <tid_udp> ";" <tp_multicast>
+<ts_bare> ::= <tid_avp>
+# each further parameter of the Transport header is sent on its own, after a transport-spec of its own lower transport (UDP, TCP, multicast):
+# destination (bare or named), source, ssrc, append and mode (PLAY, quoted, a list, RECORD) on unicast over UDP and over TCP, and ttl, layers,
+# source, ssrc, destination, port and mode on multicast
+<ts_udp_extra> ::= <ts_udp> ";" <tp_extra_unicast>
+<ts_tcp_extra> ::= <ts_tcp> ";" <tp_extra_unicast>
+<ts_multicast_extra> ::= <ts_multicast_bare> ";" <tp_extra_multicast>
+<tp_extra_unicast> ::= <tp_destination_sent> | <tp_source_sent> | <tp_ssrc> | <tp_mode_play> | <tp_mode_record> | <tp_append>
+<tp_extra_multicast> ::= <tp_ttl> | <tp_layers> | <tp_source_sent> | <tp_ssrc> | <tp_destination_mc> | <tp_port> | <tp_mode_play>
+# recording over UDP (RECORD with client_port) and over TCP (interleaved), with and without append
+<ts_record_udp> ::= <ts_udp> ";" <tp_mode_record>
+<ts_record_udp_append> ::= <ts_udp> ";" <tp_append> ";" <tp_mode_record>
+<tp_destination_sent> ::= "destination" | "destination=" <tp_addr_valid>
+<tp_source_sent> ::= "source=" <tp_addr_valid>
+<tp_destination_mc> ::= "destination=" <mcast_addr>
+<mcast_addr> ::= r"22[4-9]\.[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}"
+<tp_mode_play> ::= "mode=" (<tp_mode_q_play> | <m_play> | "\"" <m_play> "," <m_record> "\"")
+<tp_mode_q_play> ::= "\"" <m_play> "\""
+<tp_mode_record> ::= "mode=" (<tp_mode_q_record> | <m_record>)
+<tp_mode_q_record> ::= "\"" <m_record> "\""
+# the RTCP number is the RTP number plus one where a pair is sent (the second element of the shared rule is optional)
+where forall <o> in <ts_udp>: <o>.<tp_client_port>.<tp_portnum_hi> == str(int(<o>.<tp_client_port>.<tp_portnum>) + 1)
+where forall <o> in <ts_multicast>: <o>.<tp_port>.<tp_portnum_hi> == str(int(<o>.<tp_port>.<tp_portnum>) + 1)
+where forall <o> in <ts_tcp>: <o>.<tp_interleaved>.<tp_channel_hi> == str(int(<o>.<tp_interleaved>.<tp_channel>) + 1)
+where forall <o> in <ts_record>: <o>.<tp_interleaved>.<tp_channel_hi> == str(int(<o>.<tp_interleaved>.<tp_channel>) + 1)
+where forall <o> in <ts_record_append>: <o>.<tp_interleaved>.<tp_channel_hi> == str(int(<o>.<tp_interleaved>.<tp_channel>) + 1)
+
+# Offers: single alternatives and lists in both orders, so that the server's pick (the first it can serve) varies
+# 12.39: a client able to handle unicast and multicast offers two full transport-specs, so a multicast spec comes with a
+# unicast one; a client that handles only multicast offers multicast alone.
+<transport_offer> ::= <ts_udp> | <ts_tcp> | <ts_udp_extra> | <ts_tcp_extra> | <ts_multicast_extra> | <ts_udp> "," <ts_tcp> | <ts_tcp> "," <ts_udp> | <ts_multicast> "," <ts_udp> | <ts_udp> "," <ts_multicast> | <ts_tcp> "," <ts_multicast> "," <ts_udp> | <ts_multicast_bare> "," <ts_udp> | <ts_multicast> | <ts_multicast_bare> | <ts_bare>
+
+# --- request messages -------------------------------------------------------------------------------
+<req_options> ::= <line_options> <hdr_cseq> <crlf>
+<req_options_star> ::= <line_options_star> <hdr_cseq> <crlf>
+<req_options_feature> ::= <line_options> <hdr_cseq> <hdr_feature> <crlf>
+<req_options_star_feature> ::= <line_options_star> <hdr_cseq> <hdr_feature> <crlf>
+<req_options_require> ::= <line_options> <hdr_cseq> <hdr_require> <crlf>
+
+# RFC 2326 10.2 DESCRIBE
+<req_describe> ::= <line_describe> <hdr_cseq> <hdr_accept> <crlf>
+<req_describe_bare> ::= <line_describe> <hdr_cseq> <crlf>
+<req_describe_conditional> ::= <line_describe> <hdr_cseq> <hdr_accept> <hdr_if_modified_since> <crlf>
+<req_describe_language> ::= <line_describe> <hdr_cseq> <hdr_accept> <hdr_accept_language> <hdr_accept_encoding> <crlf>
+<req_describe_encoding> ::= <line_describe> <hdr_cseq> <hdr_accept_encoding> <crlf>
+# Request-URI forms of 3.2: the port may be empty or omitted (554 is assumed), the path may be omitted
+<req_describe_url> ::= <m_describe> <sp> <rtsp_url_alt> <sp> <rtsp_version> <crlf> <hdr_cseq> <hdr_accept> <crlf>
+<req_options_url> ::= <m_options> <sp> <rtsp_url_alt> <sp> <rtsp_version> <crlf> <hdr_cseq> <crlf>
+
+# without an SDP naming the stream (no DESCRIBE yet) the stream URL is guessed from the conventions servers use
+<blind_track> ::= "trackID=0" | "streamid=0" | "stream=0" | "track1"
+<line_setup_blind> ::= <m_setup> <sp> <req_uri> "/" <blind_track> <sp> <rtsp_version> <crlf>
+# SETUP addressed to the aggregate (presentation) URL, which a non-aggregate presentation refuses (459, 11.3.11)
+<line_setup_aggregate> ::= <m_setup> <sp> <req_uri> <sp> <rtsp_version> <crlf>
+<req_setup_aggregate> ::= <line_setup_aggregate> <hdr_cseq> "Transport: " <transport_offer> <crlf> <crlf>
+<req_setup_blind> ::= <line_setup_blind> <hdr_cseq> "Transport: " <transport_offer> <crlf> <crlf>
+# RFC 2326 10.4 SETUP
+<req_setup> ::= <line_setup> <hdr_cseq> "Transport: " <transport_offer> <crlf> <crlf>
+<req_setup_session> ::= <line_setup> <hdr_cseq> "Transport: " <transport_offer> <crlf> <hdr_session_req> <crlf>
+<req_setup_blocksize> ::= <line_setup> <hdr_cseq> "Transport: " <transport_offer> <crlf> <hdr_blocksize> <crlf>
+<req_setup_bandwidth> ::= <line_setup> <hdr_cseq> "Transport: " <transport_offer> <crlf> <hdr_bandwidth> <crlf>
+<req_setup_cache> ::= <line_setup> <hdr_cseq> "Transport: " <transport_offer> <crlf> <hdr_cache_control> <crlf>
+<req_setup_conditional> ::= <line_setup> <hdr_cseq> "Transport: " <transport_offer> <crlf> <hdr_if_modified_since> <crlf>
+<req_setup_if_match> ::= <line_setup> <hdr_cseq> "Transport: " <transport_offer> <crlf> <hdr_if_match> <crlf>
+<req_setup_if_match_any> ::= <line_setup> <hdr_cseq> "Transport: " <transport_offer> <crlf> <hdr_if_match_any> <crlf>
+<req_setup_if_match_etag> ::= <line_setup> <hdr_cseq> "Transport: " <transport_offer> <crlf> <hdr_if_match_etag> <crlf>
+<req_setup_if_match_etag_quoted> ::= <line_setup> <hdr_cseq> "Transport: " <transport_offer> <crlf> <hdr_if_match_etag_quoted> <crlf>
+<req_setup_if_match_etag_weak> ::= <line_setup> <hdr_cseq> "Transport: " <transport_offer> <crlf> <hdr_if_match_etag_weak> <crlf>
+<req_setup_if_match_list> ::= <line_setup> <hdr_cseq> "Transport: " <transport_offer> <crlf> <hdr_if_match_list> <crlf>
+<req_setup_conference> ::= <line_setup> <hdr_cseq> "Transport: " <transport_offer> <crlf> <hdr_conference> <crlf>
+<line_setup_record> ::= <m_setup> <sp> <setup_url_record> <sp> <rtsp_version> <crlf>
+<setup_url_record> ::= <abs_uri>
+where forall <r> in <line_setup_record>: <r>.<setup_url_record> == record_target(<r>.<m_setup>)
+<req_setup_record> ::= <line_setup_record> <hdr_cseq> "Transport: " (<ts_record> | <ts_record_append> | <ts_record_udp> | <ts_record_udp_append>) <crlf> <crlf>
+<req_setup_record_session> ::= <line_setup_record> <hdr_cseq> "Transport: " (<ts_record> | <ts_record_append> | <ts_record_udp> | <ts_record_udp_append>) <crlf> <hdr_session_req> <crlf>
+
+# RFC 2326 10.5 PLAY
+<req_play> ::= <line_play> <hdr_cseq> <hdr_session_req> <crlf>
+<req_play_range> ::= <line_play> <hdr_cseq> <hdr_session_req> <hdr_range_req> <crlf>
+<req_play_scale> ::= <line_play> <hdr_cseq> <hdr_session_req> <hdr_scale> <crlf>
+<req_play_speed> ::= <line_play> <hdr_cseq> <hdr_session_req> <hdr_speed> <crlf>
+<req_play_scale_range> ::= <line_play> <hdr_cseq> <hdr_session_req> <hdr_range_req> <hdr_scale> <crlf>
+<req_play_speed_range> ::= <line_play> <hdr_cseq> <hdr_session_req> <hdr_range_req> <hdr_speed> <crlf>
+<req_play_stream> ::= <line_play_stream> <hdr_cseq> <hdr_session_req> <crlf>
+<req_play_aggregate> ::= <line_play_aggregate> <hdr_cseq> <hdr_session_req> <crlf>
+# RFC 2326 10.6 PAUSE
+<req_pause> ::= <line_pause> <hdr_cseq> <hdr_session_req> <crlf>
+<req_pause_range> ::= <line_pause> <hdr_cseq> <hdr_session_req> <hdr_range_pause> <crlf>
+<req_pause_stream> ::= <line_pause_stream> <hdr_cseq> <hdr_session_req> <crlf>
+<req_pause_aggregate> ::= <line_pause_aggregate> <hdr_cseq> <hdr_session_req> <crlf>
+# RFC 2326 10.7 TEARDOWN
+<req_teardown> ::= <line_teardown> <hdr_cseq> <hdr_session_req> <crlf>
+<req_teardown_stream> ::= <line_teardown_stream> <hdr_cseq> <hdr_session_req> <crlf>
+<req_teardown_aggregate> ::= <line_teardown_aggregate> <hdr_cseq> <hdr_session_req> <crlf>
+# RFC 2326 10.11 RECORD
+<req_record> ::= <line_record> <hdr_cseq> <hdr_session_req> <crlf>
+<req_record_range> ::= <line_record> <hdr_cseq> <hdr_session_req> <hdr_range_req> <crlf>
+<req_record_scale> ::= <line_record> <hdr_cseq> <hdr_session_req> <hdr_scale> <crlf>
+# 12.34: the new scale value takes effect at the time of the Range (play or record)
+<req_record_scale_range> ::= <line_record> <hdr_cseq> <hdr_session_req> <hdr_range_req> <hdr_scale> <crlf>
+<req_record_stream> ::= <line_record_stream> <hdr_cseq> <hdr_session_req> <crlf>
+
+# ANNOUNCE posts a description: SDP body, Content-Length is required (12.14)
+<req_announce> ::= <line_announce> <hdr_cseq> <hdr_content_type_sdp> <hdr_content_length> <crlf> <sdp_sent>
+<req_announce_expires> ::= <line_announce> <hdr_cseq> <hdr_content_type_sdp> <hdr_expires> <hdr_content_length> <crlf> <sdp_sent>
+# ANNOUNCE inside a session names it (Session is listed for all methods but SETUP and OPTIONS), and may carry the entity
+# headers of 8.1 (Content-Base, Content-Location, Content-Language, Date, Last-Modified); TODO: Content-Encoding is left out
+# (the sent SDP is not encoded).
+<req_announce_session> ::= <line_announce> <hdr_cseq> <hdr_session_req> <hdr_content_type_sdp> <hdr_content_length> <crlf> <sdp_sent>
+<req_announce_entity> ::= <line_announce> <hdr_cseq> <hdr_date> <hdr_content_base> <hdr_content_location> <hdr_content_language> <hdr_last_modified> <hdr_content_type_sdp> <hdr_content_length> <crlf> <sdp_sent>
+<hdr_content_base> ::= "Content-Base: " <rtsp_url> "/" <crlf>
+<hdr_content_location> ::= "Content-Location: " <rtsp_url> <crlf>
+<hdr_content_language> ::= "Content-Language: " <lang_tag> ("," <lang_tag>)? <crlf>
+<hdr_last_modified> ::= "Last-Modified: " <http_date> <crlf>
+where forall <m> in <req_announce_session>: <m>..<content_length_sent> == str(len(bytes(<m>.<sdp_sent>)))
+where forall <m> in <req_announce_entity>: <m>..<content_length_sent> == str(len(bytes(<m>.<sdp_sent>)))
+where forall <m> in <req_announce>: <m>..<content_length_sent> == str(len(bytes(<m>.<sdp_sent>)))
+where forall <m> in <req_announce_expires>: <m>..<content_length_sent> == str(len(bytes(<m>.<sdp_sent>)))
+
+# GET_PARAMETER / SET_PARAMETER (10.8, 10.9); the body is text/parameters
+<req_get_parameter> ::= <line_get_parameter> <hdr_cseq> <crlf>
+<req_get_parameter_session> ::= <line_get_parameter> <hdr_cseq> <hdr_session_req> <crlf>
+<req_get_parameter_accept> ::= <line_get_parameter> <hdr_cseq> <hdr_accept> <hdr_accept_encoding> <crlf>
+<req_get_parameter_session_accept> ::= <line_get_parameter> <hdr_cseq> <hdr_session_req> <hdr_accept> <hdr_accept_encoding> <crlf>
+<req_get_parameter_stream> ::= <line_get_parameter_stream> <hdr_cseq> <hdr_session_req> <crlf>
+<req_get_parameter_stream_body> ::= <line_get_parameter_stream> <hdr_cseq> <hdr_session_req> <hdr_content_type_params> <hdr_content_length> <crlf> <params_body_sent>
+where forall <m> in <req_get_parameter_stream_body>: <m>..<content_length_sent> == str(len(bytes(<m>.<params_body_sent>)))
+<req_get_parameter_body> ::= <line_get_parameter> <hdr_cseq> <hdr_content_type_params> <hdr_content_length> <crlf> <params_body_sent>
+<req_get_parameter_session_body> ::= <line_get_parameter> <hdr_cseq> <hdr_session_req> <hdr_content_type_params> <hdr_content_length> <crlf> <params_body_sent>
+# RFC 2326 10.9 SET_PARAMETER
+<req_set_parameter> ::= <line_set_parameter> <hdr_cseq> <hdr_content_type_params> <hdr_content_length> <crlf> <params_body_sent>
+<req_set_parameter_session> ::= <line_set_parameter> <hdr_cseq> <hdr_session_req> <hdr_content_type_params> <hdr_content_length> <crlf> <params_body_sent>
+# the same parameters set again (to the same value) or together with further ones: the body repeats an earlier body
+<req_set_parameter_repeat> ::= <line_set_parameter> <hdr_cseq> <hdr_content_type_params> <hdr_content_length> <crlf> <params_body_repeat>
+<req_set_parameter_stream> ::= <line_set_parameter_stream> <hdr_cseq> <hdr_session_req> <hdr_content_type_params> <hdr_content_length> <crlf> <params_body_sent>
+<req_set_parameter_stream_repeat> ::= <line_set_parameter_stream> <hdr_cseq> <hdr_session_req> <hdr_content_type_params> <hdr_content_length> <crlf> <params_body_repeat>
+where forall <m> in <req_set_parameter_stream>: <m>..<content_length_sent> == str(len(bytes(<m>.<params_body_sent>)))
+where forall <m> in <req_set_parameter_stream_repeat>: <m>..<content_length_sent> == str(len(bytes(<m>.<params_body_repeat>)))
+where forall <m> in <req_set_parameter_stream_repeat>: <m>.<params_body_repeat> == repeat_body(<m>)
+<req_set_parameter_session_repeat> ::= <line_set_parameter> <hdr_cseq> <hdr_session_req> <hdr_content_type_params> <hdr_content_length> <crlf> <params_body_repeat>
+<params_body_repeat> ::= <param_line_sent>{1,4}
+where forall <m> in <req_set_parameter_repeat>: <m>.<params_body_repeat> == repeat_body(<m>)
+where forall <m> in <req_set_parameter_session_repeat>: <m>.<params_body_repeat> == repeat_body(<m>)
+where forall <m> in <req_set_parameter_repeat>: <m>..<content_length_sent> == str(len(bytes(<m>.<params_body_repeat>)))
+where forall <m> in <req_set_parameter_session_repeat>: <m>..<content_length_sent> == str(len(bytes(<m>.<params_body_repeat>)))
+where forall <m> in <req_get_parameter_body>: <m>..<content_length_sent> == str(len(bytes(<m>.<params_body_sent>)))
+where forall <m> in <req_get_parameter_session_body>: <m>..<content_length_sent> == str(len(bytes(<m>.<params_body_sent>)))
+where forall <m> in <req_set_parameter>: <m>..<content_length_sent> == str(len(bytes(<m>.<params_body_sent>)))
+where forall <m> in <req_set_parameter_session>: <m>..<content_length_sent> == str(len(bytes(<m>.<params_body_sent>)))
+
+# extension method: must be answered 501 by a server that does not support it
+<req_extension> ::= <line_extension> <hdr_cseq> <crlf>
+
+# ---------------------------------------------------------------------------------------------------
+# SDP sent in ANNOUNCE (C): narrowed from <sdp> to values every tested server accepts (a media section needs
+# a media type, port, protocol and format list; field texts of free form fail the servers' SDP parsers with 400).
+# RFC 8866 forms left out of sent SDP (see the TODO for <sdp_sent> at the end): k= fields, IPv6 and FQDN addresses, multicast c= lines,
+# non-RTP protocols, other media types, ports other than 0, session-level information fields with arbitrary text (refused
+# with 400 by every tested server).
+# 8866 5.7: a connection field is present at the session level (so in every media description); C.1.6: t= carries start and
+# stop times; C.2/C.3: with several media sections each has its own a=control.  The requests that break these have
+# SDP bodies of their own (<sdp_no_time>, <sdp_no_conn>, <sdp_no_control>).
+# ---------------------------------------------------------------------------------------------------
+<sdp_sent> ::= <sdp_version_s> <sdp_origin_s> <sdp_session_name_s> <sdp_info_s>? <sdp_uri_s>? <sdp_email_s>? <sdp_phone_s>? <sdp_conn_s> <sdp_bandwidth_s>? <sdp_time_group_s> <sdp_attr_session_s>* <sdp_media_group_s>
+# a single media section carries its a=control too (TODO in the grammar: MediaMTX answers the SETUP of a recorded stream without it with 400)
+<sdp_media_group_s> ::= <sdp_media_ctl_s> | <sdp_media_ctl_s> <sdp_media_ctl_s>
+<sdp_no_time> ::= <sdp_version_s> <sdp_origin_s> <sdp_session_name_s> <sdp_conn_s> <sdp_media_ctl_s>
+<sdp_no_conn> ::= <sdp_version_s> <sdp_origin_s> <sdp_session_name_s> <sdp_time_s> <sdp_media_ctl_s>
+<sdp_no_control> ::= <sdp_version_s> <sdp_origin_s> <sdp_session_name_s> <sdp_conn_s> <sdp_time_s> <sdp_media_nocontrol_s> <sdp_media_nocontrol_s>
+# the sent lines are sequences of the alternatives of the shared field rules in parts/10_common.fan (the first alternatives of each rule)
+<sdp_version_s> ::= "v=" <sdp_version_zero> <crlf>
+<sdp_origin_s> ::= "o=" (<sdp_user_dash> | <sdp_user_word>) " " <sdp_id_num> " " <sdp_id_num> " " <sdp_nettype_in> " " (<sdp_addrtype_ip4> " " (<sdp_addr_ip4> | <sdp_addr_fqdn>) | <sdp_addrtype_ip6> " " <sdp_addr_ip6>) <crlf>
+<sdp_session_name_s> ::= "s=" <sdp_text_word> <crlf>
+<sdp_info_s> ::= "i=" <sdp_text_word> <crlf>
+<sdp_uri_s> ::= "u=" <sdp_uri_http> <crlf>
+<sdp_email_s> ::= "e=" (<sdp_email_addr> | <sdp_email_comment> | <sdp_email_disp>) <crlf>
+<sdp_phone_s> ::= "p=" (<sdp_phone_num> | <sdp_phone_comment> | <sdp_phone_disp>) <crlf>
+<sdp_conn_s> ::= "c=" <sdp_nettype_in> " " (<sdp_addrtype_ip4> " " (<sdp_addr_ip4> | <sdp_addr_fqdn> | <sdp_addr_mc4>) | <sdp_addrtype_ip6> " " (<sdp_addr_ip6> | <sdp_addr_mc6>)) <crlf>
+<sdp_bandwidth_s> ::= "b=" (<sdp_bw_as> | <sdp_bw_ct>) ":" <sdp_bw_num> <crlf>
+# 8866 5.9: t= start stop (0 0, a start without stop, a bounded period; <sdp_time_early> < <sdp_time_late>), repeat lines and a zone line that follows repeat lines only (5.11)
+<sdp_time_s> ::= "t=" <sdp_time_zero> " " <sdp_time_zero> <crlf> | "t=" <sdp_time_early> " " <sdp_time_zero> <crlf> | "t=" <sdp_time_early> " " <sdp_time_late> <crlf>
+<sdp_time_desc_s> ::= <sdp_time_s> (<sdp_repeat_s>{1,2} <sdp_zone_s>?)?
+# repeat and zone lines with numbers that fit 63 bits (the typed times of <sdp_typed_small>, the times of <sdp_time_early> / <sdp_time_late>): see the TODO at <sdp_sent>
+<sdp_repeat_s> ::= "r=" <sdp_interval_small> " " <sdp_typed_small> (" " <sdp_typed_small>){1,3} <crlf>
+<sdp_zone_s> ::= "z=" <sdp_zone_adj_s> (" " <sdp_zone_adj_s>)? <crlf>
+<sdp_zone_adj_s> ::= (<sdp_time_early> | <sdp_time_late>) " " "-"? <sdp_typed_small>
+<sdp_time_group_s> ::= <sdp_time_desc_s> <sdp_time_desc_s>?
+# session level attributes: shared alternatives of <sdp_attr_body>
+<sdp_attr_session_s> ::= "a=" (<sdp_attr_flag> | <sdp_attr_tool> | <sdp_attr_type> | "range:" (<npt_unit> <npt_sec> "-" <npt_sec>? | <utc_range>) | <sdp_attr_charset> | <sdp_attr_lang> | <sdp_attr_sdplang> | <sdp_attr_keywds> | <sdp_attr_cat> | <sdp_attr_control_s>) <crlf>
+# session-level control (C.1.1, C.3: the aggregate control URL): "*", a relative URL or an absolute one (shared <sdp_control_value> forms)
+<sdp_attr_control_s> ::= "control:" (<sdp_control_star> | <sdp_control_rel> | <sdp_control_path> | <sdp_control_abs> | <sdp_control_abs_agg>)
+<sdp_media_ctl_s> ::= <sdp_media_audio_s_ctl> | <sdp_media_video_s_ctl> | <sdp_media_other_s_ctl>
+<sdp_media_nocontrol_s> ::= <sdp_media_audio_s_nc> | <sdp_media_video_s_nc>
+# media sections: the m= line (media type, port, port/count, protocol, formats), the media-level lines and the rtpmap of each format
+<sdp_port_s> ::= <sdp_port_zero> | <sdp_port_udp>
+<sdp_proto_s> ::= <sdp_proto_avp> | <sdp_proto_avpf> | <sdp_proto_savp> | <sdp_proto_savpf>
+<sdp_portc_s> ::= <sdp_port_s> | <sdp_port_udp> "/" <sdp_port_count_num>
+<sdp_media_lines_s> ::= <sdp_info_s>? <sdp_conn_s>? <sdp_bandwidth_s>?
+<sdp_aud_s> ::= <sdp_aud_pcmu> | <sdp_aud_pcma> | <sdp_aud_l16> | <sdp_aud_opus> | <sdp_aud_multi>
+<sdp_vid_s> ::= <sdp_vid_h264> | <sdp_vid_h265> | <sdp_vid_vp8> | <sdp_vid_jpeg> | <sdp_vid_multi>
+<sdp_oth_s> ::= <sdp_text_t140> | <sdp_app_mpeg4> | <sdp_msg_t140> | <sdp_aud_udp> | <sdp_vid_udp>
+# proto udp: the fmt names a media type (8866 5.14), no rtpmap
+<sdp_aud_udp> ::= "m=" <sdp_mt_audio> " " <sdp_port_s> " " <sdp_proto_udp> " " <sdp_fmt_name_pcmu> <crlf> <sdp_media_lines_s>
+<sdp_vid_udp> ::= "m=" <sdp_mt_video> " " <sdp_port_s> " " <sdp_proto_udp> " " <sdp_fmt_name_h264> <crlf> <sdp_media_lines_s>
+<sdp_msg_t140> ::= "m=" <sdp_mt_message> " " <sdp_port_s> " " <sdp_proto_s> " " <sdp_fmt_t140> <crlf> <sdp_media_lines_s> "a=rtpmap:" <sdp_rtpmap_t140> <crlf>
+<sdp_aud_pcmu> ::= "m=" <sdp_mt_audio> " " <sdp_portc_s> " " <sdp_proto_s> " " <sdp_fmt_pcmu> <crlf> <sdp_media_lines_s> "a=rtpmap:" <sdp_rtpmap_pcmu> <crlf>
+<sdp_aud_pcma> ::= "m=" <sdp_mt_audio> " " <sdp_portc_s> " " <sdp_proto_s> " " <sdp_fmt_pcma> <crlf> <sdp_media_lines_s> "a=rtpmap:" <sdp_rtpmap_pcma> <crlf>
+<sdp_aud_l16> ::= "m=" <sdp_mt_audio> " " <sdp_portc_s> " " <sdp_proto_s> " " <sdp_fmt_l16> <crlf> <sdp_media_lines_s> "a=rtpmap:" <sdp_rtpmap_l16> <crlf>
+<sdp_aud_opus> ::= "m=" <sdp_mt_audio> " " <sdp_portc_s> " " <sdp_proto_s> " " <sdp_fmt_opus> <crlf> <sdp_media_lines_s> "a=rtpmap:" <sdp_rtpmap_opus> <crlf> ("a=fmtp:" <sdp_fmtp_opus> <crlf>)?
+<sdp_aud_multi> ::= "m=" <sdp_mt_audio> " " <sdp_port_s> " " <sdp_proto_s> " " <sdp_fmt_pcmu> " " <sdp_fmt_pcma> <crlf> <sdp_media_lines_s> "a=rtpmap:" <sdp_rtpmap_pcmu> <crlf> "a=rtpmap:" <sdp_rtpmap_pcma> <crlf>
+<sdp_vid_h264> ::= "m=" <sdp_mt_video> " " <sdp_portc_s> " " <sdp_proto_s> " " <sdp_fmt_h264> <crlf> <sdp_media_lines_s> "a=rtpmap:" <sdp_rtpmap_h264> <crlf> ("a=fmtp:" <sdp_fmtp_h264> <crlf>)?
+<sdp_vid_h265> ::= "m=" <sdp_mt_video> " " <sdp_portc_s> " " <sdp_proto_s> " " <sdp_fmt_h265> <crlf> <sdp_media_lines_s> "a=rtpmap:" <sdp_rtpmap_h265> <crlf>
+<sdp_vid_vp8> ::= "m=" <sdp_mt_video> " " <sdp_portc_s> " " <sdp_proto_s> " " <sdp_fmt_vp8> <crlf> <sdp_media_lines_s> "a=rtpmap:" <sdp_rtpmap_vp8> <crlf>
+<sdp_vid_jpeg> ::= "m=" <sdp_mt_video> " " <sdp_portc_s> " " <sdp_proto_s> " " <sdp_fmt_jpeg> <crlf> <sdp_media_lines_s> "a=rtpmap:" <sdp_rtpmap_jpeg> <crlf>
+<sdp_vid_multi> ::= "m=" <sdp_mt_video> " " <sdp_port_s> " " <sdp_proto_s> " " <sdp_fmt_h264> " " <sdp_fmt_vp8> <crlf> <sdp_media_lines_s> "a=rtpmap:" <sdp_rtpmap_h264> <crlf> "a=rtpmap:" <sdp_rtpmap_vp8> <crlf>
+<sdp_text_t140> ::= "m=" <sdp_mt_text> " " <sdp_port_s> " " <sdp_proto_s> " " <sdp_fmt_t140> <crlf> <sdp_media_lines_s> "a=rtpmap:" <sdp_rtpmap_t140> <crlf>
+<sdp_app_mpeg4> ::= "m=" <sdp_mt_application> " " <sdp_port_s> " " <sdp_proto_s> " " <sdp_fmt_mpeg4> <crlf> <sdp_media_lines_s> "a=rtpmap:" <sdp_rtpmap_mpeg4> <crlf>
+<sdp_media_audio_s_ctl> ::= <sdp_aud_s> <sdp_media_attr_s>* <sdp_control_s>
+<sdp_media_video_s_ctl> ::= <sdp_vid_s> <sdp_media_attr_s>* <sdp_control_s>
+<sdp_media_other_s_ctl> ::= <sdp_oth_s> <sdp_media_attr_s>* <sdp_control_s>
+<sdp_media_audio_s_nc> ::= <sdp_aud_s>
+<sdp_media_video_s_nc> ::= <sdp_vid_s>
+<sdp_media_attr_s> ::= "a=" (<sdp_attr_flag> | <sdp_attr_ptime> | <sdp_attr_maxptime> | <sdp_attr_orient> | <sdp_attr_framerate> | <sdp_attr_quality> | <sdp_attr_lang> | <sdp_attr_sdplang>) <crlf>
+<sdp_control_s> ::= "a=control:" (<sdp_control_rel> | <sdp_control_path> | <sdp_control_abs>) <crlf>
+# text/parameters body sent in GET_PARAMETER / SET_PARAMETER (10.8, 10.9)
+<params_body_sent> ::= <param_line_sent>{1,3}
+<param_line_sent> ::= r"(?!transport|client_port|server_port|interleaved|ssrc|source|destination|unicast|multicast|append|ttl|layers|port|mode)[a-z_]{3,12}" (": " r"[A-Za-z0-9._-]{1,12}")? <crlf>
+
+# ===================================================================================================
+# Authentication (RFC 2326 12.5/12.26/12.44, RFC 7617 Basic, RFC 7616 Digest)
+# DESCRIBE may carry the credentials the server is configured with (USER, PASSWORD), Basic or Digest (the Digest forms:
+# RFC 2069-compatible without qop, qop=auth, qop=auth-int, userhash); further DESCRIBE requests send wrong values only
+# (Basic: one for the user name, one for the password; Digest: one for the user name, one for the password).
+# TODO: RFC 2326 12.5, <hdr_auth_basic>: credentials are sent in DESCRIBE only (<req_describe_basic>), not in every request:
+#   an optional header with generators in all ~40 request types made Fandango take ~10 s on the first use of each
+#   request type (20 sessions in 80 s against 65 without).  Digest credentials answer the challenge of an earlier
+#   401 reply of the connection (recorded by ClientNetworkParty, recalled by the generators below).
+# TODO: RFC 7616 3.4, <cred_digest>: `where` equalities that copy realm, nonce, uri and the response digest from the
+#   challenge and the request line slowed Fandango down (verify.py, 300 s, three servers in parallel: 0.2 messages
+#   sent per second, 20-36 sessions per server, Fandango's delay 13-16 s at 95 % and one silence of 41 s; with them
+#   removed: 65 sessions in 80 s, median delay 100 ms), so the digest values come from a recording/recalling generator
+#   pair and the Digest credentials are sent only in DESCRIBE (<req_describe_digest>), whose method and URL are known.
+# TODO: RFC 7616 3.4 charset=UTF-8 and non-ASCII user names (the configured user is ASCII).
+# ===================================================================================================
+_CH_PARAM = re.compile(r"[ \t,]*([A-Za-z0-9_.!#$%&'*+^`|~-]+)[ \t]*=[ \t]*(?:\"((?:[^\"\\]|\\.)*)\"|([^,\s]*))")
+_CH_SCHEME = re.compile(r"[ \t,]*([A-Za-z0-9._~+/-]+)")
+
+
+def parse_digest_challenge(text):
+    """Parameters (lower-case names) of the first Digest challenge of the WWW-Authenticate headers of a reply (RFC 9110
+    11.6.1: a header is a list of challenges, the Digest one may stand anywhere in it), None if there is none."""
+    for m in re.finditer(r"(?im)^www-authenticate:[ \t]*([^\r\n]*)", text):
+        value, pos, cur = m.group(1), 0, None
+        while pos < len(value):
+            p = _CH_PARAM.match(value, pos) if cur is not None else None
+            if p:
+                cur[1][p.group(1).lower()] = p.group(2) if p.group(2) is not None else p.group(3)
+                pos = p.end()
+                continue
+            sch = _CH_SCHEME.match(value, pos)
+            if not sch:
+                break
+            if cur is not None and cur[0].lower() == "digest":
+                return cur[1]
+            cur = (sch.group(1), {})
+            pos = sch.end()
+        if cur is not None and cur[0].lower() == "digest":
+            return cur[1]
+    return None
+
+
+def digest_opaque_count():
+    """RFC 7616 3.4: opaque is returned as the server supplied it, so it is sent only when the challenge carried one."""
+    return 1 if "opaque" in History.challenge else 0
+
+
+def digest_response_wrong_user_q(qop):
+    return digest_response(qop, user=digest_wrong_user())
+
+
+def digest_response_wrong_password_q(qop):
+    return digest_response(qop, password=digest_wrong_user())
+
+
+REPLY_NODES = REPLY_NODES + ("<reply_401_digest_noqop>", "<reply_401_digest_noqop_uh>", "<reply_401_digest_auth>", "<reply_401_digest_auth_uh>",
+                             "<reply_401_digest_int>", "<reply_401_digest_int_uh>", "<reply_401_digest_both>", "<reply_401_digest_both_uh>")
+
+<hdr_auth_basic> ::= "Authorization: Basic " <basic_token> <crlf>
+<basic_token> ::= r"[A-Za-z0-9+/]+={0,2}" := basic_token(USER, PASSWORD)
+
+# --- Digest (RFC 7616 3.4) --------------------------------------------------------------------------------
+<hdr_auth_digest> ::= "Authorization: " <cred_digest> <crlf>
+<hdr_auth_digest_auth> ::= "Authorization: " <cred_digest_auth> <crlf>
+<hdr_auth_digest_int> ::= "Authorization: " <cred_digest_int> <crlf>
+<hdr_auth_digest_userhash> ::= "Authorization: " <cred_digest_userhash> <crlf>
+<hdr_auth_digest_userhash_plain> ::= "Authorization: " <cred_digest_userhash_plain> <crlf>
+<hdr_auth_digest_userhash_int> ::= "Authorization: " <cred_digest_userhash_int> <crlf>
+<hdr_auth_digest_wrong_user> ::= "Authorization: " <cred_digest_wrong_user> <crlf>
+<hdr_auth_digest_wrong_user_plain> ::= "Authorization: " <cred_digest_wrong_user_plain> <crlf>
+<hdr_auth_digest_wrong_user_int> ::= "Authorization: " <cred_digest_wrong_user_int> <crlf>
+<hdr_auth_digest_wrong_password> ::= "Authorization: " <cred_digest_wrong_password> <crlf>
+<hdr_auth_digest_wrong_password_plain> ::= "Authorization: " <cred_digest_wrong_password_plain> <crlf>
+<hdr_auth_digest_wrong_password_int> ::= "Authorization: " <cred_digest_wrong_password_int> <crlf>
+<hdr_auth_digest_wrong_user_uh> ::= "Authorization: " <cred_digest_wrong_user_uh> <crlf>
+<hdr_auth_digest_wrong_user_uh_plain> ::= "Authorization: " <cred_digest_wrong_user_uh_plain> <crlf>
+<hdr_auth_digest_wrong_user_uh_int> ::= "Authorization: " <cred_digest_wrong_user_uh_int> <crlf>
+<hdr_auth_digest_wrong_password_uh> ::= "Authorization: " <cred_digest_wrong_password_uh> <crlf>
+<hdr_auth_digest_wrong_password_uh_plain> ::= "Authorization: " <cred_digest_wrong_password_uh_plain> <crlf>
+<hdr_auth_digest_wrong_password_uh_int> ::= "Authorization: " <cred_digest_wrong_password_uh_int> <crlf>
+# RFC 7616 3.4 Authorization (the response of a challenge without qop: RFC 2069 form; with the challenge's qop=auth / auth-int).
+# The credentials come in the three response forms (plain = no qop, auth, auth-int), each with the configured value, the hashed
+# user name (userhash=true, only after a challenge that carries userhash=true: 3.4.4) and the two kinds of wrong values.
+<cred_digest> ::= "Digest " <dg_username> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_response_plain> <dg_opaque>
+<cred_digest_auth> ::= "Digest " <dg_username> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_qop_auth> ", " <dg_nc> ", " <dg_cnonce> ", " <dg_response_auth> <dg_opaque>
+<cred_digest_int> ::= "Digest " <dg_username> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_qop_int> ", " <dg_nc> ", " <dg_cnonce> ", " <dg_response_int> <dg_opaque>
+<cred_digest_userhash> ::= "Digest " <dg_username_hashed> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_qop_auth> ", " <dg_nc> ", " <dg_cnonce> ", " <dg_response_userhash> ", userhash=true" <dg_opaque>
+<cred_digest_userhash_plain> ::= "Digest " <dg_username_hashed> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_response_userhash_plain> ", userhash=true" <dg_opaque>
+<cred_digest_userhash_int> ::= "Digest " <dg_username_hashed> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_qop_int> ", " <dg_nc> ", " <dg_cnonce> ", " <dg_response_userhash_int> ", userhash=true" <dg_opaque>
+<cred_digest_wrong_user> ::= "Digest " <dg_username_wrong> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_qop_auth> ", " <dg_nc> ", " <dg_cnonce> ", " <dg_response_wrong_user> <dg_opaque>
+<cred_digest_wrong_user_plain> ::= "Digest " <dg_username_wrong> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_response_wrong_user_plain> <dg_opaque>
+<cred_digest_wrong_user_int> ::= "Digest " <dg_username_wrong> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_qop_int> ", " <dg_nc> ", " <dg_cnonce> ", " <dg_response_wrong_user_int> <dg_opaque>
+<cred_digest_wrong_password> ::= "Digest " <dg_username> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_qop_auth> ", " <dg_nc> ", " <dg_cnonce> ", " <dg_response_wrong_password> <dg_opaque>
+<cred_digest_wrong_password_plain> ::= "Digest " <dg_username> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_response_wrong_password_plain> <dg_opaque>
+<cred_digest_wrong_password_int> ::= "Digest " <dg_username> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_qop_int> ", " <dg_nc> ", " <dg_cnonce> ", " <dg_response_wrong_password_int> <dg_opaque>
+# the wrong-value requests after a challenge with userhash=true hash the user name too (3.4.4: the client MUST hash it): the wrong user
+# name is hashed (a user hash the server has no user for), the wrong password goes with the hash of the configured user
+<cred_digest_wrong_user_uh> ::= "Digest " <dg_username_hashed_wrong> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_qop_auth> ", " <dg_nc> ", " <dg_cnonce> ", " <dg_response_wrong_user> ", userhash=true" <dg_opaque>
+<cred_digest_wrong_user_uh_plain> ::= "Digest " <dg_username_hashed_wrong> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_response_wrong_user_plain> ", userhash=true" <dg_opaque>
+<cred_digest_wrong_user_uh_int> ::= "Digest " <dg_username_hashed_wrong> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_qop_int> ", " <dg_nc> ", " <dg_cnonce> ", " <dg_response_wrong_user_int> ", userhash=true" <dg_opaque>
+<cred_digest_wrong_password_uh> ::= "Digest " <dg_username_hashed> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_qop_auth> ", " <dg_nc> ", " <dg_cnonce> ", " <dg_response_wrong_password> ", userhash=true" <dg_opaque>
+<cred_digest_wrong_password_uh_plain> ::= "Digest " <dg_username_hashed> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_response_wrong_password_plain> ", userhash=true" <dg_opaque>
+<cred_digest_wrong_password_uh_int> ::= "Digest " <dg_username_hashed> ", " <dg_realm> ", " <dg_nonce> ", " <dg_uri> <dg_algorithm> ", " <dg_qop_int> ", " <dg_nc> ", " <dg_cnonce> ", " <dg_response_wrong_password_int> ", userhash=true" <dg_opaque>
+<dg_username_hashed_wrong> ::= "username=\"" <dg_userhash_wrong_value> "\""
+<dg_userhash_wrong_value> ::= r"[0-9a-f]{32,128}" := digest_userhash_wrong()
+<dg_username> ::= "username=\"" <dg_username_value> "\""
+<dg_username_value> ::= <dg_char_star> := USER
+<dg_username_hashed> ::= "username=\"" <dg_userhash_value> "\""
+<dg_userhash_value> ::= r"[0-9a-f]{32,128}" := digest_userhash()
+<dg_username_wrong> ::= "username=\"" <dg_wrong_value> "\""
+<dg_wrong_value> ::= <dg_char_star> := digest_wrong_user()
+<dg_realm> ::= "realm=\"" <dg_realm_value> "\""
+<dg_realm_value> ::= <dg_char_star> := History.challenge.get("realm", "rtsp")
+<dg_nonce> ::= "nonce=\"" <dg_nonce_value> "\""
+<dg_nonce_value> ::= <dg_char_star> := History.challenge.get("nonce", "0")
+<dg_uri> ::= "uri=\"" <dg_uri_value> "\""
+<dg_uri_value> ::= <dg_char_star> := describe_uri()
+<dg_algorithm> ::= ", algorithm=" <dg_algorithm_value>
+<dg_algorithm_value> ::= r"[A-Za-z0-9-]+" := History.challenge.get("algorithm", "MD5")
+<dg_qop_auth> ::= "qop=auth"
+<dg_qop_int> ::= "qop=auth-int"
+<dg_nc> ::= "nc=00000001"
+<dg_cnonce> ::= "cnonce=\"" <dg_cnonce_value> "\""
+<dg_cnonce_value> ::= r"[0-9a-f]{16}" := digest_cnonce()
+<dg_response_plain> ::= "response=\"" <dg_response_plain_value> "\""
+<dg_response_plain_value> ::= r"[0-9a-f]{32,128}" := digest_response("")
+<dg_response_auth> ::= "response=\"" <dg_response_auth_value> "\""
+<dg_response_auth_value> ::= r"[0-9a-f]{32,128}" := digest_response("auth")
+<dg_response_int> ::= "response=\"" <dg_response_int_value> "\""
+<dg_response_int_value> ::= r"[0-9a-f]{32,128}" := digest_response("auth-int")
+<dg_response_userhash> ::= "response=\"" <dg_response_userhash_value> "\""
+<dg_response_userhash_value> ::= r"[0-9a-f]{32,128}" := digest_response("auth")
+<dg_response_userhash_plain> ::= "response=\"" <dg_response_userhash_plain_value> "\""
+<dg_response_userhash_plain_value> ::= r"[0-9a-f]{32,128}" := digest_response("")
+<dg_response_userhash_int> ::= "response=\"" <dg_response_userhash_int_value> "\""
+<dg_response_userhash_int_value> ::= r"[0-9a-f]{32,128}" := digest_response("auth-int")
+<dg_response_wrong_user_plain> ::= "response=\"" <dg_response_wrong_user_plain_value> "\""
+<dg_response_wrong_user_plain_value> ::= r"[0-9a-f]{32,128}" := digest_response_wrong_user_q("")
+<dg_response_wrong_user_int> ::= "response=\"" <dg_response_wrong_user_int_value> "\""
+<dg_response_wrong_user_int_value> ::= r"[0-9a-f]{32,128}" := digest_response_wrong_user_q("auth-int")
+<dg_response_wrong_password_plain> ::= "response=\"" <dg_response_wrong_password_plain_value> "\""
+<dg_response_wrong_password_plain_value> ::= r"[0-9a-f]{32,128}" := digest_response_wrong_password_q("")
+<dg_response_wrong_password_int> ::= "response=\"" <dg_response_wrong_password_int_value> "\""
+<dg_response_wrong_password_int_value> ::= r"[0-9a-f]{32,128}" := digest_response_wrong_password_q("auth-int")
+<dg_response_wrong_user> ::= "response=\"" <dg_response_wrong_user_value> "\""
+<dg_response_wrong_user_value> ::= r"[0-9a-f]{32,128}" := digest_response_wrong_user()
+<dg_response_wrong_password> ::= "response=\"" <dg_response_wrong_password_value> "\""
+<dg_response_wrong_password_value> ::= r"[0-9a-f]{32,128}" := digest_response_wrong_password()
+# RFC 7616 3.4: "The values of the opaque and algorithm fields must be those supplied in the WWW-Authenticate response header field":
+# opaque is sent (unchanged) only when the challenge carried one; digest_opaque_count() reads the recorded challenge.
+<dg_opaque> ::= <dg_opaque_item>{digest_opaque_count()}
+<dg_opaque_item> ::= ", opaque=\"" <dg_opaque_value> "\""
+<dg_opaque_value> ::= <dg_char_star> := History.challenge.get("opaque", "")
+
+# --- requests with wrong values only: one for the user name, one for the password ---------------------------
+<hdr_auth_wrong_user> ::= "Authorization: Basic " <basic_token_wrong_user> <crlf>
+<basic_token_wrong_user> ::= r"[A-Za-z0-9+/]+={0,2}" := basic_token_wrong(True)
+<hdr_auth_wrong_password> ::= "Authorization: Basic " <basic_token_wrong_password> <crlf>
+<basic_token_wrong_password> ::= r"[A-Za-z0-9+/]+={0,2}" := basic_token_wrong(False)
+<req_describe_basic> ::= <line_describe> <hdr_cseq> <hdr_auth_basic> <hdr_accept> <crlf>
+<req_describe_wrong_user> ::= <line_describe> <hdr_cseq> <hdr_auth_wrong_user> <hdr_accept> <crlf>
+<req_describe_wrong_password> ::= <line_describe> <hdr_cseq> <hdr_auth_wrong_password> <hdr_accept> <crlf>
+<req_describe_digest> ::= <line_describe> <hdr_cseq> <hdr_auth_digest> <hdr_accept> <crlf>
+<req_describe_digest_auth> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_auth> <hdr_accept> <crlf>
+<req_describe_digest_int> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_int> <hdr_accept> <crlf>
+<req_describe_digest_userhash> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_userhash> <hdr_accept> <crlf>
+<req_describe_digest_userhash_plain> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_userhash_plain> <hdr_accept> <crlf>
+<req_describe_digest_userhash_int> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_userhash_int> <hdr_accept> <crlf>
+<req_describe_digest_wrong_user> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_wrong_user> <hdr_accept> <crlf>
+<req_describe_digest_wrong_user_plain> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_wrong_user_plain> <hdr_accept> <crlf>
+<req_describe_digest_wrong_user_int> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_wrong_user_int> <hdr_accept> <crlf>
+<req_describe_digest_wrong_password> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_wrong_password> <hdr_accept> <crlf>
+<req_describe_digest_wrong_password_plain> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_wrong_password_plain> <hdr_accept> <crlf>
+<req_describe_digest_wrong_password_int> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_wrong_password_int> <hdr_accept> <crlf>
+<req_describe_digest_wrong_user_uh> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_wrong_user_uh> <hdr_accept> <crlf>
+<req_describe_digest_wrong_user_uh_plain> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_wrong_user_uh_plain> <hdr_accept> <crlf>
+<req_describe_digest_wrong_user_uh_int> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_wrong_user_uh_int> <hdr_accept> <crlf>
+<req_describe_digest_wrong_password_uh> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_wrong_password_uh> <hdr_accept> <crlf>
+<req_describe_digest_wrong_password_uh_plain> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_wrong_password_uh_plain> <hdr_accept> <crlf>
+<req_describe_digest_wrong_password_uh_int> ::= <line_describe> <hdr_cseq> <hdr_auth_digest_wrong_password_uh_int> <hdr_accept> <crlf>
+# The Digest requests answer a challenge (RFC 7616 3.4: realm, nonce, opaque, qop and algorithm come from it), so every Digest request
+# is opened by a request nonterminal of its own after a 401 that carries a Digest challenge (<xchg_auth_challenge>); the wrong-value
+# Digest requests too, in the response form the challenge allows (no qop, auth, auth-int).  Only Basic (its credentials need no
+# challenge data) stays available in every state.
+<req_auth_any> ::= <req_describe_basic> | <req_describe_wrong_user> | <req_describe_wrong_password>
+<req_describe_digest_after_challenge> ::= <req_describe_digest>
+<req_describe_digest_auth_after_challenge> ::= <req_describe_digest_auth>
+<req_describe_digest_int_after_challenge> ::= <req_describe_digest_int>
+<req_describe_digest_userhash_after_challenge> ::= <req_describe_digest_userhash>
+<req_describe_digest_userhash_plain_after_challenge> ::= <req_describe_digest_userhash_plain>
+<req_describe_digest_userhash_int_after_challenge> ::= <req_describe_digest_userhash_int>
+<req_describe_digest_wrong_user_after_challenge> ::= <req_describe_digest_wrong_user>
+<req_describe_digest_wrong_user_plain_after_challenge> ::= <req_describe_digest_wrong_user_plain>
+<req_describe_digest_wrong_user_int_after_challenge> ::= <req_describe_digest_wrong_user_int>
+<req_describe_digest_wrong_password_after_challenge> ::= <req_describe_digest_wrong_password>
+<req_describe_digest_wrong_password_plain_after_challenge> ::= <req_describe_digest_wrong_password_plain>
+<req_describe_digest_wrong_password_int_after_challenge> ::= <req_describe_digest_wrong_password_int>
+<req_describe_digest_wrong_user_uh_after_challenge> ::= <req_describe_digest_wrong_user_uh>
+<req_describe_digest_wrong_user_uh_plain_after_challenge> ::= <req_describe_digest_wrong_user_uh_plain>
+<req_describe_digest_wrong_user_uh_int_after_challenge> ::= <req_describe_digest_wrong_user_uh_int>
+<req_describe_digest_wrong_password_uh_after_challenge> ::= <req_describe_digest_wrong_password_uh>
+<req_describe_digest_wrong_password_uh_plain_after_challenge> ::= <req_describe_digest_wrong_password_uh_plain>
+<req_describe_digest_wrong_password_uh_int_after_challenge> ::= <req_describe_digest_wrong_password_uh_int>
+# the legacy request without qop to a challenge that offers qop: qop is optional "in order to preserve backward compatibility with a
+# minimal implementation of RFC 2069, but SHOULD be used if the server indicated that qop is supported" (3.4)
+# This request is a nonterminal of its own and the exchange accepts every reply (<auth_final_keep>, <auth_final_redirect>): after a
+# challenge that names a -sess algorithm its response cannot be verified (the cnonce is part of A1 but is sent only with qop), so no
+# reply is required of the server to it.
+<req_describe_digest_legacy_after_challenge> ::= <req_describe_digest>
+# after a challenge with userhash=true the same request with the hashed user name (3.4.4: the client MUST hash it)
+<req_describe_digest_legacy_uh_after_challenge> ::= <req_describe_digest_userhash_plain>
+# Requests that break "if ... the userhash parameter value ... is set to "true", then the client MUST calculate a hash of the username
+# ... and include the userhash parameter" (3.4.4): the plain user name with the valid credentials, in the response form the
+# challenge's qop allows.  Every reply is accepted.
+<req_describe_digest_break_userhash_plain> ::= <req_describe_digest>
+<req_describe_digest_break_userhash_auth> ::= <req_describe_digest_auth>
+<req_describe_digest_break_userhash_int> ::= <req_describe_digest_int>
+# the qop breaking requests behind a challenge with userhash=true keep the hashed user name (they break the qop requirement only)
+<req_describe_digest_break_qop_auth_uh> ::= <req_describe_digest_userhash>
+<req_describe_digest_break_qop_int_uh> ::= <req_describe_digest_userhash_int>
+# Requests that break "Its value MUST be one of the alternatives the server indicated it supports in the WWW-Authenticate header
+# field" (3.4): qop=auth to a challenge without qop or with auth-int only, qop=auth-int to one with auth only.  Every reply is accepted.
+<req_describe_digest_break_qop_auth> ::= <req_describe_digest_auth>
+<req_describe_digest_break_qop_int> ::= <req_describe_digest_int>
+
+# --- Digest challenges (RFC 7616 3.3, RFC 9110 11.6.1: WWW-Authenticate is a list of challenges, the Digest one may stand anywhere) ---
+# The challenge is parsed into the classes that decide which Digest requests are valid: the qop alternatives it offers (none / auth /
+# auth-int / both) and whether it carries userhash=true (3.4.4).  A challenge without qop that names a -sess algorithm has no valid
+# answer (the cnonce MUST NOT ... without qop: 3.4.1 requires cnonce only with qop) and parses as an ordinary error reply, like a
+# challenge with an unknown algorithm or a qop list that offers neither auth nor auth-int.  Each challenge falls into one class:
+# the class of a parameter list is decided by the first qop / userhash=true parameter.
+<dgc_sep> ::= <ows> "," <ows>
+<dgc_name_other> ::= r"(?!(?:[Qq][Oo][Pp]|[Uu][Ss][Ee][Rr][Hh][Aa][Ss][Hh]|[Aa][Ll][Gg][Oo][Rr][Ii][Tt][Hh][Mm])(?![!#$%&'*+.^_`|~0-9A-Za-z:-]))[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+<dgc_k> ::= <dgc_name_other> <bws> "=" <bws> (<token> | <quoted_string>)
+<dgc_true> ::= r"[Tt][Rr][Uu][Ee]"
+<dgc_ut> ::= r"[Uu][Ss][Ee][Rr][Hh][Aa][Ss][Hh]" <bws> "=" <bws> (<dgc_true> | "\"" <dgc_true> "\"")
+<dgc_uf> ::= r"[Uu][Ss][Ee][Rr][Hh][Aa][Ss][Hh]" <bws> "=" <bws> r"(?!(?:[Tt][Rr][Uu][Ee])(?![!#$%&'*+.^_`|~0-9A-Za-z:-]))[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+<dgc_algo_md5> ::= r"[Mm][Dd]5"
+<dgc_algo_sha256> ::= r"[Ss][Hh][Aa]-256"
+<dgc_algo_sha512_256> ::= r"[Ss][Hh][Aa]-512-256"
+<dgc_algo_md5_sess> ::= r"[Mm][Dd]5-[Ss][Ee][Ss][Ss]"
+<dgc_algo_sha256_sess> ::= r"[Ss][Hh][Aa]-256-[Ss][Ee][Ss][Ss]"
+<dgc_algo_sha512_256_sess> ::= r"[Ss][Hh][Aa]-512-256-[Ss][Ee][Ss][Ss]"
+<dgc_algo_nosess> ::= <dgc_algo_md5> | <dgc_algo_sha256> | <dgc_algo_sha512_256>
+<dgc_algo_sess> ::= <dgc_algo_md5_sess> | <dgc_algo_sha256_sess> | <dgc_algo_sha512_256_sess>
+# the value is a token (3.3: "a sender MUST NOT generate the quoted string syntax" for algorithm); a receiver accepts the quoted form too
+# (MediaMTX sends algorithm="MD5": a server deviation the session must go on past, the grammar enforces no sender rule here)
+<dgc_a> ::= r"[Aa][Ll][Gg][Oo][Rr][Ii][Tt][Hh][Mm]" <bws> "=" <bws> (<dgc_algo_nosess> | <dgc_algo_sess> | "\"" <dgc_algo_nosess> "\"" | "\"" <dgc_algo_sess> "\"")
+<dgc_a_ns> ::= r"[Aa][Ll][Gg][Oo][Rr][Ii][Tt][Hh][Mm]" <bws> "=" <bws> (<dgc_algo_nosess> | "\"" <dgc_algo_nosess> "\"")
+# qop values: an unquoted single token, or a quoted list of tokens; unrecognized options are ignored (3.3)
+<dgc_qop_other> ::= r"(?!(?:[Aa][Uu][Tt][Hh]|[Aa][Uu][Tt][Hh]-[Ii][Nn][Tt])(?![!#$%&'*+.^_`|~0-9A-Za-z:-]))[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+<dgc_qop_auth_tok> ::= r"[Aa][Uu][Tt][Hh]"
+<dgc_qop_int_tok> ::= r"[Aa][Uu][Tt][Hh]-[Ii][Nn][Tt]"
+<dgc_ql_auth> ::= (<dgc_qop_other> <dgc_sep>)* <dgc_qop_auth_tok> (<dgc_sep> (<dgc_qop_other> | <dgc_qop_auth_tok>))*
+<dgc_ql_int> ::= (<dgc_qop_other> <dgc_sep>)* <dgc_qop_int_tok> (<dgc_sep> (<dgc_qop_other> | <dgc_qop_int_tok>))*
+<dgc_ql_both> ::= ((<dgc_qop_other> <dgc_sep>)* <dgc_qop_auth_tok> (<dgc_sep> (<dgc_qop_other> | <dgc_qop_auth_tok>))* <dgc_sep> <dgc_qop_int_tok>
+  | (<dgc_qop_other> <dgc_sep>)* <dgc_qop_int_tok> (<dgc_sep> (<dgc_qop_other> | <dgc_qop_int_tok>))* <dgc_sep> <dgc_qop_auth_tok>) (<dgc_sep> (<dgc_qop_other> | <dgc_qop_auth_tok> | <dgc_qop_int_tok>))*
+<dgc_q_auth> ::= r"[Qq][Oo][Pp]" <bws> "=" <bws> (<dgc_qop_auth_tok> | "\"" <ows> <dgc_ql_auth> <ows> "\"")
+<dgc_q_int> ::= r"[Qq][Oo][Pp]" <bws> "=" <bws> (<dgc_qop_int_tok> | "\"" <ows> <dgc_ql_int> <ows> "\"")
+<dgc_q_both> ::= r"[Qq][Oo][Pp]" <bws> "=" <bws> "\"" <ows> <dgc_ql_both> <ows> "\""
+# parameters other than qop and userhash=true (x), and with userhash=true (xu); the "n" forms leave out -sess algorithms
+<dgc_x> ::= <dgc_k> | <dgc_uf> | <dgc_a>
+<dgc_xu> ::= <dgc_x> | <dgc_ut>
+<dgc_xn> ::= <dgc_k> | <dgc_uf> | <dgc_a_ns>
+<dgc_xnu> ::= <dgc_xn> | <dgc_ut>
+<chal_dg_noqop> ::= "Digest" " " <dgc_xn> (<dgc_sep> <dgc_xn>)*
+<chal_dg_noqop_uh> ::= "Digest" " " (<dgc_xn> <dgc_sep>)* <dgc_ut> (<dgc_sep> <dgc_xnu>)*
+<chal_dg_auth> ::= "Digest" " " (<dgc_x> <dgc_sep>)* <dgc_q_auth> (<dgc_sep> <dgc_x>)*
+<chal_dg_int> ::= "Digest" " " (<dgc_x> <dgc_sep>)* <dgc_q_int> (<dgc_sep> <dgc_x>)*
+<chal_dg_both> ::= "Digest" " " (<dgc_x> <dgc_sep>)* <dgc_q_both> (<dgc_sep> <dgc_x>)*
+<chal_dg_auth_uh> ::= "Digest" " " ((<dgc_x> <dgc_sep>)* <dgc_ut> (<dgc_sep> <dgc_xu>)* <dgc_sep> <dgc_q_auth> (<dgc_sep> <dgc_xu>)*
+  | (<dgc_x> <dgc_sep>)* <dgc_q_auth> (<dgc_sep> <dgc_x>)* <dgc_sep> <dgc_ut> (<dgc_sep> <dgc_xu>)*)
+<chal_dg_int_uh> ::= "Digest" " " ((<dgc_x> <dgc_sep>)* <dgc_ut> (<dgc_sep> <dgc_xu>)* <dgc_sep> <dgc_q_int> (<dgc_sep> <dgc_xu>)*
+  | (<dgc_x> <dgc_sep>)* <dgc_q_int> (<dgc_sep> <dgc_x>)* <dgc_sep> <dgc_ut> (<dgc_sep> <dgc_xu>)*)
+<chal_dg_both_uh> ::= "Digest" " " ((<dgc_x> <dgc_sep>)* <dgc_ut> (<dgc_sep> <dgc_xu>)* <dgc_sep> <dgc_q_both> (<dgc_sep> <dgc_xu>)*
+  | (<dgc_x> <dgc_sep>)* <dgc_q_both> (<dgc_sep> <dgc_x>)* <dgc_sep> <dgc_ut> (<dgc_sep> <dgc_xu>)*)
+# the challenges of the list that come before the Digest one are no Digest challenges; the ones after it are any challenges
+<challenge_nd> ::= <basic_challenge> | <other_challenge>
+<dgc_before> ::= (<challenge_nd> <dgc_sep>)*
+<dgc_after> ::= (<dgc_sep> <challenge>)*
+<rh_wa_dg_noqop> ::= r"[Ww][Ww][Ww]-[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ee]" ":" <ows> <dgc_before> <chal_dg_noqop> <dgc_after> <ows> <crlf>
+<rh_wa_dg_noqop_uh> ::= r"[Ww][Ww][Ww]-[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ee]" ":" <ows> <dgc_before> <chal_dg_noqop_uh> <dgc_after> <ows> <crlf>
+<rh_wa_dg_auth> ::= r"[Ww][Ww][Ww]-[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ee]" ":" <ows> <dgc_before> <chal_dg_auth> <dgc_after> <ows> <crlf>
+<rh_wa_dg_auth_uh> ::= r"[Ww][Ww][Ww]-[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ee]" ":" <ows> <dgc_before> <chal_dg_auth_uh> <dgc_after> <ows> <crlf>
+<rh_wa_dg_int> ::= r"[Ww][Ww][Ww]-[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ee]" ":" <ows> <dgc_before> <chal_dg_int> <dgc_after> <ows> <crlf>
+<rh_wa_dg_int_uh> ::= r"[Ww][Ww][Ww]-[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ee]" ":" <ows> <dgc_before> <chal_dg_int_uh> <dgc_after> <ows> <crlf>
+<rh_wa_dg_both> ::= r"[Ww][Ww][Ww]-[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ee]" ":" <ows> <dgc_before> <chal_dg_both> <dgc_after> <ows> <crlf>
+<rh_wa_dg_both_uh> ::= r"[Ww][Ww][Ww]-[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ee]" ":" <ows> <dgc_before> <chal_dg_both_uh> <dgc_after> <ows> <crlf>
+<rh_wa_nodigest> ::= r"[Ww][Ww][Ww]-[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ee]" ":" <ows> <challenge_nd> (<dgc_sep> <challenge_nd>)* <ows> <crlf>
+<rhdr_pre> ::= <rh_cseq> | <rh_session> | <rh_transport> | <rh_content_base> | <rh_content_location> | <rh_public> | <rh_allow> | <rh_range> | <rh_rtp_info> | <rh_scale> | <rh_unsupported> | <rh_proxy_authenticate> | <rh_authentication_info> | <rh_location> | <rh_timestamp> | <rh_generic> | <rh_wa_nodigest> | <rh_ct_sdp> | <rh_ct_params> | <rh_ct_other> | <rhdr_length>
+<status_line_401> ::= <rtsp_version> " " <code_401> " " <reason> <crlf>
+# the first Digest challenge of the reply decides (the headers before it carry none)
+<reply_401_digest_noqop> ::= <data_frame>? <reply_info_star> <status_line_401> <rhdr_pre_star> <rh_wa_dg_noqop> <rhdr_any_star> <crlf>
+<reply_401_digest_noqop_uh> ::= <data_frame>? <reply_info_star> <status_line_401> <rhdr_pre_star> <rh_wa_dg_noqop_uh> <rhdr_any_star> <crlf>
+<reply_401_digest_auth> ::= <data_frame>? <reply_info_star> <status_line_401> <rhdr_pre_star> <rh_wa_dg_auth> <rhdr_any_star> <crlf>
+<reply_401_digest_auth_uh> ::= <data_frame>? <reply_info_star> <status_line_401> <rhdr_pre_star> <rh_wa_dg_auth_uh> <rhdr_any_star> <crlf>
+<reply_401_digest_int> ::= <data_frame>? <reply_info_star> <status_line_401> <rhdr_pre_star> <rh_wa_dg_int> <rhdr_any_star> <crlf>
+<reply_401_digest_int_uh> ::= <data_frame>? <reply_info_star> <status_line_401> <rhdr_pre_star> <rh_wa_dg_int_uh> <rhdr_any_star> <crlf>
+<reply_401_digest_both> ::= <data_frame>? <reply_info_star> <status_line_401> <rhdr_pre_star> <rh_wa_dg_both> <rhdr_any_star> <crlf>
+<reply_401_digest_both_uh> ::= <data_frame>? <reply_info_star> <status_line_401> <rhdr_pre_star> <rh_wa_dg_both_uh> <rhdr_any_star> <crlf>
+where forall <r> in <reply_401_digest_noqop>: cseq_echo_ok(<r>)
+where forall <r> in <reply_401_digest_noqop_uh>: cseq_echo_ok(<r>)
+where forall <r> in <reply_401_digest_auth>: cseq_echo_ok(<r>)
+where forall <r> in <reply_401_digest_auth_uh>: cseq_echo_ok(<r>)
+where forall <r> in <reply_401_digest_int>: cseq_echo_ok(<r>)
+where forall <r> in <reply_401_digest_int_uh>: cseq_echo_ok(<r>)
+where forall <r> in <reply_401_digest_both>: cseq_echo_ok(<r>)
+where forall <r> in <reply_401_digest_both_uh>: cseq_echo_ok(<r>)
+
+# The requests that follow each class of challenge: the valid credentials in the forms the offered qop allows (the hashed user name
+# only when the challenge says userhash=true), the two kinds of wrong values in such a form, the legacy request without qop where
+# qop was offered, and the request whose qop the challenge did not offer.  Between the 401 and the request the server may send
+# its own requests (<chain_gap>).
+<auth_noqop> ::= <Server:reply_401_digest_noqop> <chain_gap_star> (<Client:req_describe_digest_after_challenge> | <Client:req_describe_digest_wrong_user_plain_after_challenge> | <Client:req_describe_digest_wrong_password_plain_after_challenge> | <Client:req_describe_digest_break_qop_auth>)
+<auth_noqop_uh> ::= <Server:reply_401_digest_noqop_uh> <chain_gap_star> (<Client:req_describe_digest_userhash_plain_after_challenge> | <Client:req_describe_digest_wrong_user_uh_plain_after_challenge> | <Client:req_describe_digest_wrong_password_uh_plain_after_challenge> | <Client:req_describe_digest_break_qop_auth_uh> | <Client:req_describe_digest_break_userhash_plain>)
+<auth_auth> ::= <Server:reply_401_digest_auth> <chain_gap_star> (<Client:req_describe_digest_auth_after_challenge> | <Client:req_describe_digest_wrong_user_after_challenge> | <Client:req_describe_digest_wrong_password_after_challenge> | <Client:req_describe_digest_legacy_after_challenge> | <Client:req_describe_digest_break_qop_int>)
+<auth_auth_uh> ::= <Server:reply_401_digest_auth_uh> <chain_gap_star> (<Client:req_describe_digest_userhash_after_challenge> | <Client:req_describe_digest_wrong_user_uh_after_challenge> | <Client:req_describe_digest_wrong_password_uh_after_challenge> | <Client:req_describe_digest_legacy_uh_after_challenge> | <Client:req_describe_digest_break_qop_int_uh> | <Client:req_describe_digest_break_userhash_auth>)
+<auth_int> ::= <Server:reply_401_digest_int> <chain_gap_star> (<Client:req_describe_digest_int_after_challenge> | <Client:req_describe_digest_wrong_user_int_after_challenge> | <Client:req_describe_digest_wrong_password_int_after_challenge> | <Client:req_describe_digest_legacy_after_challenge> | <Client:req_describe_digest_break_qop_auth>)
+<auth_int_uh> ::= <Server:reply_401_digest_int_uh> <chain_gap_star> (<Client:req_describe_digest_userhash_int_after_challenge> | <Client:req_describe_digest_wrong_user_uh_int_after_challenge> | <Client:req_describe_digest_wrong_password_uh_int_after_challenge> | <Client:req_describe_digest_legacy_uh_after_challenge> | <Client:req_describe_digest_break_qop_auth_uh> | <Client:req_describe_digest_break_userhash_int>)
+<auth_both> ::= <Server:reply_401_digest_both> <chain_gap_star> (<Client:req_describe_digest_auth_after_challenge> | <Client:req_describe_digest_int_after_challenge> | <Client:req_describe_digest_wrong_user_after_challenge> | <Client:req_describe_digest_wrong_password_after_challenge> | <Client:req_describe_digest_legacy_after_challenge>)
+<auth_both_uh> ::= <Server:reply_401_digest_both_uh> <chain_gap_star> (<Client:req_describe_digest_userhash_after_challenge> | <Client:req_describe_digest_userhash_int_after_challenge> | <Client:req_describe_digest_wrong_user_uh_after_challenge> | <Client:req_describe_digest_wrong_password_uh_after_challenge> | <Client:req_describe_digest_legacy_uh_after_challenge> | <Client:req_describe_digest_break_userhash_auth> | <Client:req_describe_digest_break_userhash_int>)
+<auth_challenge_answer> ::= <auth_noqop> | <auth_noqop_uh> | <auth_auth> | <auth_auth_uh> | <auth_int> | <auth_int_uh> | <auth_both> | <auth_both_uh>
+# The exchange is the DESCRIBE, the challenge and the answer; the final reply and the state after it are in the state rules (<init_moves>,
+# <state_ready>, <state_playing>, <state_recording>: 3xx leads to Init, every other reply keeps the state, A.1), so the 401 and the
+# answer need no copy for the two outcomes and the server's own requests (<chain_gap>) may come between them without ambiguity.
+<xchg_auth_challenge> ::= <Client:req_describe_any> <auth_challenge_answer>
+<auth_final_keep> ::= <Server:reply_keep>
+<auth_final_redirect> ::= <Server:reply_redirect>
+# 10.2: the DESCRIBE response MUST contain the media initialization information (the reply to the answering request)
+where forall <r> in <auth_final_keep>: describe_ok(<r>)
+# the state follows the reply: 3xx leads to Init, every other reply keeps the state (A.1)
+<xchg_auth_keep> ::= <Client:req_auth_any> <keep_reply>
+<xchg_auth_redirect> ::= <Client:req_auth_any> <redirect_reply>
+<xs_auth> ::= <xchg_auth_keep>
+<xs_auth_redirect> ::= <xchg_auth_redirect>
+
+# a character of a quoted value (possibly empty values are repetitions of it)
+<dg_char> ::= r"[^\"\r\n]"
+
+# ===================================================================================================
+# Embedded (interleaved) binary data (10.12): "$" channel(1) length(2, network order) payload
+# ===================================================================================================
+<data_frame> ::= "$" <frame_channel> <frame_length> <frame_payload>
+<frame_channel> ::= <octet>
+<frame_length> ::= <octet> <octet>
+<frame_payload> ::= <octet>{frame_len(<frame_length>)}
+<octet> ::= r"[\x00-\xff]"
+# Frames the client sends (RTCP receiver reports while playing, RTP while recording).  The payload belongs to RTP/RTCP
+# (another protocol): TODO opaque octets here, 1..200 of them.
+<data_frame_sent> ::= "$" <frame_channel> <frame_length_sent> <frame_payload_sent>
+<frame_length_sent> ::= <octet> <octet>
+<frame_payload_sent> ::= <octet>{1,200}
+where forall <f> in <data_frame_sent>: <f>.<frame_length_sent> == frame_len_chars(<f>.<frame_payload_sent>)
+# 10.12 frames sent by the client (RTP while recording, RTCP receiver reports while playing): the server does not answer
+# a frame.  The payload is RTP/RTCP, another protocol (RFC 3550): opaque octets here.
+<xchg_client_frame> ::= <Client:data_frame_sent>
+# the connection was closed by the server (event delivered by the party class)
+<conn_closed> ::= "\x00closed\x00"
+
+
+# ===================================================================================================
+# Reply groups: what may arrive after a request.  Interleaved frames and interim 1xx replies may precede the
+# final reply (frames only where a tested server sends them: while it plays).
+# ===================================================================================================
+<keep_reply> ::= <Server:reply_keep>
+<redirect_reply> ::= <Server:reply_redirect>
+<ok_reply> ::= <Server:reply_ok>
+<error_reply> ::= <Server:reply_error>
+<refuse_455_reply> ::= <Server:reply_455>
+<any_reply> ::= (<Server:reply_ok> | <Server:reply_redirect> | <Server:reply_error>)
+
+# ===================================================================================================
+# Request unions (variants of one method share their replies)
+# ===================================================================================================
+<req_options_any> ::= <req_options> | <req_options_star> | <req_options_feature> | <req_options_star_feature> | <req_options_url>
+<req_describe_any> ::= <req_describe> | <req_describe_bare> | <req_describe_language> | <req_describe_encoding> | <req_describe_url>
+<req_get_parameter_init_any> ::= <req_get_parameter> | <req_get_parameter_body> | <req_get_parameter_accept>
+<req_get_parameter_session_any> ::= <req_get_parameter_session> | <req_get_parameter_session_body> | <req_get_parameter_session_accept> | <req_get_parameter_stream> | <req_get_parameter_stream_body>
+<req_set_parameter_init_any> ::= <req_set_parameter> | <req_set_parameter_repeat>
+<req_set_parameter_session_any> ::= <req_set_parameter_session> | <req_set_parameter_session_repeat> | <req_set_parameter_stream> | <req_set_parameter_stream_repeat>
+<req_announce_any> ::= <req_announce> | <req_announce_expires> | <req_announce_entity>
+<req_announce_session_any> ::= <req_announce> | <req_announce_expires> | <req_announce_entity> | <req_announce_session>
+<req_setup_any_init> ::= <req_setup_blind> | <req_setup_blocksize> | <req_setup_bandwidth> | <req_setup_cache> | <req_setup_if_match> | <req_setup_if_match_any> | <req_setup_if_match_etag> | <req_setup_if_match_etag_quoted> | <req_setup_if_match_etag_weak> | <req_setup_if_match_list> | <req_setup_conference> | <req_setup_conditional> | <req_setup_aggregate>
+<req_setup_any> ::= <req_setup> | <req_setup_blind> | <req_setup_blocksize> | <req_setup_bandwidth> | <req_setup_cache> | <req_setup_if_match> | <req_setup_if_match_any> | <req_setup_if_match_etag> | <req_setup_if_match_etag_quoted> | <req_setup_if_match_etag_weak> | <req_setup_if_match_list> | <req_setup_conference> | <req_setup_conditional> | <req_setup_aggregate>
+<req_play_any> ::= <req_play> | <req_play_range> | <req_play_scale> | <req_play_speed> | <req_play_scale_range> | <req_play_speed_range> | <req_play_stream> | <req_play_aggregate>
+<req_pause_any> ::= <req_pause> | <req_pause_range> | <req_pause_stream> | <req_pause_aggregate>
+<req_record_any> ::= <req_record> | <req_record_range> | <req_record_scale> | <req_record_scale_range> | <req_record_stream>
+<req_teardown_any> ::= <req_teardown> | <req_teardown_aggregate>
+# 10.7: a TEARDOWN of one stream URL leaves the session identifier valid (only the presentation URL invalidates it)
+<req_teardown_stream_any> ::= <req_teardown_stream>
+
+# ===================================================================================================
+# States (A.1): Init, Ready, Playing, Recording.  One alternative per transition.
+# Every state accepts the server's own messages between two exchanges and the closing of the connection.
+# ===================================================================================================
+<start> ::= <init_moves>
+
+<oos_init_ok_play> ::= <xchg_oos_play_ok> <state_playing>
+<oos_init_ok_pause> ::= <xchg_oos_pause_ok> <state_ready>
+<oos_init_ok_record> ::= <xchg_oos_record_ok> <state_recording>
+<oos_init_keep> ::= <xchg_oos_play_redirect> | <xchg_oos_play_err> | <xchg_oos_pause_redirect> | <xchg_oos_pause_err> | <xchg_oos_record_redirect> | <xchg_oos_record_err>
+
+<init_moves> ::= (
+  <xs_keep_init> <state_init> | <xs_redirect_init> <state_init>
+  | <xchg_setup_init_ok> <state_ready> | <xchg_setup_init_redirect> <state_init> | <xchg_setup_init_error> <state_init>
+  | <xchg_setup_stale_ok> <state_ready>
+  | <xchg_teardown_ok> <state_init> | <xchg_teardown_redirect> <state_init> | <xchg_teardown_error> <state_init>
+  | <describe_then_setup> | <announce_then_setup>
+  | <xchg_nc_options_keep> <state_init> | <xchg_nc_options_redirect> <state_init>
+  | <xchg_auth_challenge> (<auth_final_keep> | <auth_final_redirect>) <state_init>
+  | <oos_init_ok_play> | <oos_init_ok_pause> | <oos_init_ok_record> | <oos_init_keep> <state_init>
+)
+# Dependent exchanges (opened by requests of their own): the SETUP of a described stream follows a DESCRIBE answered 2xx (its
+# URL is the control URL of the SDP, C.1.1), the SETUP for recording follows an accepted ANNOUNCE (10.11).  The server's own
+# messages are accepted between the two exchanges (<chain_gap>), like in every state.
+<chain_gap> ::= <server_push> | <xchg_srv_redirect_now>
+<describe_then_setup> ::= <xchg_describe_ok> <chain_gap_star> (
+    <xchg_setup_after_describe_ok> (<state_ready> | <play_after_setup>) | <xchg_setup_after_describe_redirect> <state_init> | <xchg_setup_after_describe_error> <state_init>)
+<announce_then_setup> ::= <xchg_announce_ok> <chain_gap_star> (
+    <xchg_setup_record_ok> (<state_ready> | <record_after_setup>) | <xchg_setup_record_redirect> <state_init> | <xchg_setup_record_error> <state_init>)
+# the PLAY of the stream just set up (10.5: PLAY follows the SETUP) and the RECORD of the recorded stream (10.11), as requests of their own
+<play_after_setup> ::= <xchg_play_after_setup_ok> <state_playing> | <xchg_play_after_setup_redirect> <state_init> | <xchg_play_after_setup_error> <state_ready>
+<record_after_setup> ::= <xchg_record_after_setup_ok> <state_recording> | <xchg_record_after_setup_redirect> <state_init> | <xchg_record_after_setup_error> <state_ready>
+<req_play_after_setup> ::= <req_play_any>
+<req_record_after_setup> ::= <req_record_any>
+<xchg_play_after_setup_ok> ::= <Client:req_play_after_setup> <ok_reply>
+<xchg_play_after_setup_redirect> ::= <Client:req_play_after_setup> <redirect_reply>
+<xchg_play_after_setup_error> ::= <Client:req_play_after_setup> <error_reply>
+<xchg_record_after_setup_ok> ::= <Client:req_record_after_setup> <ok_reply>
+<xchg_record_after_setup_redirect> ::= <Client:req_record_after_setup> <redirect_reply>
+<xchg_record_after_setup_error> ::= <Client:req_record_after_setup> <error_reply>
+<xchg_describe_ok> ::= <Client:req_describe_any> <ok_reply>
+<req_setup_after_describe> ::= <req_setup>
+<xchg_setup_after_describe_ok> ::= <Client:req_setup_after_describe> <ok_reply>
+<xchg_setup_after_describe_redirect> ::= <Client:req_setup_after_describe> <redirect_reply>
+<xchg_setup_after_describe_error> ::= <Client:req_setup_after_describe> <error_reply>
+<xchg_setup_init_ok> ::= <Client:req_setup_any_init> <ok_reply>
+<xchg_setup_init_redirect> ::= <Client:req_setup_any_init> <redirect_reply>
+<xchg_setup_init_error> ::= <Client:req_setup_any_init> <error_reply>
+# Messages of the server on its own initiative and the closing of the connection come between two exchanges, never
+# before the first one (no tested server sends anything unprompted).
+<state_init> ::= <init_moves> | <server_push> <state_init> | <xchg_srv_redirect_now> <state_init> | <Server:conn_closed> | ""
+
+# RFC 2326 A.1 Client State Machine, Ready
+<state_ready> ::= (
+  <xs_keep_session> <state_ready> | <xs_redirect_session> <state_init>
+  | <xchg_play_ok> <state_playing> | <xchg_play_redirect> <state_init> | <xchg_play_error> <state_ready>
+  | <xchg_record_ok> <state_recording> | <xchg_record_redirect> <state_init> | <xchg_record_error> <state_ready>
+  | <xchg_setup_ok> <state_ready> | <xchg_setup_redirect> <state_init> | <xchg_setup_error> <state_ready>
+  | <xchg_setup_session_ok> <state_ready> | <xchg_setup_session_redirect> <state_init> | <xchg_setup_session_error> <state_ready>
+  | <xchg_setup_record_ok> <state_ready> | <xchg_setup_record_redirect> <state_init> | <xchg_setup_record_error> <state_ready>
+  | <xchg_teardown_ok> <state_init> | <xchg_teardown_redirect> <state_init> | <xchg_teardown_error> <state_ready>
+  | <xchg_oos_ready_pause_ok> <state_ready> | <xchg_oos_ready_pause_redirect> <state_init> | <xchg_oos_ready_pause_err> <state_ready>
+  | <xchg_play_queued_ready>
+  | <xchg_nc_options_keep> <state_ready> | <xchg_nc_options_redirect> <state_init>
+  | <xs_violation> <state_ready> | <xs_violation_redirect> <state_init> | <xs_violation_closed>
+  | <xchg_range_bytes_ok> <state_playing> | <xchg_setup_before_play_ok> <state_playing> | <xchg_speed_zero_ok> <state_playing>
+  | <xs_stale_ready> <state_ready> | <xchg_teardown_stale_ok> <state_init> | <xchg_play_stale_ok> <state_playing>
+  | <xchg_set_parameter_no_length>
+  | <xchg_auth_challenge> (<auth_final_keep> <state_ready> | <auth_final_redirect> <state_init>)
+  | <server_push> <state_ready> | <xchg_srv_redirect_now> <state_init>
+  | <Server:conn_closed>
+  | ""
+)
+
+# RFC 2326 A.1 Client State Machine, Playing
+<state_playing> ::= (
+  <xs_keep_session> <state_playing> | <xs_redirect_session> <state_init>
+  | <xchg_pause_ok> <state_ready> | <xchg_pause_redirect> <state_init> | <xchg_pause_error> <state_playing>
+  | <xchg_play_ok> <state_playing> | <xchg_play_redirect> <state_init> | <xchg_play_error> <state_playing>
+  | <xchg_setup_ok> <state_ready> | <xchg_setup_redirect> <state_init> | <xchg_setup_error> <state_playing>
+  | <xs_stale_playing> <state_playing> | <xchg_teardown_stale_ok> <state_init> | <xchg_pause_stale_ok> <state_ready>
+  | <xchg_setup_session_ok> <state_playing> | <xchg_setup_session_redirect> <state_init> | <xchg_setup_session_error> <state_playing>
+  | <xchg_teardown_ok> <state_init> | <xchg_teardown_redirect> <state_init> | <xchg_teardown_error> <state_playing>
+  | <xchg_oos_playing_record_ok> <state_recording> | <xchg_oos_playing_record_redirect> <state_init> | <xchg_oos_playing_record_err> <state_playing>
+  | <xchg_play_queued_playing>
+  | <xchg_nc_options_keep> <state_playing> | <xchg_nc_options_redirect> <state_init>
+  | <xchg_client_frame> <state_playing>
+  | <xchg_auth_challenge> (<auth_final_keep> <state_playing> | <auth_final_redirect> <state_init>)
+  | <server_push> <state_playing> | <xchg_srv_redirect_now> <state_init>
+  | <Server:conn_closed>
+  | ""
+)
+
+# RFC 2326 A.1 Client State Machine, Recording
+<state_recording> ::= (
+  <xs_keep_session> <state_recording> | <xs_redirect_session> <state_init>
+  | <xchg_pause_ok> <state_ready> | <xchg_pause_redirect> <state_init> | <xchg_pause_error> <state_recording>
+  | <xchg_record_ok> <state_recording> | <xchg_record_redirect> <state_init> | <xchg_record_error> <state_recording>
+  | <xchg_setup_ok> <state_ready> | <xchg_setup_redirect> <state_init> | <xchg_setup_error> <state_recording>
+  | <xs_stale_recording> <state_recording> | <xchg_teardown_stale_ok> <state_init> | <xchg_pause_stale_ok> <state_ready> | <xchg_play_stale_ok> <state_playing>
+  | <xchg_setup_session_ok> <state_recording> | <xchg_setup_session_redirect> <state_init> | <xchg_setup_session_error> <state_recording>
+  | <xchg_setup_record_session_ok> <state_recording> | <xchg_setup_record_session_redirect> <state_init> | <xchg_setup_record_session_error> <state_recording>
+  | <xchg_teardown_ok> <state_init> | <xchg_teardown_redirect> <state_init> | <xchg_teardown_error> <state_recording>
+  | <xchg_oos_recording_play_ok> <state_playing> | <xchg_oos_recording_play_redirect> <state_init> | <xchg_oos_recording_play_err> <state_recording>
+  | <xchg_nc_options_keep> <state_recording> | <xchg_nc_options_redirect> <state_init>
+  | <xchg_client_frame> <state_recording>
+  | <xchg_auth_challenge> (<auth_final_keep> <state_recording> | <auth_final_redirect> <state_init>)
+  | <server_push> <state_recording> | <xchg_srv_redirect_now> <state_init>
+  | <Server:conn_closed>
+  | ""
+)
+
+# --- exchanges that leave the state unchanged on 2xx/4xx/5xx and return to Init on 3xx -------------------
+<xs_keep_init> ::= <xchg_options_keep> | <xchg_options_require> | <xchg_describe_keep> | <xchg_describe_cond> | <xchg_get_parameter_init_keep> | <xchg_set_parameter_init_keep> | <xchg_announce_keep> | <xchg_extension> | <xchg_options_pipelined> | <xs_auth> | <xchg_teardown_stale_keep> | <xchg_get_parameter_stale> | <xchg_setup_stale>
+<xs_keep_session> ::= <xchg_options_keep> | <xchg_options_require> | <xchg_describe_keep> | <xchg_describe_cond> | <xchg_get_parameter_session_keep> | <xchg_set_parameter_session_keep> | <xchg_announce_session_keep> | <xchg_extension> | <xchg_options_pipelined> | <xs_auth> | <xchg_get_parameter_stale> | <xchg_teardown_stream_keep>
+# stale-session requests: a 2xx reply moves the state (A.1), so the exchanges differ per state
+<xs_stale_ready> ::= <xchg_teardown_stale> | <xchg_play_stale> | <xchg_pause_stale_keep> | <xchg_setup_stale_keep>
+<xs_stale_playing> ::= <xchg_teardown_stale> | <xchg_pause_stale> | <xchg_play_stale_keep> | <xchg_setup_stale_keep>
+<xs_stale_recording> ::= <xchg_teardown_stale> | <xchg_pause_stale> | <xchg_play_stale> | <xchg_setup_stale_keep>
+<xs_redirect_init> ::= <xchg_options_require_redirect> | <xchg_options_redirect> | <xchg_describe_redirect> | <xchg_describe_cond_redirect> | <xchg_get_parameter_init_redirect> | <xchg_set_parameter_init_redirect> | <xchg_announce_redirect> | <xchg_extension_redirect> | <xchg_options_pipelined_redirect> | <xs_auth_redirect> | <xchg_teardown_stale_redirect> | <xchg_get_parameter_stale_redirect> | <xchg_setup_stale_redirect>
+<xs_redirect_session> ::= <xchg_options_require_redirect> | <xchg_teardown_stream_redirect> | <xchg_options_redirect> | <xchg_describe_redirect> | <xchg_describe_cond_redirect> | <xchg_get_parameter_session_redirect> | <xchg_set_parameter_session_redirect> | <xchg_announce_session_redirect> | <xchg_extension_redirect> | <xchg_options_pipelined_redirect> | <xs_auth_redirect> | <xchg_teardown_stale_redirect> | <xchg_get_parameter_stale_redirect> | <xchg_play_stale_redirect> | <xchg_pause_stale_redirect> | <xchg_setup_stale_redirect>
+
+<xchg_options_keep> ::= <Client:req_options_any> <keep_reply>
+<xchg_options_require> ::= <Client:req_options_require> <keep_reply>
+<xchg_options_require_redirect> ::= <Client:req_options_require> <redirect_reply>
+<xchg_teardown_stream_keep> ::= <Client:req_teardown_stream_any> <keep_reply>
+<xchg_teardown_stream_redirect> ::= <Client:req_teardown_stream_any> <redirect_reply>
+<xchg_describe_keep> ::= <Client:req_describe_any> <keep_reply>
+<xchg_describe_cond> ::= <Client:req_describe_conditional> <keep_reply>
+<xchg_get_parameter_init_keep> ::= <Client:req_get_parameter_init_any> <keep_reply>
+<xchg_get_parameter_session_keep> ::= <Client:req_get_parameter_session_any> <keep_reply>
+<xchg_set_parameter_init_keep> ::= <Client:req_set_parameter_init_any> <keep_reply>
+<xchg_set_parameter_session_keep> ::= <Client:req_set_parameter_session_any> <keep_reply>
+<xchg_announce_keep> ::= <Client:req_announce_any> <keep_reply>
+# the recording flow of 10.11: the SETUP of the announced stream follows an accepted ANNOUNCE
+<xchg_announce_ok> ::= <Client:req_announce_any> <ok_reply>
+<xchg_announce_session_keep> ::= <Client:req_announce_session_any> <keep_reply>
+# 10: a server that does not support a method MUST answer 501 - checked once an earlier Public header showed the lack
+<xchg_extension> ::= <Client:req_extension> <keep_reply>
+<xchg_extension_redirect> ::= <Client:req_extension> <redirect_reply>
+
+<xchg_options_redirect> ::= <Client:req_options_any> <redirect_reply>
+<xchg_describe_redirect> ::= <Client:req_describe_any> <redirect_reply>
+<xchg_describe_cond_redirect> ::= <Client:req_describe_conditional> <redirect_reply>
+<xchg_get_parameter_init_redirect> ::= <Client:req_get_parameter_init_any> <redirect_reply>
+<xchg_get_parameter_session_redirect> ::= <Client:req_get_parameter_session_any> <redirect_reply>
+<xchg_set_parameter_init_redirect> ::= <Client:req_set_parameter_init_any> <redirect_reply>
+<xchg_set_parameter_session_redirect> ::= <Client:req_set_parameter_session_any> <redirect_reply>
+<xchg_announce_redirect> ::= <Client:req_announce_any> <redirect_reply>
+<xchg_announce_session_redirect> ::= <Client:req_announce_session_any> <redirect_reply>
+
+# --- SETUP / PLAY / PAUSE / RECORD / TEARDOWN --------------------------------------------------------
+<xchg_setup_ok> ::= <Client:req_setup_any> <ok_reply>
+<xchg_setup_redirect> ::= <Client:req_setup_any> <redirect_reply>
+<xchg_setup_error> ::= <Client:req_setup_any> <error_reply>
+# SETUP for recording (mode record, 12.39): the stream URL comes from the announced SDP
+<xchg_setup_record_ok> ::= <Client:req_setup_record> <ok_reply>
+<xchg_setup_record_redirect> ::= <Client:req_setup_record> <redirect_reply>
+<xchg_setup_record_error> ::= <Client:req_setup_record> <error_reply>
+# the same SETUP inside a session (changed transport of a stream that is being recorded, 10.4)
+<xchg_setup_record_session_ok> ::= <Client:req_setup_record_session> <ok_reply>
+<xchg_setup_record_session_redirect> ::= <Client:req_setup_record_session> <redirect_reply>
+<xchg_setup_record_session_error> ::= <Client:req_setup_record_session> <error_reply>
+<xchg_setup_session_ok> ::= <Client:req_setup_session> <ok_reply>
+<xchg_setup_session_redirect> ::= <Client:req_setup_session> <redirect_reply>
+<xchg_setup_session_error> ::= <Client:req_setup_session> <error_reply>
+
+<xchg_play_ok> ::= <Client:req_play_any> <ok_reply>
+<xchg_play_redirect> ::= <Client:req_play_any> <redirect_reply>
+<xchg_play_error> ::= <Client:req_play_any> <error_reply>
+<xchg_pause_ok> ::= <Client:req_pause_any> <ok_reply>
+<xchg_pause_redirect> ::= <Client:req_pause_any> <redirect_reply>
+<xchg_pause_error> ::= <Client:req_pause_any> <error_reply>
+<xchg_record_ok> ::= <Client:req_record_any> <ok_reply>
+<xchg_record_redirect> ::= <Client:req_record_any> <redirect_reply>
+<xchg_record_error> ::= <Client:req_record_any> <error_reply>
+<xchg_teardown_ok> ::= <Client:req_teardown_any> <ok_reply>
+<xchg_teardown_redirect> ::= <Client:req_teardown_any> <redirect_reply>
+<xchg_teardown_error> ::= <Client:req_teardown_any> <error_reply>
+
+# PLAY requests may be pipelined; the server queues them and answers in order (10.5, 9.1)
+# 10.5: a queued PLAY "is delayed until the first has been completed": the reply to the second PLAY may stay away while the
+# first range (npt=10-15, five seconds) plays.  A timer, started before the requests, bounds that wait; its expiry ends the
+# session (the spec defines nothing after it).  The two replies are any mix of success, redirect and error; the state
+# follows them (A.1: a 3xx leads to Init, a success to Playing, only errors leave the state).
+<xchg_play_queued_ready> ::= <TimerControl:queue_start> <Client:req_play_pair> (
+    <Server:reply_ok> (
+        <Server:reply_ok_second> <Server:data_frame>? <TimerControl:queue_cancel> <state_playing>
+      | <Server:reply_error_second> <Server:data_frame>? <TimerControl:queue_cancel> <state_playing>
+      | <Server:reply_redirect_second> <TimerControl:queue_cancel> <state_init>
+      | (<Server:reply_ok_second> | <Server:reply_error_second> | <Server:reply_redirect_second>) <Server:conn_closed>
+      | <queued_pause_tail>
+      | <Server:conn_closed>
+      | <TimerEvent:queue_expired>)
+  | <Server:reply_error> (
+        <Server:reply_ok_second> <Server:data_frame>? <TimerControl:queue_cancel> <state_playing>
+      | <Server:reply_redirect_second> <TimerControl:queue_cancel> <state_init>
+      | <Server:reply_error_second> <TimerControl:queue_cancel> <state_ready>
+      | (<Server:reply_ok_second> | <Server:reply_error_second> | <Server:reply_redirect_second>) <Server:conn_closed>
+      | <Server:conn_closed>
+      | <TimerEvent:queue_expired>)
+  | <Server:reply_redirect> (<Server:reply_ok_second> | <Server:reply_error_second> | <Server:reply_redirect_second>)? <TimerControl:queue_cancel> <state_init>
+)
+<xchg_play_queued_playing> ::= <TimerControl:queue_start> <Client:req_play_pair> (
+    <Server:reply_ok> (
+        <Server:reply_ok_second> <Server:data_frame>? <TimerControl:queue_cancel> <state_playing>
+      | <Server:reply_error_second> <Server:data_frame>? <TimerControl:queue_cancel> <state_playing>
+      | <Server:reply_redirect_second> <TimerControl:queue_cancel> <state_init>
+      | (<Server:reply_ok_second> | <Server:reply_error_second> | <Server:reply_redirect_second>) <Server:conn_closed>
+      | <queued_pause_tail>
+      | <Server:conn_closed>
+      | <TimerEvent:queue_expired>)
+  | <Server:reply_error> (
+        <Server:reply_ok_second> <Server:data_frame>? <TimerControl:queue_cancel> <state_playing>
+      | <Server:reply_redirect_second> <TimerControl:queue_cancel> <state_init>
+      | <Server:reply_error_second> <Server:data_frame>? <TimerControl:queue_cancel> <state_playing>
+      | (<Server:reply_ok_second> | <Server:reply_error_second> | <Server:reply_redirect_second>) <Server:conn_closed>
+      | <Server:conn_closed>
+      | <TimerEvent:queue_expired>)
+  | <Server:reply_redirect> (<Server:reply_ok_second> | <Server:reply_error_second> | <Server:reply_redirect_second>)? <TimerControl:queue_cancel> <state_init>
+)
+# 10.6: a PAUSE discards the PLAY requests that are still queued.  The PAUSE follows the reply to the first PLAY; the
+# replies to the queued PLAY and to the PAUSE come in the order of the requests (9.1); the queued PLAY may stay
+# unanswered (the timer bounds the wait).  A 3xx anywhere leads to Init, a PAUSE success to Ready, a PAUSE error leaves Playing.
+<queued_pause_tail> ::= <Client:req_pause_after_play> (
+    <Server:reply_keep_second> (
+        <Server:reply_ok_third> <TimerControl:queue_cancel> <state_ready>
+      | <Server:reply_error_third> <TimerControl:queue_cancel> <state_playing>
+      | <Server:reply_redirect_third> <TimerControl:queue_cancel> <state_init>)
+  | <Server:reply_redirect_second> (<Server:reply_ok_third> | <Server:reply_error_third> | <Server:reply_redirect_third>) <TimerControl:queue_cancel> <state_init>
+  | <Server:conn_closed>
+  | <TimerEvent:queue_expired>)
+# 10.6: the pause point applies the first time the server meets it in any pending PLAY (here npt=10-15 and npt=20-25): inside
+# the first range, between the ranges (457 Invalid Range), inside the second range (the queued PLAY is discarded) or beyond both
+<req_pause_after_play> ::= <line_pause> <hdr_cseq> <hdr_session_req> <pause_pending>? <crlf>
+<pause_pending> ::= "Range: npt=" <pp_point> "-" <crlf>
+<pp_point> ::= <pp_in_first> | <pp_between> | <pp_in_second> | <pp_beyond>
+<pp_in_first> ::= r"1[0-4](\.[0-9])?"
+<pp_between> ::= r"1[6-9](\.[0-9])?"
+<pp_in_second> ::= r"2[0-4](\.[0-9])?"
+<pp_beyond> ::= r"(2[6-9]|[3-9][0-9])(\.[0-9])?"
+<reply_ok_third> ::= <reply_ok>
+<reply_error_third> ::= <reply_error>
+<reply_redirect_third> ::= <reply_redirect>
+<queue_start> ::= <timer_start>
+<queue_cancel> ::= <timer_cancel>
+<queue_expired> ::= <timer_expired>
+where all(str(<t>..<timer_timeout>) == '6' for <t> in *<queue_start>)
+where all(str(<t>..<timer_id>) == '1' for <t> in *<queue_start>)
+where all(str(<c>..<timer_id>) == '1' for <c> in *<queue_cancel>)
+where all(str(<e>..<timer_id>) == '1' for <e> in *<queue_expired>)
+<reply_error_second> ::= <reply_error>
+<reply_redirect_second> ::= <reply_redirect>
+<req_play_pair> ::= <req_play_first> <req_play_second>
+<req_play_first> ::= <line_play> <hdr_cseq> <hdr_session_req> "Range: npt=10-15" <crlf> <crlf>
+<req_play_second> ::= <line_play> <hdr_cseq> <hdr_session_req> "Range: npt=20-25" <crlf> <crlf>
+<reply_ok_second> ::= <reply_ok>
+
+# pipelined OPTIONS: responses in the order of the requests (9.1)
+<xchg_options_pipelined> ::= <Client:req_options_pair> <Server:reply_keep> <Server:reply_keep_second>
+<xchg_options_pipelined_redirect> ::= <Client:req_options_pair> (<Server:reply_redirect> (<Server:reply_keep_second> | <Server:reply_redirect_second>) | <Server:reply_keep> <Server:reply_redirect_second>)
+<req_options_pair> ::= <req_options> <req_options_second>
+<req_options_second> ::= <line_options> <hdr_cseq> <crlf>
+<reply_keep_second> ::= <reply_keep>
+
+# ===================================================================================================
+# Requests that break a mandatory requirement on requests (each answered by any reply; the state follows the reply)
+# ===================================================================================================
+# A.1: "Messages not listed for each state MUST NOT be issued by the client in that state"
+<req_play_bare> ::= <line_play> <hdr_cseq> <crlf>
+<req_pause_bare> ::= <line_pause> <hdr_cseq> <crlf>
+<req_record_bare> ::= <line_record> <hdr_cseq> <crlf>
+<xchg_oos_play_ok> ::= <Client:req_play_bare> <ok_reply>
+<xchg_oos_play_redirect> ::= <Client:req_play_bare> <redirect_reply>
+<xchg_oos_play_err> ::= <Client:req_play_bare> <error_reply>
+<xchg_oos_pause_ok> ::= <Client:req_pause_bare> <ok_reply>
+<xchg_oos_pause_redirect> ::= <Client:req_pause_bare> <redirect_reply>
+<xchg_oos_pause_err> ::= <Client:req_pause_bare> <error_reply>
+<xchg_oos_record_ok> ::= <Client:req_record_bare> <ok_reply>
+<xchg_oos_record_redirect> ::= <Client:req_record_bare> <redirect_reply>
+<xchg_oos_record_err> ::= <Client:req_record_bare> <error_reply>
+<xchg_oos_ready_pause_ok> ::= <Client:req_pause> <ok_reply>
+<xchg_oos_ready_pause_redirect> ::= <Client:req_pause> <redirect_reply>
+<xchg_oos_ready_pause_err> ::= <Client:req_pause> <error_reply>
+<xchg_oos_playing_record_ok> ::= <Client:req_record> <ok_reply>
+<xchg_oos_playing_record_redirect> ::= <Client:req_record> <redirect_reply>
+<xchg_oos_playing_record_err> ::= <Client:req_record> <error_reply>
+<xchg_oos_recording_play_ok> ::= <Client:req_play> <ok_reply>
+<xchg_oos_recording_play_redirect> ::= <Client:req_play> <redirect_reply>
+<xchg_oos_recording_play_err> ::= <Client:req_play> <error_reply>
+
+# The spec makes no reaction mandatory for these requests: every reply is accepted, a 3xx leads to Init (A.1) and so
+# does nothing else; a server may also close the connection (nothing defines an answer to a malformed request).
+<xs_violation> ::= <xchg_no_cseq> | <xchg_retransmit> | <xchg_blocksize_zero> | <xchg_expires_invalid> | <xchg_set_parameter_transport> | <xchg_get_parameter_no_session> | <xchg_range_bytes_err> | <xchg_setup_before_play> | <xchg_announce_no_time> | <xchg_announce_no_conn> | <xchg_announce_no_control> | <xchg_speed_zero>
+<xs_violation_redirect> ::= <xchg_no_cseq_redirect> | <xchg_retransmit_redirect> | <xchg_blocksize_zero_redirect> | <xchg_expires_invalid_redirect> | <xchg_set_parameter_transport_redirect> | <xchg_get_parameter_no_session_redirect> | <xchg_range_bytes_redirect> | <xchg_setup_before_play_redirect> | <xchg_announce_no_time_redirect> | <xchg_announce_no_conn_redirect> | <xchg_announce_no_control_redirect> | <xchg_speed_zero_redirect>
+<xs_violation_closed> ::= <xchg_no_cseq_closed> | <xchg_retransmit_closed> | <xchg_retransmit_closed_after_reply> | <xchg_blocksize_zero_closed> | <xchg_expires_invalid_closed> | <xchg_set_parameter_transport_closed> | <xchg_get_parameter_no_session_closed> | <xchg_range_bytes_closed> | <xchg_setup_before_play_closed> | <xchg_setup_before_play_closed_after_reply> | <xchg_announce_no_time_closed> | <xchg_announce_no_conn_closed> | <xchg_announce_no_control_closed> | <xchg_speed_zero_closed>
+# 12.37: once the client has a session identifier it MUST return it for every request related to the session
+<req_get_parameter_no_session> ::= <line_get_parameter> <hdr_cseq> <crlf>
+<xchg_get_parameter_no_session> ::= <Client:req_get_parameter_no_session> <ok_or_error_reply>
+<xchg_get_parameter_no_session_redirect> ::= <Client:req_get_parameter_no_session> <redirect_reply>
+<xchg_get_parameter_no_session_closed> ::= <Client:req_get_parameter_no_session> <Server:conn_closed>
+<ok_or_error_reply> ::= <keep_reply>
+# 12.17: CSeq MUST be present in all requests
+<req_options_no_cseq> ::= <line_options> <crlf>
+<xchg_no_cseq> ::= <Client:req_options_no_cseq> <keep_reply>
+<xchg_no_cseq_redirect> ::= <Client:req_options_no_cseq> <redirect_reply>
+<xchg_no_cseq_closed> ::= <Client:req_options_no_cseq> <Server:conn_closed>
+# 9.2: requests MUST NOT be retransmitted over a reliable transport (the repeat keeps its CSeq, 12.17); sent as one message
+<req_options_dup> ::= <line_options> <hdr_cseq> <crlf> <line_options> <hdr_cseq_repeat> <crlf>
+<hdr_cseq_repeat> ::= "CSeq: " <cseq_repeat> <crlf>
+<cseq_repeat> ::= r"[0-9]{1,9}"
+where forall <r> in <hdr_cseq_repeat>: <r>.<cseq_repeat> == last_cseq_before(<r>)
+<xchg_retransmit> ::= <Client:req_options_dup> <Server:reply_keep> <Server:reply_keep_second>
+<xchg_retransmit_redirect> ::= <Client:req_options_dup> (<Server:reply_redirect> (<Server:reply_keep_second> | <Server:reply_redirect_second>) | <Server:reply_keep> <Server:reply_redirect_second>)
+<xchg_retransmit_closed> ::= <Client:req_options_dup> <Server:conn_closed>
+<xchg_retransmit_closed_after_reply> ::= <Client:req_options_dup> (<Server:reply_keep> | <Server:reply_redirect>) <Server:conn_closed>
+# 12.29: byte ranges MUST NOT be used
+<req_play_byte_range> ::= <line_play> <hdr_cseq> <hdr_session_req_or_none> "Range: bytes=" <digits> "-" <digits> <crlf> <crlf>
+<hdr_session_req_or_none> ::= <hdr_session_req>
+<xchg_range_bytes_ok> ::= <Client:req_play_byte_range> <ok_reply>
+<xchg_range_bytes_err> ::= <Client:req_play_byte_range> <error_reply>
+<xchg_range_bytes_redirect> ::= <Client:req_play_byte_range> <redirect_reply>
+<xchg_range_bytes_closed> ::= <Client:req_play_byte_range> <Server:conn_closed>
+# 12.7: the block size MUST be a positive decimal number
+<req_setup_blocksize_zero> ::= <line_setup> <hdr_cseq> "Transport: " <ts_udp> <crlf> "Blocksize: " <blocksize_bad> <crlf> <crlf>
+<blocksize_bad> ::= "0" | "-" <digits> | r"[0-9]+\.[0-9]+"
+<xchg_blocksize_zero> ::= <Client:req_setup_blocksize_zero> <keep_reply>
+<xchg_blocksize_zero_redirect> ::= <Client:req_setup_blocksize_zero> <redirect_reply>
+<xchg_blocksize_zero_closed> ::= <Client:req_setup_blocksize_zero> <Server:conn_closed>
+# 10.5: a PLAY MUST NOT be issued while a SETUP is unacknowledged: the SETUP and the PLAY are sent as one message
+<req_setup_before_play> ::= <line_setup> <hdr_cseq> "Transport: " <transport_offer> <crlf> <crlf> <line_play> <hdr_cseq> <hdr_session_req> <crlf>
+<xchg_setup_before_play> ::= <Client:req_setup_before_play> <keep_reply> <Server:reply_error_second>
+<xchg_setup_before_play_ok> ::= <Client:req_setup_before_play> <keep_reply> <Server:reply_ok_second>
+<xchg_setup_before_play_redirect> ::= <Client:req_setup_before_play> (<Server:reply_redirect> (<Server:reply_keep_second> | <Server:reply_redirect_second>) | <Server:reply_keep> <Server:reply_redirect_second>)
+<xchg_setup_before_play_closed> ::= <Client:req_setup_before_play> <Server:conn_closed>
+# the server answers the SETUP and closes the connection instead of answering the PLAY
+<xchg_setup_before_play_closed_after_reply> ::= <Client:req_setup_before_play> (<Server:reply_keep> | <Server:reply_redirect>) <Server:conn_closed>
+# 12.35: a speed of zero is invalid
+<req_speed_zero> ::= <line_play> <hdr_cseq> <hdr_session_req> "Speed: " <speed_zero> <crlf> <crlf>
+<speed_zero> ::= "0" | "0.0" | "0.00"
+<xchg_speed_zero> ::= <Client:req_speed_zero> <error_reply>
+<xchg_speed_zero_ok> ::= <Client:req_speed_zero> <ok_reply>
+<xchg_speed_zero_redirect> ::= <Client:req_speed_zero> <redirect_reply>
+<xchg_speed_zero_closed> ::= <Client:req_speed_zero> <Server:conn_closed>
+# 12.14: Content-Length MUST be included in all messages that carry content
+<req_set_parameter_no_length> ::= <line_set_parameter> <hdr_cseq> <hdr_content_type_params> <crlf> <params_body_sent>
+# the body without Content-Length is read by the server as a further (malformed) request, which the server may answer
+# once more; the connection is out of step after it, so the session ends here
+<xchg_set_parameter_no_length> ::= <Client:req_set_parameter_no_length> <any_reply>
+# 12.19: Expires MUST be in RFC 1123 date format
+<req_announce_expires_invalid> ::= <line_announce> <hdr_cseq> <hdr_content_type_sdp> "Expires: " <expires_bad> <crlf> <hdr_content_length> <crlf> <sdp_sent>
+<expires_bad> ::= "0" | r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+where forall <m> in <req_announce_expires_invalid>: <m>..<content_length_sent> == str(len(bytes(<m>.<sdp_sent>)))
+<xchg_expires_invalid> ::= <Client:req_announce_expires_invalid> <keep_reply>
+<xchg_expires_invalid_redirect> ::= <Client:req_announce_expires_invalid> <redirect_reply>
+<xchg_expires_invalid_closed> ::= <Client:req_announce_expires_invalid> <Server:conn_closed>
+# C.1.6: the SDP t= field MUST carry suitable start and stop times; 8866 5.7: a connection field MUST be present at the session
+# level or in every media description; C.2/C.3: with several media sections each MUST have its own a=control
+<req_announce_no_time> ::= <line_announce> <hdr_cseq> <hdr_content_type_sdp> <hdr_content_length> <crlf> <sdp_no_time>
+<req_announce_no_conn> ::= <line_announce> <hdr_cseq> <hdr_content_type_sdp> <hdr_content_length> <crlf> <sdp_no_conn>
+<req_announce_no_control> ::= <line_announce> <hdr_cseq> <hdr_content_type_sdp> <hdr_content_length> <crlf> <sdp_no_control>
+where forall <m> in <req_announce_no_time>: <m>..<content_length_sent> == str(len(bytes(<m>.<sdp_no_time>)))
+where forall <m> in <req_announce_no_conn>: <m>..<content_length_sent> == str(len(bytes(<m>.<sdp_no_conn>)))
+where forall <m> in <req_announce_no_control>: <m>..<content_length_sent> == str(len(bytes(<m>.<sdp_no_control>)))
+<xchg_announce_no_time> ::= <Client:req_announce_no_time> <keep_reply>
+<xchg_announce_no_time_redirect> ::= <Client:req_announce_no_time> <redirect_reply>
+<xchg_announce_no_time_closed> ::= <Client:req_announce_no_time> <Server:conn_closed>
+<xchg_announce_no_conn> ::= <Client:req_announce_no_conn> <keep_reply>
+<xchg_announce_no_conn_redirect> ::= <Client:req_announce_no_conn> <redirect_reply>
+<xchg_announce_no_conn_closed> ::= <Client:req_announce_no_conn> <Server:conn_closed>
+<xchg_announce_no_control> ::= <Client:req_announce_no_control> <keep_reply>
+<xchg_announce_no_control_redirect> ::= <Client:req_announce_no_control> <redirect_reply>
+<xchg_announce_no_control_closed> ::= <Client:req_announce_no_control> <Server:conn_closed>
+# 10.9: transport parameters MUST only be set with SETUP
+<req_set_parameter_transport> ::= <line_set_parameter> <hdr_cseq> <hdr_content_type_params> <hdr_content_length> <crlf> <body_transport>
+<body_transport> ::= "Transport: " <ts_udp> <crlf>
+where forall <m> in <req_set_parameter_transport>: <m>.<hdr_content_length>.<content_length_sent> == str(len(bytes(<m>.<body_transport>)))
+<xchg_set_parameter_transport> ::= <Client:req_set_parameter_transport> <keep_reply>
+<xchg_set_parameter_transport_redirect> ::= <Client:req_set_parameter_transport> <redirect_reply>
+<xchg_set_parameter_transport_closed> ::= <Client:req_set_parameter_transport> <Server:conn_closed>
+
+# Requests that refer to the session of an earlier connection (or name a session the server does not have): the refusal 454
+# is what 12.37/11.3.5 define.  The request is sent in every state; the state follows the reply.
+<req_teardown_stale> ::= <line_teardown> <hdr_cseq> "Session: " <session_id_stale> <crlf> <crlf>
+<req_get_parameter_stale> ::= <line_get_parameter> <hdr_cseq> "Session: " <session_id_stale> <crlf> <crlf>
+<req_play_stale> ::= <line_play> <hdr_cseq> "Session: " <session_id_stale> <crlf> <crlf>
+<req_setup_stale> ::= <line_setup> <hdr_cseq> "Transport: " <transport_offer> <crlf> "Session: " <session_id_stale> <crlf> <crlf>
+<req_pause_stale> ::= <line_pause> <hdr_cseq> "Session: " <session_id_stale> <crlf> <crlf>
+<session_id_stale> ::= <session_id> := stale_session_id()
+# the refusal (an error) keeps the state; a 2xx moves it as A.1 says for the method (the state-specific unions above)
+<xchg_teardown_stale> ::= <Client:req_teardown_stale> <error_reply>
+<xchg_teardown_stale_ok> ::= <Client:req_teardown_stale> <ok_reply>
+<xchg_teardown_stale_keep> ::= <Client:req_teardown_stale> <keep_reply>
+<xchg_get_parameter_stale> ::= <Client:req_get_parameter_stale> <keep_reply>
+<xchg_play_stale> ::= <Client:req_play_stale> <error_reply>
+<xchg_play_stale_ok> ::= <Client:req_play_stale> <ok_reply>
+<xchg_play_stale_keep> ::= <Client:req_play_stale> <keep_reply>
+<xchg_pause_stale> ::= <Client:req_pause_stale> <error_reply>
+<xchg_pause_stale_ok> ::= <Client:req_pause_stale> <ok_reply>
+<xchg_pause_stale_keep> ::= <Client:req_pause_stale> <keep_reply>
+<xchg_setup_stale> ::= <Client:req_setup_stale> <error_reply>
+<xchg_setup_stale_ok> ::= <Client:req_setup_stale> <ok_reply>
+<xchg_setup_stale_keep> ::= <Client:req_setup_stale> <keep_reply>
+<xchg_setup_stale_redirect> ::= <Client:req_setup_stale> <redirect_reply>
+<xchg_teardown_stale_redirect> ::= <Client:req_teardown_stale> <redirect_reply>
+<xchg_get_parameter_stale_redirect> ::= <Client:req_get_parameter_stale> <redirect_reply>
+<xchg_play_stale_redirect> ::= <Client:req_play_stale> <redirect_reply>
+<xchg_pause_stale_redirect> ::= <Client:req_pause_stale> <redirect_reply>
+<reply_454> ::= <data_frame>? <reply_info_star> <rtsp_version> " " <code_454> " " <reason> <crlf> <resp_tail>
+
+# ===================================================================================================
+# Messages the server sends on its own initiative (10, 10.12), each with one valid reply of the client.  Header lines
+# come in every order and may be any the spec allows; the body is selected by Content-Type like in responses.
+# ===================================================================================================
+<server_push> ::= <xchg_srv_options> | <xchg_srv_announce> | <xchg_srv_redirect_later> | <xchg_srv_get_parameter> | <xchg_srv_set_parameter> | <xchg_srv_extension> | <Server:data_frame>
+
+<srv_req_options> ::= <m_options> " " <srv_uri> " RTSP/1.0" <crlf> <resp_tail>
+<srv_req_announce> ::= <m_announce> " " <srv_uri> " RTSP/1.0" <crlf> <resp_tail>
+# 10.10: Location is mandatory; a REDIRECT without Range is effective immediately (A.2: the state becomes Init), with a
+# Range it takes effect at the time the Range names
+<srv_req_redirect_now> ::= <m_redirect> " " <srv_uri> " RTSP/1.0" <crlf> <rhdr_srv_star> <crlf>
+<srv_req_redirect_later> ::= <m_redirect> " " <srv_uri> " RTSP/1.0" <crlf> <rhdr_srv_star> <rh_range> <rhdr_srv_star> <crlf>
+<srv_req_get_parameter> ::= <m_get_parameter> " " <srv_uri> " RTSP/1.0" <crlf> <resp_tail>
+<srv_req_set_parameter> ::= <m_set_parameter> " " <srv_uri> " RTSP/1.0" <crlf> <resp_tail>
+# extension-method = token (6.1): the client answers every request it does not support with 501 (10)
+<srv_req_extension> ::= <srv_ext_method> " " <srv_uri> " RTSP/1.0" <crlf> <resp_tail>
+# no leading "$": a received message that starts with "$" is an interleaved frame (10.12, <Server:data_frame> in <server_push>)
+<srv_ext_method> ::= r"(?!(?:OPTIONS|DESCRIBE|ANNOUNCE|SETUP|PLAY|PAUSE|TEARDOWN|GET_PARAMETER|SET_PARAMETER|RECORD|REDIRECT)(?![!#$%&'*+.^_`|~0-9A-Za-z:-]))[!#%&'*+.^_`|~0-9A-Za-z-][!#$%&'*+.^_`|~0-9A-Za-z-]*"
+# Request-URI = "*" | absolute_URI (6.1): the one rule for requests of both parties (sent requests narrow the absolute URI to rtsp URLs, see <req_uri>)
+<srv_uri> ::= <request_uri>
+# header lines of a server request without Range
+<rhdr_srv> ::= <rh_cseq> | <rh_session> | <rh_transport> | <rh_content_base> | <rh_content_location> | <rh_public> | <rh_allow> | <rh_rtp_info> | <rh_scale> | <rh_unsupported> | <rh_www_authenticate> | <rh_proxy_authenticate> | <rh_authentication_info> | <rh_location> | <rh_timestamp> | <rh_generic> | <rh_ct_sdp> | <rh_ct_params> | <rh_ct_other> | <rhdr_length>
+where forall <m> in <srv_req_options>: has_one(<m>, "rh_cseq")
+where forall <m> in <srv_req_announce>: has_one(<m>, "rh_cseq")
+where forall <m> in <srv_req_redirect_now>: has_one(<m>, "rh_cseq") and has_one(<m>, "rh_location")
+where forall <m> in <srv_req_redirect_later>: has_one(<m>, "rh_cseq") and has_one(<m>, "rh_location")
+where forall <m> in <srv_req_get_parameter>: has_one(<m>, "rh_cseq")
+where forall <m> in <srv_req_set_parameter>: has_one(<m>, "rh_cseq")
+where forall <m> in <srv_req_extension>: has_one(<m>, "rh_cseq")
+
+<xchg_srv_options> ::= <Server:srv_req_options> <Client:client_reply_ok>
+<xchg_srv_announce> ::= <Server:srv_req_announce> <Client:client_reply_ok>
+<xchg_srv_redirect_now> ::= <Server:srv_req_redirect_now> <Client:client_reply_ok>
+<xchg_srv_redirect_later> ::= <Server:srv_req_redirect_later> <Client:client_reply_ok>
+<xchg_srv_get_parameter> ::= <Server:srv_req_get_parameter> <Client:client_reply_ok>
+<xchg_srv_set_parameter> ::= <Server:srv_req_set_parameter> <Client:client_reply_ok>
+<xchg_srv_extension> ::= <Server:srv_req_extension> <Client:client_reply_501>
+# the client must respond positively or negatively to every request (D.1)
+<client_reply_ok> ::= "RTSP/1.0 200 OK" <crlf> "CSeq: " <client_reply_cseq> <crlf> <crlf>
+<client_reply_501> ::= "RTSP/1.0 501 Not Implemented" <crlf> "CSeq: " <client_reply_cseq> <crlf> <crlf>
+<client_reply_cseq> ::= r"[0-9]{1,9}"
+where forall <e> in <xchg_srv_options>: <e>.<client_reply_ok>.<client_reply_cseq> == srv_cseq(<e>.<srv_req_options>)
+where forall <e> in <xchg_srv_announce>: <e>.<client_reply_ok>.<client_reply_cseq> == srv_cseq(<e>.<srv_req_announce>)
+where forall <e> in <xchg_srv_redirect_now>: <e>.<client_reply_ok>.<client_reply_cseq> == srv_cseq(<e>.<srv_req_redirect_now>)
+where forall <e> in <xchg_srv_redirect_later>: <e>.<client_reply_ok>.<client_reply_cseq> == srv_cseq(<e>.<srv_req_redirect_later>)
+where forall <e> in <xchg_srv_get_parameter>: <e>.<client_reply_ok>.<client_reply_cseq> == srv_cseq(<e>.<srv_req_get_parameter>)
+where forall <e> in <xchg_srv_set_parameter>: <e>.<client_reply_ok>.<client_reply_cseq> == srv_cseq(<e>.<srv_req_set_parameter>)
+where forall <e> in <xchg_srv_extension>: <e>.<client_reply_501>.<client_reply_cseq> == srv_cseq(<e>.<srv_req_extension>)
+
+# ---------------------------------------------------------------------------------------------------
+# Mandatory requirements on replies that depend on the request
+# ---------------------------------------------------------------------------------------------------
+# 12.32: the server MUST answer a Require header with Unsupported for the options it does not support (551 carries it)
+where forall <x> in <xchg_options_require>: require_ok(<x>)
+# 12.38: the server MUST echo the exact Timestamp value of the request
+where forall <x> in <xchg_options_keep>: timestamp_echo_ok(<x>)
+where forall <x> in <xchg_options_redirect>: timestamp_echo_ok(<x>)
+# 10: a server that does not support a method MUST answer 501 (once an earlier Public header showed that it does not)
+where forall <x> in <xchg_extension>: extension_ok(<x>)
+where forall <x> in <xchg_extension_redirect>: extension_ok(<x>)
+# 10.2: the DESCRIBE response MUST contain the media initialization information (media sections)
+where forall <x> in <xchg_describe_keep>: describe_ok(<x>)
+where forall <x> in <xchg_describe_ok>: describe_ok(<x>)
+where forall <x> in <xchg_describe_cond>: describe_ok(<x>)
+where forall <x> in <xchg_auth_keep>: describe_ok(<x>)
+# 10.9: repeated and multi-parameter SET_PARAMETER (checked against the earlier SET_PARAMETER exchanges of the session)
+where forall <x> in <xchg_set_parameter_init_keep>: set_parameter_repeat_ok(<x>)
+where forall <x> in <xchg_set_parameter_session_keep>: set_parameter_repeat_ok(<x>)
+# 12.34: the response to a request with Scale carries the actual scale value (once the server showed that it supports it)
+where forall <x> in <xchg_play_ok>: scale_ok(<x>)
+where forall <x> in <xchg_play_after_setup_ok>: scale_ok(<x>)
+where forall <x> in <xchg_record_after_setup_ok>: scale_ok(<x>)
+where forall <x> in <xchg_record_ok>: scale_ok(<x>)
+# 12.29: a server that supports Range understands the NPT format
+where forall <x> in <xchg_play_error>: range_npt_ok(<x>)
+where forall <x> in <xchg_play_after_setup_error>: range_npt_ok(<x>)
+# 12.39: the server returns a single option that was one of the offered ones
+where forall <x> in <xchg_setup_ok>: transport_choice_ok(<x>)
+where forall <x> in <xchg_setup_init_ok>: transport_choice_ok(<x>)
+where forall <x> in <xchg_setup_after_describe_ok>: transport_choice_ok(<x>)
+where forall <x> in <xchg_setup_session_ok>: transport_choice_ok(<x>)
+where forall <x> in <xchg_setup_record_ok>: transport_choice_ok(<x>)
+where forall <x> in <xchg_setup_record_session_ok>: transport_choice_ok(<x>)
+where forall <x> in <xchg_setup_stale_ok>: transport_choice_ok(<x>)
+where forall <x> in <xchg_setup_before_play_ok>: transport_choice_ok(<x>)
+where forall <x> in <xchg_setup_stale_keep>: transport_choice_ok(<x>)
+where forall <x> in <xchg_blocksize_zero>: transport_choice_ok(<x>)
+where forall <x> in <xchg_setup_before_play>: transport_choice_ok(<x>)
+where forall <x> in <xchg_setup_before_play_redirect>: transport_choice_ok(<x>)
+where forall <x> in <xchg_setup_before_play_closed_after_reply>: transport_choice_ok(<x>)
+# 12.37: multiple user sessions for the same URL MUST use different session identifiers
+where forall <x> in <xchg_setup_ok>: setup_session_unique(<x>)
+where forall <x> in <xchg_setup_init_ok>: setup_session_unique(<x>)
+where forall <x> in <xchg_setup_after_describe_ok>: setup_session_unique(<x>)
+where forall <x> in <xchg_setup_record_ok>: setup_session_unique(<x>)
+where forall <x> in <xchg_setup_before_play_ok>: setup_session_unique(<x>)
+where forall <x> in <xchg_setup_stale_keep>: setup_session_unique(<x>)
+where forall <x> in <xchg_blocksize_zero>: setup_session_unique(<x>)
+where forall <x> in <xchg_setup_before_play>: setup_session_unique(<x>)
+where forall <x> in <xchg_setup_before_play_redirect>: setup_session_unique(<x>)
+where forall <x> in <xchg_setup_before_play_closed_after_reply>: setup_session_unique(<x>)
+where forall <x> in <xchg_setup_session_ok>: setup_session_unique(<x>)
+where forall <x> in <xchg_setup_record_session_ok>: setup_session_unique(<x>)
+where forall <x> in <xchg_setup_stale_ok>: setup_session_unique(<x>)
+# ===================================================================================================
+# RFC 2326 9 Connections: "one connection per request/response transaction"
+# ===================================================================================================
+# The client sends a request, each <req_nc_*> request below, over a connection of its own: ClientNetworkParty opens it to the
+# endpoint of the session, sends the request unchanged, reads the one reply and closes the connection (the first connection stays
+# open).  A request that belongs to a session names it in its Session header (3.4: the identifier is the session's, not the
+# connection's), as the requests of the first connection do.  The server may refuse it with any reply the spec defines (e.g.
+# 454 Session Not Found, 404 Not Found: GStreamer and ZLMediaKit keep the session with the connection it was set up on); every
+# exchange accepts every reply class and the session goes on in the state the reply leads to (A.1: a success moves the state, a
+# 3xx leads to Init, an error leaves the state).  A server that closes the new connection without any reply breaks 12.17 (every
+# request has a response): the party class delivers the closing as the message "\x00closed_nc\x00", which no rule accepts, so the
+# session ends with a violation.  The persistent mode is every other exchange of the grammar; the connectionless mode (rtspu over
+# UDP) is a TODO (see the end of the grammar).
+# The connection mode is a property of a request/response transaction, not of one method (9: the mode applies to whatever request
+# the client sends), and OPTIONS is the one request that every state allows (A.1 lists no state change for it, 10.1).  So the mode
+# is modeled once, as one exchange of its own that every state derives: <xchg_nc_options_keep> and <xchg_nc_options_redirect> below, with the reply classes that select
+# the next state (2xx/4xx/5xx leave the state, 3xx leads to Init).  It is NOT combined with the other request types: the grammar
+# has no copy of the PLAY, PAUSE, TEARDOWN, SETUP, DESCRIBE or GET_PARAMETER exchange per connection mode.  OPTIONS names no session
+# (12.37 Session: "all but SETUP, OPTIONS"); the server that holds the session of the first connection answers it on the new one
+# in every state, so that the transaction is tested while a session is open (Ready, Playing, Recording) and without one (Init).
+# The request is the persistent mode's own OPTIONS (every form of <req_options_any>), with a nonterminal of its own like every
+# dependent request, so that the planner draws it on its own.
+<req_nc_options> ::= <req_options_any>
+<xchg_nc_options_keep> ::= <Client:req_nc_options> <keep_reply>
+<xchg_nc_options_redirect> ::= <Client:req_nc_options> <redirect_reply>
+
+# the checks of the replies that the persistent mode makes (same helper, same exchange)
+where forall <x> in <xchg_nc_options_keep>: timestamp_echo_ok(<x>)
+where forall <x> in <xchg_nc_options_redirect>: timestamp_echo_ok(<x>)
+
+# ===================================================================================================
+# Omissions (each: spec section, nearest nonterminal, reason)
+# ===================================================================================================
+# TODO: RFC 2326 3.2 URL scheme rtspu, <rtsp_url>: the test setup's transport is TCP only (6); rtspu names UDP.
+# TODO: RFC 2326 3.2 URL forms, <req_uri>: only the configured targets (RTSP_PATHS) are sent as paths; query, fragment and
+#   escaped path forms are left out (the targets are opaque to the client, servers answer 404 for any other path).
+# TODO: RFC 2326 9 connection modes, <req_nc_options>: the connectionless mode (scheme "rtspu", requests sent without setting up a
+#   connection) exists only over UDP; the test setup's transport is fixed to TCP (6).  The persistent mode (every other exchange) and the mode
+#   of one connection per request/response transaction (the exchange <xchg_nc_options_keep>|<xchg_nc_options_redirect> of every state,
+#   its request sent by ClientNetworkParty over a connection of its own) are modeled.
+# TODO: RFC 2326 9.2 UDP retransmission and RTT timeouts, <xchg_retransmit>: UDP is not offered (6); only the TCP rule
+#   (no retransmission) is modeled.
+# TODO: RFC 2326 A.2 session timeout of 60 s and reversion to Init, <state_ready>, <state_playing>: needs 60 s of
+#   silence per session; the test setup cannot provide the time between messages (6).
+# TODO: RFC 2326 10.12 contents of frames, <frame_payload>: RTP/RTCP packets are another protocol (3); received frames
+#   are dropped by ClientNetworkParty except the first one after each RTSP message.  Frames the client sends
+#   (<xchg_client_frame>) carry opaque payload octets; they are sent in <state_playing> and <state_recording> without
+#   tracking which transport the streams use (a frame on a stream set up over UDP is ignored or refused by the servers).
+# TODO: RFC 2326 4.4 close-delimited bodies, <resp_tail>: a body ended by the server closing the connection is not derived;
+#   no tested server sends one.
+# TODO: RFC 2326 12.12 Content-Encoding, <resp_tail_opaque>: encoded bodies are carried as opaque octets; the coding
+#   formats are not among the sources (5).
+# TODO: RFC 2326 13 caching, <hdr_cache_control>: proxy cache behaviour needs a proxy, a third party (2); only the
+#   directives are sent.
+# TODO: RFC 2326 12.39 Transport offers, <transport_offer>: the offers (<ts_udp>, <ts_tcp>, <ts_multicast>, <ts_multicast_bare>, <ts_bare>,
+#   <ts_udp_extra>, <ts_tcp_extra>, <ts_multicast_extra>, <ts_record>, <ts_record_append>, <ts_record_udp>, <ts_record_udp_append>) are built
+#   from the shared Transport rules (<tid_avp*>, <tp_unicast>, <tp_multicast>, <tp_client_port>, <tp_port>, <tp_interleaved>, <tp_ttl>,
+#   <tp_ssrc>, <tp_layers>, <tp_append>, <tp_mode>, <tp_destination>, <tp_source>) with `where` equalities for the RTCP number; every
+#   parameter the spec lets a client send is sent on its own after a spec of each lower transport.  Left out: two or more extra
+#   parameters in one spec, repeated parameters, other parameter orders, "server_port" (a response parameter) and unicast "port" in
+#   offers, profiles other than RTP/AVP (12.39 names only RTP/AVP as profile; others are accepted when received: <transport_id_other>).
+# TODO: RFC 8866 SDP in ANNOUNCE, <sdp_sent>: the sent SDP is built from the alternatives of the shared field rules of <sdp> (<sdp_version_zero>,
+#   <sdp_user_dash>, <sdp_user_word>, <sdp_id_num>, <sdp_nettype_in>, <sdp_addrtype_ip4/ip6>, <sdp_addr_ip4/ip6/fqdn/mc4/mc6>, <sdp_text_word>,
+#   <sdp_uri_http>, <sdp_email_*>, <sdp_phone_*>, <sdp_bw_*>, <sdp_time_early/late/zero>, <sdp_repeat>, <sdp_zone>, the attribute alternatives
+#   <sdp_attr_*>, <sdp_mt_*>, <sdp_port_*>, <sdp_proto_*>, <sdp_fmt_*>, <sdp_rtpmap_*>, <sdp_control_*>); IPv4, IPv6 and FQDN addresses,
+#   multicast c= lines with ttl and count, the protocols udp (the fmt names a media type), RTP/AVP, RTP/AVPF, RTP/SAVP and RTP/SAVPF, the media types audio, video, text, application and
+#   message, port/count, several formats per media and the session-level control URL ("*", relative, absolute) are sent.  Left out: the `*_other` alternatives of the shared rules (strings of any other content: free text beyond
+#   [A-Za-z0-9 ._-], other addresses, nettypes, protocols, media types, formats and attributes; the servers answer 400 and close the
+#   connection, or refuse the SETUP of the recorded stream, to free-text fields), k= (obsolete, "MUST NOT be used") and
+#   formats other than the payload types of the rtpmap alternatives, typed times (r=, z=) of more than 18 digits (<sdp_typed_big>, <sdp_interval_big>: MediaMTX answers 400 to
+#   a value that does not fit 63 bits, probed by hand: `r=9223372036854775808 1 0` -> 400, 16 digits -> 200, 18 digits fit), a single media section without a=control (MediaMTX answers the SETUP of
+#   the recorded stream with 400 and closes: probed by hand; <sdp_no_control> is its breaking request), more than two media sections and more than two t= lines.
+# TODO: RFC 7616 3.4 Digest: the charset parameter and non-ASCII user names are not sent (the configured user is ASCII).
+
+# Repetitions that several rules use (structure only; each is `<x>*` or `<x>+` of the rule named in it).
+<chain_gap_star> ::= <chain_gap>*
+<dg_char_star> ::= <dg_char>*
+<reply_info_star> ::= <reply_info>*
+<rhdr_any_star> ::= <rhdr_any>*
+<rhdr_other_star> ::= <rhdr_other>*
+<rhdr_pre_star> ::= <rhdr_pre>*
+<rhdr_srv_star> ::= <rhdr_srv>*
+<text_char_star> ::= <text_char>*
+<ts_digit_star> ::= <ts_digit>*
