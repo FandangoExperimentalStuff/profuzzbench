@@ -215,7 +215,7 @@ def timestamp_echo_ok(x):
         return True
     value = str(sent[0]).split(":", 1)[1].strip()
     if tolerated("timestamp_not_echoed") and not _trees(x, "rh_timestamp", root=False):  # [PFB-RTSP-T3] see README.md
-        return True
+        return True  # [PFB-RTSP-T3] see README.md
     for g in _trees(x, "rh_timestamp", root=False):
         got = str(g).split(":", 1)[1].strip()
         if got == value or got.startswith(value + " "):
@@ -259,7 +259,7 @@ def extension_ok(x):
     if method.group(1) in listed or not has_reply(x):
         return True
     if tolerated("unsupported_method_405") and count_of(x, "code_405") > 0:  # [PFB-RTSP-T4] see README.md
-        return True
+        return True  # [PFB-RTSP-T4] see README.md
     return count_of(x, "code_501") > 0
 
 
@@ -300,7 +300,7 @@ def transport_choice_ok(x):
     offered = {_transport_class(o) for o in sent.group(1).split(",")}
     chosen = _transport_class(str(got[0]).split(":", 1)[1].strip())
     if tolerated("multicast_answered_unicast") and chosen[1] == "unicast" and (chosen[0], "multicast") in offered:  # [PFB-RTSP-T1] see README.md
-        return True
+        return True  # [PFB-RTSP-T1] see README.md
     return chosen in offered
 
 
@@ -354,7 +354,7 @@ def setup_session_unique(x):
     if cur is None:
         return True
     if tolerated("session_id_fixed") and cur[1] == "000022B8":  # [PFB-RTSP-T5] see README.md
-        return True
+        return True  # [PFB-RTSP-T5] see README.md
     stack = [x.get_root()]
     while stack:
         n = stack.pop()
@@ -537,7 +537,7 @@ def cseq_echo_ok(node):
     if expected is None and not got:
         return True            # a request without CSeq cannot be echoed
     if tolerated("cseq_missing_400") and not got and count_of(node, "code_400") > 0:  # [PFB-RTSP-T2] see README.md
-        return True
+        return True  # [PFB-RTSP-T2] see README.md
     if expected is None:
         return len(got) <= messages
     return len(got) == messages and all(g == expected for g in got)
