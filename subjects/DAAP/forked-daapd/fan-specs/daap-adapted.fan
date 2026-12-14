@@ -385,6 +385,15 @@ def range_length(x):
     return int(str(u)) - int(str(t)) + 1
 
 
+def partial_length_ok(head):  # [PFB-DAAP-T1] see README.md
+    """The range a 206 head names has Content-Length bytes, or (tolerated) last-pos is the complete length and the range one more."""  # [PFB-DAAP-T1] see README.md
+    if range_length(head) == content_length(head):  # [PFB-DAAP-T1] see README.md
+        return True  # [PFB-DAAP-T1] see README.md
+    last, complete = _first(head, "<cr_last>"), _first(head, "<cr_complete>")  # [PFB-DAAP-T1] see README.md
+    return (tolerated("content_range_last_is_length") and last is not None and complete is not None  # [PFB-DAAP-T1] see README.md
+            and str(last) == str(complete) and range_length(head) == content_length(head) + 1)  # [PFB-DAAP-T1] see README.md
+
+
 import collections  # [PFB-DAAP-C1] see README.md
 DROPPED_HEADS = collections.deque(maxlen=64)  # [PFB-DAAP-C1] see README.md
 
@@ -696,7 +705,9 @@ class StreamServer(NetworkParty):
 # 1. Exchanges (one per request and reply class that selects the next state)
 # ---------------------------------------------------------------------------------------------------
 <exchange_server_info> ::= <Client:req_server_info> (<Server:resp_server_info> | <Server:resp_refusal_keepalive>)             # spec IV.1 (F1, F2)
-<exchange_server_info_root> ::= <Client:req_server_info_root> (<Server:resp_server_info> | <Server:resp_refusal_keepalive>)   # spec IV.1: the root URL form
+<exchange_server_info_root> ::= <Client:req_server_info_root> (<Server:resp_server_info> | <Server:resp_refusal_keepalive> | <Server:resp_root_page>)  # [PFB-DAAP-T6] see README.md
+<resp_root_page> ::= <resp_stream_cl>  # [PFB-DAAP-T6] see README.md
+where forall <r> in <resp_root_page>: tolerated("root_serves_web_page") and not re.search(rb"(?im)^content-type:[ \t]*application/x-dmap-tagged", bytes(<r>[0][0]))  # [PFB-DAAP-T6] see README.md
 <exchange_server_info_absolute> ::= <Client:req_server_info_absolute> (<Server:resp_server_info> | <Server:resp_refusal_keepalive>)   # RFC 9112 3.2.2
 # TODO: RFC 9112 3.2.1/3.2.4 request-target forms authority-form and asterisk-form are not sent (nearest nonterminal <req_server_info_absolute>): they apply to CONNECT and OPTIONS, which DAAP does not use.
 # TODO: spec IV.4 (nearest nonterminal <req_update_second>): the syntax of the second form of /update is not defined in the spec text; it is sent as session-id plus revision-id, the names the spec uses for the other requests.
@@ -712,7 +723,9 @@ class StreamServer(NetworkParty):
 <exchange_login_control_chars_refused> ::= <Client:req_login_control_chars> <Server:resp_refusal_keepalive>  # DAAP spec IV.1-IV.10 (one exchange per request and reply class)
 <exchange_http10> ::= (<Client:req_server_info_http10> | <Client:req_server_info_close>) <Server:resp_any_closing>           # spec III: HTTP/1.0 legacy (F37)
 <exchange_length_and_coding> ::= <Client:req_length_and_coding> <Server:resp_any_closing>   # RFC 9112 6.2: Content-Length with Transfer-Encoding
-<exchange_bad_request> ::= <Client:req_bad_host> <Server:resp_400_closing>                # RFC 9112 3.2 (C7, C8)
+<exchange_bad_request> ::= <Client:req_bad_host> (<Server:resp_400_closing> | <Server:resp_bad_host_accepted>)  # [PFB-DAAP-T5] see README.md
+<resp_bad_host_accepted> ::= <resp_server_info>  # [PFB-DAAP-T5] see README.md
+where forall <r> in <resp_bad_host_accepted>: tolerated("bad_host_accepted")  # [PFB-DAAP-T5] see README.md
 
 <exchange_update_ok> ::= <Client:req_update> <Server:resp_update>                         # spec IV.4 first form (F7, F8)
 <exchange_update_refused> ::= <Client:req_update> <Server:resp_refusal_keepalive>  # DAAP spec IV.1-IV.10 (one exchange per request and reply class)
@@ -742,7 +755,9 @@ class StreamServer(NetworkParty):
 <exchange_stream_refused> ::= <Client:req_stream> <Server:resp_refusal_keepalive>  # DAAP spec IV.1-IV.10 (one exchange per request and reply class)
 <exchange_stream_range_ok> ::= <Client:req_stream_range> <Server:resp_stream_range>       # spec IV.9 Range (F31, C4)
 <exchange_stream_range_refused> ::= <Client:req_stream_range> <Server:resp_refusal_keepalive>  # DAAP spec IV.1-IV.10 (one exchange per request and reply class)
-<exchange_stream_range_unit> ::= <Client:req_stream_range_unit> (<Server:resp_stream> | <Server:resp_refusal_unit>)  # DAAP spec IV.1-IV.10 (one exchange per request and reply class)
+<exchange_stream_range_unit> ::= <Client:req_stream_range_unit> (<Server:resp_stream> | <Server:resp_refusal_unit> | <Server:resp_stream_unit_partial>)  # [PFB-DAAP-T4] see README.md
+<resp_stream_unit_partial> ::= <resp_stream_partial>  # [PFB-DAAP-T4] see README.md
+where forall <r> in <resp_stream_unit_partial>: tolerated("unknown_range_unit_honoured")  # [PFB-DAAP-T4] see README.md
 <exchange_closed_stream_unit> ::= <Client:req_stream_range_unit> <Server:resp_closing_unit>  # DAAP spec IV.1-IV.10 (one exchange per request and reply class)
 # RFC 9110 14.2 (C14): a server that ignores the Range does not answer 416 (a reply to a range it processed) or 206
 <resp_refusal_unit> ::= <resp_refusal_keepalive>  # DAAP spec IV.1-IV.10 (one exchange per request and reply class)
@@ -770,7 +785,9 @@ where forall <r> in <resp_closing_unit>: status_not_416(<r>)  # DAAP spec IV.1-I
 <resp_stream_range_closing_second> ::= <resp_stream_range_closing>  # DAAP spec IV.1-IV.10 (one exchange per request and reply class)
 <exchange_stream_range_unit_closing> ::= <Client:req_stream_range_unit> <Server:resp_stream_closing>  # DAAP spec IV.1-IV.10 (one exchange per request and reply class)
 <exchange_head_range> ::= <Client:req_head_range> <Server:resp_head>  # DAAP spec IV.1-IV.10 (one exchange per request and reply class)
-<exchange_head_range_closing> ::= <Client:req_head_range> <Server:resp_head_closing>  # DAAP spec IV.1-IV.10 (one exchange per request and reply class)
+<exchange_head_range_closing> ::= <Client:req_head_range> <Server:resp_head_closing> <Server:head_reply_content>?  # [PFB-DAAP-T3] see README.md
+<head_reply_content> ::= rb'[\x01-\xff]' <byte>* <connection_closed>  # [PFB-DAAP-T3] see README.md
+where forall <x> in <head_reply_content>: tolerated("head_reply_with_content")  # [PFB-DAAP-T3] see README.md
 <exchange_artwork_ok> ::= <Client:req_artwork> <Server:resp_artwork>                      # spec IV.10 (F19, F20)
 <exchange_artwork_refused> ::= <Client:req_artwork> <Server:resp_refusal_keepalive>  # DAAP spec IV.1-IV.10 (one exchange per request and reply class)
 <exchange_artwork_closing> ::= <Client:req_artwork> <Server:resp_artwork_closing>             # RFC 9112 9.6
@@ -1049,7 +1066,9 @@ where forall <p> in <pass_wrong>: str(<p>) != AUTH_PASSWORD  # RFC 7617 2 and DA
 <resp_artwork_image_cl> ::= <head_ok_image> <image_body>  # DAAP spec IV replies over HTTP/1.1 (RFC 9112 4, 6)
 <resp_artwork_image_chunked> ::= <head_chunked_ok> <chunked_body>  # DAAP spec IV replies over HTTP/1.1 (RFC 9112 4, 6)
 <resp_artwork_closing> ::= <head_ok_raw_close> <raw_body_close> <connection_closed>?   # RFC 9112 9.6: an image with Connection: close (spec IV.10)
-<resp_head> ::= <head_ok_nobody> | <head_error_nobody> | <head_401_nobody>     # RFC 9110 9.3.2: no content in the reply to HEAD
+<resp_head> ::= <head_ok_nobody> | <head_error_nobody> | <head_401_nobody> | <head_partial_nobody>  # [PFB-DAAP-T2] see README.md
+<head_partial_nobody> ::= <status_line_206> <hdr_range_ka>* '\r\n'  # [PFB-DAAP-T2] see README.md
+where forall <h> in <head_partial_nobody>: tolerated("head_range_honoured") and one_field(<h>, "<hdr_content_range>") and partial_length_ok(<h>)  # [PFB-DAAP-T2] see README.md
 
 # ---- HTTP replies (RFC 9112 4, 6; RFC 9110 15) ----
 <http_version_r> ::= 'HTTP/1.1' | 'HTTP/1.0'                                      # RFC 9112 2.3
@@ -1210,7 +1229,7 @@ where forall <r> in <resp_containers_cl>: content_length(<r>[0]) == len(bytes(<r
 where forall <r> in <resp_container_items_cl>: content_length(<r>[0]) == len(bytes(<r>[1]))  # RFC 9112 6.3, 9.6 (replies that end the connection: framed by the close, or by Content-Length with Connection: close)
 where forall <r> in <resp_dmap_closing>: content_length(<r>[0]) == len(bytes(<r>[1]))  # RFC 9112 6.3, 9.6 (replies that end the connection: framed by the close, or by Content-Length with Connection: close)
 where forall <r> in <resp_artwork_image_cl>: content_length(<r>[0]) == len(bytes(<r>[1]))  # RFC 9112 6.3, 9.6 (replies that end the connection: framed by the close, or by Content-Length with Connection: close)
-where forall <r> in <resp_stream_partial>: range_length(<r>[0]) == content_length(<r>[0])  # RFC 9110 15.3.7.1: the content is the range (C15)
+where forall <r> in <resp_stream_partial>: partial_length_ok(<r>[0])  # [PFB-DAAP-T1] see README.md
 # a 401 reply carries a challenge (RFC 9110 11.6.1, C10), in whatever framing
 where forall <r> in <resp_401>: challenge_ok(<r>)  # RFC 9112 6.3, 9.6 (replies that end the connection: framed by the close, or by Content-Length with Connection: close)
 where forall <r> in <head_401_nobody>: challenge_ok(<r>)  # RFC 9112 6.3, 9.6 (replies that end the connection: framed by the close, or by Content-Length with Connection: close)
