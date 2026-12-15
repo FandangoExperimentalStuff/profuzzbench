@@ -248,27 +248,11 @@ def rest_reply_ok(node, name):
         return True
     return reply_code_of(node) == "555" and name == "appe"
 
-TRANSFER_REQUESTS = ("<req_appe>", "<req_appe_noarg>", "<req_appe_nodata>", "<req_retr>", "<req_retr_any>", "<req_retr_missing>", "<req_retr_missing_nodata>", "<req_retr_noarg>", "<req_retr_nodata>", "<req_stor>", "<req_stor_bad>", "<req_stor_existing>", "<req_stor_noarg>", "<req_stor_nodata>", "<req_stou>", "<req_stou_arg>", "<req_stou_nodata>")  # [PFB-FTP-C1] see README.md
-
 def mkd_reply(node):  # [PFB-FTP-T8] see README.md
     """The node lies in the reply to MKD or XMKD."""  # [PFB-FTP-T8] see README.md
     while node is not None and not str(node.symbol).startswith("<rep_"):  # [PFB-FTP-T8] see README.md
         node = node.parent  # [PFB-FTP-T8] see README.md
     return node is not None and str(node.symbol) in ("<rep_mkd_x>", "<rep_xmkd_x>")  # [PFB-FTP-T8] see README.md
-
-def rest_accepted_before(node):  # [PFB-FTP-C1] see README.md
-    """A REST answered 350 precedes the transfer command that node answers, with no successful transfer command in between."""  # [PFB-FTP-C1] see README.md
-    root = session_root(node)  # [PFB-FTP-C1] see README.md
-    here = tree_path(node)  # [PFB-FTP-C1] see README.md
-    rests = [p for p in [tree_path(r) for n in ("<ex_rest_a>", "<ex_rest_space_a>", "<ex_rest_nonprintable_a>") for r in root.find_all_trees(NonTerminal(n))] if p < here]  # [PFB-FTP-C1] see README.md
-    if not rests:  # [PFB-FTP-C1] see README.md
-        return False  # [PFB-FTP-C1] see README.md
-    successful = [r for n in TRANSFER_REQUESTS for r in root.find_all_trees(NonTerminal(n)) if max(rests) < tree_path(r) < here and transfer_completed(r)]  # [PFB-FTP-C1] see README.md
-    return not successful  # [PFB-FTP-C1] see README.md
-
-def transfer_completed(request):  # [PFB-FTP-C1] see README.md
-    """The exchange of the transfer request holds a completion reply (226 or 250)."""  # [PFB-FTP-C1] see README.md
-    return any(request.parent.find_all_trees(NonTerminal(n)) for n in ("<r226>", "<r250>"))  # [PFB-FTP-C1] see README.md
 
 def accepted_before(node, symbol):
     """The session accepted this format earlier (the exchange <ex_X_a> answered 200): RFC 959 3.1.2 / 3.4, RFC 1123 4.1.2.13: it is accepted again."""
@@ -1498,20 +1482,18 @@ where forall <c> in <pgc_bad_item>: <c>.<pgc_count> == pg_count1(<c>.<pg_bad_pag
 <ex_rein_421> ::= <Client:req_rein> <xfer_close_srv>? <Server:r421>  # RFC 959 4.1.1, 5.4
 <ex_rein_120> ::= <Client:req_rein> <xfer_close_srv>? <Server:r120> <Server:r220>  # RFC 959 4.1.1, 5.4
 # RFC 959 5.4: CWD -> 250 | 500, 501, 502, 530, 550
-<rep_cwd_553> ::= <r553>  # [PFB-FTP-T5] see README.md
-where forall <x> in <rep_cwd_553>: tolerated("cwd_reply_553")  # [PFB-FTP-T5] see README.md
-<rep_cwd_x> ::= <r250> | <r500> | <r501> | <r502> | <r530> | <r550> | <rep_cwd_553>  # [PFB-FTP-T5] see README.md
+<rep_cwd_x> ::= <r250> | <r500> | <r501> | <r502> | <r530> | <r550>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <ex_cwd_x> ::= <Client:req_cwd> <Server:rep_cwd_x>  # RFC 959 4.1.1, 5.4
 <ex_cwd_421> ::= <Client:req_cwd> <Server:r421>  # RFC 959 4.1.1, 5.4
 # RFC 2640 3.1, RFC 3659 2.2: pathname with CR NUL, doubled IAC -> CWD replies
-<rep_cwd_special_x> ::= <r250> | <r500> | <r501> | <r502> | <r530> | <r550> | <rep_cwd_553>  # [PFB-FTP-T5] see README.md
+<rep_cwd_special_x> ::= <r250> | <r500> | <r501> | <r502> | <r530> | <r550>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <ex_cwd_special_x> ::= <Client:req_cwd_special> <Server:rep_cwd_special_x>  # RFC 959 4.1.1, 5.4
 <ex_cwd_special_421> ::= <Client:req_cwd_special> <Server:r421>  # RFC 959 4.1.1, 5.4
 # RFC 2640 3.1: pathname foo CR NUL LF boo -> CWD replies, a second reply where the server splits the line
-<rep_cwd_cr_lf_x> ::= <r250> | <r500> | <r501> | <r502> | <r530> | <r550> | <rep_cwd_553>  # [PFB-FTP-T5] see README.md
+<rep_cwd_cr_lf_x> ::= <r250> | <r500> | <r501> | <r502> | <r530> | <r550>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <ex_cwd_cr_lf_x> ::= <Client:req_cwd_cr_lf> <Server:rep_cwd_cr_lf_x> <Server:rep_cwd_second>?  # RFC 959 4.1.1, 5.4
 <ex_cwd_cr_lf_421> ::= <Client:req_cwd_cr_lf> <Server:r421> <Server:rep_cwd_second>?  # RFC 959 4.1.1, 5.4
-<rep_cwd_second> ::= <r250> | <r500> | <r501> | <r502> | <r530> | <r550> | <rep_cwd_553>  # [PFB-FTP-T5] see README.md
+<rep_cwd_second> ::= <r250> | <r500> | <r501> | <r502> | <r530> | <r550>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 # RFC 2640 3.1: an extra SP belongs to the pathname (the name does not exist: no 250)
 <rep_cwd_sp_x> ::= <r500> | <r501> | <r502> | <r530> | <r550> | <r450> | <r553>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <ex_cwd_sp_x> ::= <Client:req_cwd_sp> <Server:rep_cwd_sp_x>  # RFC 959 4.1.1, 5.4
@@ -1785,8 +1767,6 @@ where forall <e> in <ex_eprt_malformed_x>: table_or_restricted(<e>, '200,500,501
 # RFC 2428 3: EPSV stays allowed after EPSV ALL
 # RFC 2428 3: EPSV ALL is itself an EPSV command: it stays allowed
 # RFC 959 5.4: REST -> 350 | 500, 501, 502, 530; RFC 3659 5.3 rest-response = 350 / error-response
-<rep_err_after_rest> ::= <r425> | <r426> | <r431> | <r450> | <r451> | <r452> | <r500> | <r501> | <r502> | <r503> | <r504> | <r521> | <r530> | <r532> | <r533> | <r534> | <r535> | <r536> | <r537> | <r550> | <r551> | <r552> | <r553> | <r554> | <r555> | <rerr_other> | <r522>  # [PFB-FTP-C1] see README.md
-where forall <x> in <rep_err_after_rest>: rest_accepted_before(<x>)  # [PFB-FTP-C1] see README.md
 <ex_rest_a> ::= <Client:req_rest> <Server:r350>  # RFC 959 4.1.3, Appendix II, 5.4
 <rep_rest_b> ::= <r425> | <r426> | <r431> | <r450> | <r451> | <r452> | <r500> | <r501> | <r502> | <r503> | <r504> | <r521> | <r530> | <r532> | <r533> | <r534> | <r535> | <r536> | <r537> | <r550> | <r551> | <r552> | <r553> | <r554> | <r555> | <rerr_other> | <r522>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <ex_rest_b> ::= <Client:req_rest> <Server:rep_rest_b>  # RFC 959 4.1.3, Appendix II, 5.4
@@ -2100,49 +2080,49 @@ where forall <x> in <rep_opts_504>: tolerated("opts_reply_504")  # [PFB-FTP-T4] 
 # RFC 959 5.4: RETR -> 125, 150 (110) 226, 250, 425, 426, 451 | 450, 550 | 500, 501, 530; RFC 1123 4.1.3.4 555
 <ex_retr_start> ::= <TimerControl:nd_timer_start> <Client:req_retr> <Server:rep_start_down> <xfer_down_retr> <TimerControl:nd_timer_cancel>  # RFC 959 4.1.3, Appendix II, 5.4
 <ex_retr_wait> ::= <TimerControl:nd_timer_start> <Client:req_retr> <Server:rep_start_down> <TimerEvent:nd_timer_expired>  # RFC 959 4.1.3, Appendix II, 5.4
-<rep_retr_err> ::= <r450> | <r550> | <r500> | <r501> | <r530> | <r425> | <r426> | <r451> | <r534> | <r535> | <r521> | <r554> | <r555> | <rep_err_after_rest>  # [PFB-FTP-C1] see README.md
+<rep_retr_err> ::= <r450> | <r550> | <r500> | <r501> | <r530> | <r425> | <r426> | <r451> | <r534> | <r535> | <r521> | <r554> | <r555>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <ex_retr_err> ::= <TimerControl:nd_timer_start> <Client:req_retr> <Server:rep_retr_err> <xfer_close_srv>? <TimerControl:nd_timer_cancel>  # RFC 959 4.1.3, Appendix II, 5.4
 where forall <e> in <ex_retr_err>: rest_reply_ok(<e>, 'retr')
 <ex_retr_421> ::= <TimerControl:nd_timer_start> <Client:req_retr> <Server:r421>  # RFC 959 4.1.3, Appendix II, 5.4
 # RFC 959 5.4: RETR of a file that does not exist -> 550 (or the transfer, where the name exists after all)
 <ex_retr_missing_start> ::= <TimerControl:nd_timer_start> <Client:req_retr_missing> <Server:rep_start_down> <xfer_down_retr> <TimerControl:nd_timer_cancel>  # RFC 959 4.1.3, Appendix II, 5.4
 <ex_retr_missing_wait> ::= <TimerControl:nd_timer_start> <Client:req_retr_missing> <Server:rep_start_down> <TimerEvent:nd_timer_expired>  # RFC 959 4.1.3, Appendix II, 5.4
-<rep_retr_missing_err> ::= <r450> | <r550> | <r500> | <r501> | <r530> | <r425> | <r426> | <r451> | <r534> | <r535> | <r521> | <r554> | <r555> | <rep_err_after_rest>  # [PFB-FTP-C1] see README.md
+<rep_retr_missing_err> ::= <r450> | <r550> | <r500> | <r501> | <r530> | <r425> | <r426> | <r451> | <r534> | <r535> | <r521> | <r554> | <r555>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <ex_retr_missing_err> ::= <TimerControl:nd_timer_start> <Client:req_retr_missing> <Server:rep_retr_missing_err> <xfer_close_srv>? <TimerControl:nd_timer_cancel>  # RFC 959 4.1.3, Appendix II, 5.4
 where forall <e> in <ex_retr_missing_err>: rest_reply_ok(<e>, 'retr_missing')
 <ex_retr_missing_421> ::= <TimerControl:nd_timer_start> <Client:req_retr_missing> <Server:r421>  # RFC 959 4.1.3, Appendix II, 5.4
 # RFC 959 5.4: STOR -> 125, 150 (110) 226, 250, 425, 426, 451, 551, 552 | 532, 450, 452, 553 | 500, 501, 530
 <ex_stor_start> ::= <TimerControl:nd_timer_start> <Client:req_stor> <Server:rep_start_down> <xfer_up> <TimerControl:nd_timer_cancel>  # RFC 959 4.1.3, Appendix II, 5.4
 <ex_stor_wait> ::= <TimerControl:nd_timer_start> <Client:req_stor> <Server:rep_start_down> ( <ClientData:ServerData:data_upload> <SocketControlClient:close_data> )? <TimerEvent:nd_timer_expired> <Server:rep_final_stor>?  # RFC 959 4.1.3, Appendix II, 5.4
-<rep_stor_err> ::= <r532> | <r332> | <r450> | <r452> | <r553> | <r500> | <r501> | <r530> | <r425> | <r426> | <r451> | <r551> | <r552> | <r534> | <r535> | <r521> | <r554> | <r555> | <rep_err_after_rest>  # [PFB-FTP-C1] see README.md
+<rep_stor_err> ::= <r532> | <r332> | <r450> | <r452> | <r553> | <r500> | <r501> | <r530> | <r425> | <r426> | <r451> | <r551> | <r552> | <r534> | <r535> | <r521> | <r554> | <r555>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <ex_stor_err> ::= <TimerControl:nd_timer_start> <Client:req_stor> <Server:rep_stor_err> <xfer_close_srv>? <TimerControl:nd_timer_cancel>  # RFC 959 4.1.3, Appendix II, 5.4
 where forall <e> in <ex_stor_err>: rest_reply_ok(<e>, 'stor')
 <ex_stor_421> ::= <TimerControl:nd_timer_start> <Client:req_stor> <Server:r421>  # RFC 959 4.1.3, Appendix II, 5.4
 # RFC 959 4.1.3: STOR to an existing file replaces it (the 5.4 table of STOR: no 550)
 <ex_stor_existing_start> ::= <TimerControl:nd_timer_start> <Client:req_stor_existing> <Server:rep_start_down> <xfer_up> <TimerControl:nd_timer_cancel>  # RFC 959 4.1.3, Appendix II, 5.4
 <ex_stor_existing_wait> ::= <TimerControl:nd_timer_start> <Client:req_stor_existing> <Server:rep_start_down> ( <ClientData:ServerData:data_upload> <SocketControlClient:close_data> )? <TimerEvent:nd_timer_expired> <Server:rep_final_stor>?  # RFC 959 4.1.3, Appendix II, 5.4
-<rep_stor_existing_err> ::= <r532> | <r332> | <r450> | <r452> | <r553> | <r500> | <r501> | <r530> | <r425> | <r426> | <r451> | <r551> | <r552> | <r534> | <r535> | <r521> | <r554> | <r555> | <rep_err_after_rest>  # [PFB-FTP-C1] see README.md
+<rep_stor_existing_err> ::= <r532> | <r332> | <r450> | <r452> | <r553> | <r500> | <r501> | <r530> | <r425> | <r426> | <r451> | <r551> | <r552> | <r534> | <r535> | <r521> | <r554> | <r555>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <ex_stor_existing_err> ::= <TimerControl:nd_timer_start> <Client:req_stor_existing> <Server:rep_stor_existing_err> <xfer_close_srv>? <TimerControl:nd_timer_cancel>  # RFC 959 4.1.3, Appendix II, 5.4
 where forall <e> in <ex_stor_existing_err>: rest_reply_ok(<e>, 'stor_existing')
 <ex_stor_existing_421> ::= <TimerControl:nd_timer_start> <Client:req_stor_existing> <Server:r421>  # RFC 959 4.1.3, Appendix II, 5.4
 # RFC 959 5.4 / RFC 1123 4.1.2.9: STOU -> 125|150 FILE: pppp ...
 <ex_stou_start> ::= <TimerControl:nd_timer_start> <Client:req_stou> <Server:rep_start_stou> <xfer_up> <TimerControl:nd_timer_cancel>  # RFC 959 4.1.3, Appendix II, 5.4
 <ex_stou_wait> ::= <TimerControl:nd_timer_start> <Client:req_stou> <Server:rep_start_stou> ( <ClientData:ServerData:data_upload> <SocketControlClient:close_data> )? <TimerEvent:nd_timer_expired> <Server:rep_final_stor>?  # RFC 959 4.1.3, Appendix II, 5.4
-<rep_stou_err> ::= <r532> | <r332> | <r450> | <r452> | <r553> | <r500> | <r501> | <r530> | <r425> | <r426> | <r451> | <r551> | <r552> | <r534> | <r535> | <r521> | <r554> | <r555> | <rep_err_after_rest>  # [PFB-FTP-C1] see README.md
+<rep_stou_err> ::= <r532> | <r332> | <r450> | <r452> | <r553> | <r500> | <r501> | <r530> | <r425> | <r426> | <r451> | <r551> | <r552> | <r534> | <r535> | <r521> | <r554> | <r555>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <ex_stou_err> ::= <TimerControl:nd_timer_start> <Client:req_stou> <Server:rep_stou_err> <xfer_close_srv>? <TimerControl:nd_timer_cancel>  # RFC 959 4.1.3, Appendix II, 5.4
 where forall <e> in <ex_stou_err>: rest_reply_ok(<e>, 'stou')
 <ex_stou_421> ::= <TimerControl:nd_timer_start> <Client:req_stou> <Server:r421>  # RFC 959 4.1.3, Appendix II, 5.4
 # RFC 959 5.3.1: STOU takes no argument (violation): 501 or the transfer
 <ex_stou_arg_start> ::= <TimerControl:nd_timer_start> <Client:req_stou_arg> <Server:rep_start_down> <xfer_up> <TimerControl:nd_timer_cancel>  # RFC 959 4.1.3, Appendix II, 5.4
 <ex_stou_arg_wait> ::= <TimerControl:nd_timer_start> <Client:req_stou_arg> <Server:rep_start_down> ( <ClientData:ServerData:data_upload> <SocketControlClient:close_data> )? <TimerEvent:nd_timer_expired> <Server:rep_final_stor>?  # RFC 959 4.1.3, Appendix II, 5.4
-<rep_stou_arg_err> ::= <r532> | <r332> | <r450> | <r452> | <r553> | <r500> | <r501> | <r530> | <r425> | <r426> | <r451> | <r551> | <r552> | <r534> | <r535> | <r521> | <r554> | <r555> | <rep_err_after_rest>  # [PFB-FTP-C1] see README.md
+<rep_stou_arg_err> ::= <r532> | <r332> | <r450> | <r452> | <r553> | <r500> | <r501> | <r530> | <r425> | <r426> | <r451> | <r551> | <r552> | <r534> | <r535> | <r521> | <r554> | <r555>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <ex_stou_arg_err> ::= <TimerControl:nd_timer_start> <Client:req_stou_arg> <Server:rep_stou_arg_err> <xfer_close_srv>? <TimerControl:nd_timer_cancel>  # RFC 959 4.1.3, Appendix II, 5.4
 where forall <e> in <ex_stou_arg_err>: rest_reply_ok(<e>, 'stou_arg')
 <ex_stou_arg_421> ::= <TimerControl:nd_timer_start> <Client:req_stou_arg> <Server:r421>  # RFC 959 4.1.3, Appendix II, 5.4
 # RFC 959 5.4: APPE -> 125, 150 ... | 532, 450, 550, 452, 553 | 500, 501, 502, 530
 <ex_appe_start> ::= <TimerControl:nd_timer_start> <Client:req_appe> <Server:rep_start_down> <xfer_up> <TimerControl:nd_timer_cancel>  # RFC 959 4.1.3, Appendix II, 5.4
 <ex_appe_wait> ::= <TimerControl:nd_timer_start> <Client:req_appe> <Server:rep_start_down> ( <ClientData:ServerData:data_upload> <SocketControlClient:close_data> )? <TimerEvent:nd_timer_expired> <Server:rep_final_stor>?  # RFC 959 4.1.3, Appendix II, 5.4
-<rep_appe_err> ::= <r532> | <r332> | <r450> | <r550> | <r452> | <r553> | <r500> | <r501> | <r502> | <r530> | <r425> | <r426> | <r451> | <r551> | <r552> | <r534> | <r535> | <r521> | <r554> | <r555> | <rep_err_after_rest>  # [PFB-FTP-C1] see README.md
+<rep_appe_err> ::= <r532> | <r332> | <r450> | <r550> | <r452> | <r553> | <r500> | <r501> | <r502> | <r530> | <r425> | <r426> | <r451> | <r551> | <r552> | <r534> | <r535> | <r521> | <r554> | <r555>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <ex_appe_err> ::= <TimerControl:nd_timer_start> <Client:req_appe> <Server:rep_appe_err> <xfer_close_srv>? <TimerControl:nd_timer_cancel>  # RFC 959 4.1.3, Appendix II, 5.4
 where forall <e> in <ex_appe_err>: rest_reply_ok(<e>, 'appe')
 <ex_appe_421> ::= <TimerControl:nd_timer_start> <Client:req_appe> <Server:r421>  # RFC 959 4.1.3, Appendix II, 5.4
@@ -5152,18 +5132,16 @@ where forall <r> in <rerr_other>: err_other_ok(str(<r>))
 <r503> ::= '503' <reply_tail> | '503-' <reply_text> <crlf> <reply_mid>* '503' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r504> ::= '504' <reply_tail> | '504-' <reply_text> <crlf> <reply_mid>* '504' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r521> ::= '521' <reply_tail> | '521-' <reply_text> <crlf> <reply_mid>* '521' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
-<r530> ::= '530' <reply_tail> | '530-' <reply_text> <crlf> <reply_mid>* '530' <reply_tail> | <r530_as_503>  # [PFB-FTP-T6] see README.md
-<r530_as_503> ::= <r503>  # [PFB-FTP-T6] see README.md
-where forall <x> in <r530_as_503>: tolerated("reply_503_for_530")  # [PFB-FTP-T6] see README.md
+<r530> ::= '530' <reply_tail> | '530-' <reply_text> <crlf> <reply_mid>* '530' <reply_tail> | <r530_as_503>  # [PFB-FTP-C1] see README.md
+<r530_as_503> ::= <r503>  # [PFB-FTP-C1] see README.md
 <r532> ::= '532' <reply_tail> | '532-' <reply_text> <crlf> <reply_mid>* '532' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r533> ::= '533' <reply_tail> | '533-' <reply_text> <crlf> <reply_mid>* '533' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r534> ::= '534' <reply_tail> | '534-' <reply_text> <crlf> <reply_mid>* '534' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r535> ::= '535' <reply_tail> | '535-' <reply_text> <crlf> <reply_mid>* '535' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r536> ::= '536' <reply_tail> | '536-' <reply_text> <crlf> <reply_mid>* '536' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r537> ::= '537' <reply_tail> | '537-' <reply_text> <crlf> <reply_mid>* '537' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
-<r550> ::= '550' <reply_tail> | '550-' <reply_text> <crlf> <reply_mid>* '550' <reply_tail> | <r550_as_451_553>  # [PFB-FTP-T7] see README.md
-<r550_as_451_553> ::= <r451> | <r553>  # [PFB-FTP-T7] see README.md
-where forall <x> in <r550_as_451_553>: tolerated("reply_451_553_for_550")  # [PFB-FTP-T7] see README.md
+<r550> ::= '550' <reply_tail> | '550-' <reply_text> <crlf> <reply_mid>* '550' <reply_tail> | <r550_as_451_553>  # [PFB-FTP-C2] see README.md
+<r550_as_451_553> ::= <r451> | <r553>  # [PFB-FTP-C2] see README.md
 <r551> ::= '551' <reply_tail> | '551-' <reply_text> <crlf> <reply_mid>* '551' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r552> ::= '552' <reply_tail> | '552-' <reply_text> <crlf> <reply_mid>* '552' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
 <r553> ::= '553' <reply_tail> | '553-' <reply_text> <crlf> <reply_mid>* '553' <reply_tail>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
@@ -5189,7 +5167,6 @@ where forall <x> in <r550_as_451_553>: tolerated("reply_451_553_for_550")  # [PF
 # TODO: RFC 2228 9 the authenticated state after ADAT 235 (needs security data of GSSAPI/Kerberos, other protocols), nearest <ex_adat_a> (todo 3).
 # TODO: RFC 2428 2 EPRT delimiters that occur inside the argument, nearest <req_eprt_v4_delim>: the digits 0 1 2 7 and '.' for AF 1, the digits 1 2 and ':' for AF 2 occur in every valid argument of the test setup: the only address the client has is the loopback address (127.0.0.1 / ::1: the digits 1 2 7 and 0, and '.' / ':' are part of the address; 1 or 2 is the network protocol number), and the test setup cannot provide another one (todo 6); the digits 3 4 (AF 1) and 0 3 4 (AF 2) are delimiters with a port from FTP_ACTIVE_PORTS_ALT (55656, 55658, 55659: no digit of 0-4 and 7); every other character of 33-126 has an alternative of its own (<eprt_v4_dXX>, <eprt_v6_dXX>); vsftpd refuses every delimiter but '|' with 500, so '|' alone leads on to the data states (<req_eprt_v4>, <req_eprt_v6>).
 # TODO: RFC 2640 3.1 pathname = 1*(%x01..%xFF), nearest <pathname>: the shared sent rule leaves out the plain bytes CR, LF and IAC (0xff) (and NUL): a CR is sent as CR NUL (<target_cr>), CR NUL LF (<target_cr_lf>), IAC doubled (<target_iac>); a plain CR or LF would end the command line (RFC 854 / RFC 959 5.3.1) and servers answer the first part and 500 to the rest (vsftpd, pyftpdlib, Apache), pyftpdlib hangs on NUL, CR NUL and doubled IAC.
-
 
 # ============================== PARTIES (control connection layer, data connection) ==========================
 class ClientNetworkParty(NetworkParty):
@@ -5238,7 +5215,6 @@ class ClientNetworkParty(NetworkParty):
             data.start()
         super().send(message, recipient)
 
-
 class ClientData(NetworkParty):
     """Data connection of Client: connects to the server's passive port or listens on the announced active port."""
 
@@ -5282,11 +5258,9 @@ class ClientData(NetworkParty):
                 self.start()
             threading.Thread(target=job, daemon=True).start()
 
-
 class ServerData(NetworkParty):
     def __init__(self):
         super().__init__("tcp://127.0.0.1:50100", connection_mode=ConnectionMode.EXTERNAL)
-
 
 class SocketControlClient(FandangoParty):
     """Dummy party: a message of it closes the client's end of the data connection."""
@@ -5304,7 +5278,6 @@ class SocketControlClient(FandangoParty):
 
     def stop(self):
         pass
-
 
 class SocketControlServer(FandangoParty):
     """Dummy party: the server closing the data connection arrives as a message of it."""

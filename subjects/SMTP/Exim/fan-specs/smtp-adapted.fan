@@ -4616,7 +4616,7 @@ where forall <x> in <exchange_pipeline_batch_mail_failed>: batch_enhanced_ok(<x>
 <rep_utf8_breaking_fail> ::= <rep_utf8_breaking_other> | <rep_501>
 # spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
 <rep_utf8_breaking_other> ::= <rep_fail>
-# [PFB-SMTP-C1] see README.md: constraint utf8_breaking_accepted_ok(<rep_utf8_breaking_ok>) removed
+where forall <r> in <rep_utf8_breaking_ok>: tolerated("utf8_accepted_without_smtputf8") or utf8_breaking_accepted_ok(<r>)  # [PFB-SMTP-T6] see README.md
 where forall <r> in <rep_utf8_breaking_other>: reply_code(<r>) != '501'  # [PFB-SMTP-C1] see README.md
 # spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
 <rep_ehlo_utf8_ok> ::= <rep_ehlo_ok>
@@ -4624,7 +4624,7 @@ where forall <r> in <rep_utf8_breaking_other>: reply_code(<r>) != '501'  # [PFB-
 <rep_ehlo_utf8_fail> ::= <rep_ehlo_utf8_other> | <rep_501>
 # spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
 <rep_ehlo_utf8_other> ::= <rep_fail>
-# [PFB-SMTP-C1] see README.md: constraint ehlo_utf8_accepted_ok(<rep_ehlo_utf8_ok>) removed
+where forall <r> in <rep_ehlo_utf8_ok>: tolerated("utf8_accepted_without_smtputf8") or ehlo_utf8_accepted_ok(<r>)  # [PFB-SMTP-T6] see README.md
 where forall <r> in <rep_ehlo_utf8_other>: reply_code(<r>) != '501'  # [PFB-SMTP-C1] see README.md
 # spec: does not offer SMTPUTF8 (no extension overrides 4.1.2 then); before that, and with SMTPUTF8 offered, every rep
 <rep_refused_expn_wrong> ::= <rep_251> | <rep_252> | <rep_fail> | <rep_521>
