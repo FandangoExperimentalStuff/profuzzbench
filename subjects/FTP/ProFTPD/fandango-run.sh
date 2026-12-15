@@ -37,14 +37,7 @@ if [ $FUZZER = "fandango" ]; then
 
   #Coverage of the seeds of the seed-based fuzzers followed by the Fandango sessions, to compare with them
   cd $WORKDIR/proftpd-gcov
-  SEEDED=$(mktemp -d)
-  mkdir ${SEEDED}/replayable-queue
-  cp ${WORKDIR}/in-ftp-replay/*.raw ${SEEDED}/replayable-queue/
-  touch -d @$(sed -n 's/^start_time *: *//p' ${WORKDIR}/${TARGET_DIR}/${OUTDIR}/fuzzer_stats) ${SEEDED}/replayable-queue/*.raw
-  cp -p ${WORKDIR}/${TARGET_DIR}/${OUTDIR}/replayable-queue/id* ${SEEDED}/replayable-queue/ 2>/dev/null
-  cp -pr ${WORKDIR}/${TARGET_DIR}/${OUTDIR}/replayable-queue-trees ${SEEDED}/ 2>/dev/null
-  measure-queue-coverage ${SEEDED}/replayable-queue ${WORKDIR}/${TARGET_DIR}/${OUTDIR}/cov_over_time_with_seeds.csv ${SKIPCOUNT}
-  rm -rf ${SEEDED}
+  measure-queue-coverage ${WORKDIR}/${TARGET_DIR}/${OUTDIR}/replayable-queue ${WORKDIR}/${TARGET_DIR}/${OUTDIR}/cov_over_time_with_seeds.csv ${SKIPCOUNT} with-seeds
 
   #Step-3. Save the result to the ${WORKDIR} folder
   #Tar all results to a file

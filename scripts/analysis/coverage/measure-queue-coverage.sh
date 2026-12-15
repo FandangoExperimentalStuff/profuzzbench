@@ -1,5 +1,5 @@
 #!/bin/bash
-# Usage: measure-queue-coverage <queue-dir> <coverage-csv> <sessions-per-sample>
+# Usage: measure-queue-coverage <queue-dir> <coverage-csv> <sessions-per-sample> [with-seeds]
 # Replays every framed session file of <queue-dir> once, in the order the fuzzer saved them, against the gcov build
 # described by coverage-replay.env (from its client port LOCAL_PORT, if set) and writes the coverage over time to <coverage-csv>, in the cov_over_time.csv format of ProFuzzBench,
 # and the line coverage per file after the last session next to it, as gcovr JSON (<coverage-csv> with _lines.json for .csv)
@@ -8,6 +8,7 @@
 # played it, through the party classes of the spec SIDE_PARTY_SPEC
 # (default: the .fan file in $WORKDIR/fan-specs) and its settings in the .env files next to it, run by the Python of
 # Fandango's image (SIDE_PARTY_PYTHON, default /home/ubuntu/fandango/bin/python).
+# with-seeds: replays the seed files of SEED_DIR first, stamped with the start time in the fuzzer_stats next to <queue-dir>.
 set -eu
 
 QUEUE=$1
@@ -15,6 +16,7 @@ COVERAGE_CSV=$2
 LINE_COVERAGE_JSON=${COVERAGE_CSV%.csv}_lines.json
 LINE_COVERAGE_HTML=${COVERAGE_CSV%.csv}_html
 SESSIONS_PER_SAMPLE=$3
+SEED_MODE=${4:-}
 COVERAGE_REPLAY_ENV=${COVERAGE_REPLAY_ENV:-$WORKDIR/coverage-replay.env}
 DRIVER_PYTHON=${DRIVER_PYTHON:-/home/ubuntu/driver/bin/python}
 SUT_LD_PRELOAD=${LD_PRELOAD:-}
@@ -22,6 +24,20 @@ unset LD_PRELOAD
 
 source "$COVERAGE_REPLAY_ENV"
 GCOV_ROOT=$(eval echo "$GCOV_ROOT")
+if [ "$SEED_MODE" = "with-seeds" ]; then
+  SEEDED=$(mktemp -d)/replayable-queue
+  mkdir -p "$SEEDED"
+  cp "$WORKDIR/$SEED_DIR"/*.raw "$SEEDED/"
+  touch -d "@$(sed -n 's/^start_time *: *//p' "$(dirname "$QUEUE")/fuzzer_stats")" "$SEEDED"/*.raw
+  cp -p "$QUEUE"/id* "$SEEDED/" 2>/dev/null || true
+  if [ -d "${QUEUE%/}-trees" ]; then
+    cp -pr "${QUEUE%/}-trees" "$SEEDED-trees"
+  fi
+  QUEUE=$SEEDED
+elif [ -n "$SEED_MODE" ]; then
+  echo "unknown seed mode: $SEED_MODE" >&2
+  exit 1
+fi
 DRIVER_OUT=$(mktemp -d)/replay-out
 
 cd "$WORKDIR/$GCOV_DIR"

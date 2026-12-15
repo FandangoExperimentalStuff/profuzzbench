@@ -14,8 +14,25 @@ import time
 from pathlib import Path
 
 PFBENCH = Path(__file__).resolve().parents[3]
-MEASURE_ARCHIVE_COVERAGE = PFBENCH / "scripts" / "analysis" / "coverage" / "measure_archive_coverage.sh"
-COVERAGE_NAMES = ("cov_over_time.csv", "cov_over_time_lines.json", "cov_over_time_html")
+MEASURE_QUEUE_COVERAGE = PFBENCH / "scripts" / "analysis" / "coverage" / "measure-queue-coverage.sh"
+DRIVER_SOURCE = PFBENCH.parent / "fandango-driver" / "src"
+SESSIONS_PER_SAMPLE = 5
+COVERAGE_PREFIX = "cov_over_time"
+MEASURE_IN_CONTAINER = f"""
+set -eu
+for DRIVER_PYTHON in /home/ubuntu/driver/bin/python /home/ubuntu/fandango/bin/python; do
+  if [ -x "$DRIVER_PYTHON" ]; then break; fi
+done
+export DRIVER_PYTHON
+EXTRACTED=$(mktemp -d)
+tar -xzf /opt/archive.tar.gz -C "$EXTRACTED" --wildcards "*/replayable-queue/*" "*/fuzzer_stats"
+tar -xzf /opt/archive.tar.gz -C "$EXTRACTED" --wildcards "*/replayable-queue-trees/*" 2>/dev/null || true
+QUEUE=$(find "$EXTRACTED" -type d -name replayable-queue | head -1)
+measure-queue-coverage "$QUEUE" /opt/output/cov_over_time.csv {SESSIONS_PER_SAMPLE}
+if [ -d "$QUEUE-trees" ]; then
+  measure-queue-coverage "$QUEUE" /opt/output/cov_over_time_with_seeds.csv {SESSIONS_PER_SAMPLE} with-seeds
+fi
+"""
 ARCHIVE_NAME = re.compile(r"^out-(?P<target>.+)-(?P<fuzzer>aflnet|stateafl|fandango)_\d+\.tar\.gz$")
 MEASUREMENTS_DIRECTORY_NAME = ".remeasure"
 
@@ -30,23 +47,46 @@ class ResultArchive:
     def image(self) -> str:
         return self.target if self.fuzzer == "aflnet" else f"{self.target}-{self.fuzzer}"
 
-    def subject(self) -> str:
+    def subject_directory(self) -> Path:
         key = re.sub(r"[^a-z0-9]", "", self.target)
         for env in (PFBENCH / "subjects").glob("*/*/coverage-replay.env"):
             if re.sub(r"[^a-z0-9]", "", env.parent.name.lower()) == key:
-                return str(env.parent.relative_to(PFBENCH / "subjects"))
+                return env.parent
         raise KeyError(f"no subject with coverage-replay.env for target {self.target}")
 
+    def measure_command(self, measured: Path, cpuset: str) -> list[str]:
+        """Runs measure-queue-coverage of the working tree on the archive's queue in its fuzzer's image, as its run did
+        at the end, with the driver and the specs of the working tree."""
+        subject = self.subject_directory()
+        return ["docker", "run", "--rm", f"--cpuset-cpus={cpuset}",
+                "-v", f"{subject / 'coverage-replay.env'}:/opt/coverage-replay.env:ro",
+                "-v", f"{MEASURE_QUEUE_COVERAGE}:/home/ubuntu/experiments/measure-queue-coverage:ro",
+                "-v", f"{self.path.resolve()}:/opt/archive.tar.gz:ro",
+                "-v", f"{DRIVER_SOURCE}:/opt/driver:ro",
+                "-v", f"{subject / 'fan-specs'}:/opt/fan-specs:ro",
+                "-v", f"{measured.resolve()}:/opt/output",
+                "-e", "PYTHONPATH=/opt/driver",
+                "-e", "COVERAGE_REPLAY_ENV=/opt/coverage-replay.env",
+                "-e", "SIDE_PARTY_SPEC=/opt/fan-specs/" + self.spec_name(subject),
+                self.image, "/bin/bash", "-c", MEASURE_IN_CONTAINER]
+
+    @staticmethod
+    def spec_name(subject: Path) -> str:
+        specs = sorted(path.name for path in (subject / "fan-specs").glob("*.fan"))
+        return specs[0] if specs else ""
+
     def copy_with_coverage(self, measured: Path, destination: Path) -> None:
-        """Writes the archive to destination with the coverage files replaced by those in measured."""
+        """Writes the archive to destination with each coverage file and directory replaced by the one in measured."""
+        replaced = {path.name for path in measured.iterdir() if path.name.startswith(COVERAGE_PREFIX)}
         with tarfile.open(self.path) as source, tarfile.open(destination, "w:gz", compresslevel=6) as copy:
             top = ""
             for member in source:
                 top = top or Path(member.name).parts[0]
-                if Path(member.name).relative_to(top).parts[:1] in [(name,) for name in COVERAGE_NAMES]:
+                relative_parts = Path(member.name).relative_to(top).parts
+                if relative_parts and relative_parts[0] in replaced:
                     continue
                 copy.addfile(member, source.extractfile(member) if member.isfile() else None)
-            for name in COVERAGE_NAMES:
+            for name in sorted(replaced):
                 copy.add(measured / name, arcname=f"{top}/{name}")
 
 
@@ -112,11 +152,10 @@ class CampaignRemeasure:
         log_path = measured.parent / f"{measured.name}.log"
         started = time.monotonic()
         self._report(f"START  {archive.path.relative_to(self.input_directory)} core={core} image={archive.image}")
-        command = [str(MEASURE_ARCHIVE_COVERAGE), archive.subject(), archive.image, str(archive.path), str(measured)]
-        environment = {**os.environ, "COVERAGE_CPUSET": f"{core},{core + self.sibling_offset}"}
+        command = archive.measure_command(measured, f"{core},{core + self.sibling_offset}")
         with log_path.open("w") as log:
-            completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=environment)
-        if completed.returncode != 0 or not all((measured / name).exists() for name in COVERAGE_NAMES):
+            completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
+        if completed.returncode != 0 or not (measured / "cov_over_time.csv").exists():
             self._report(f"FAILED {archive.path.name}, see {log_path}")
             return
         unfinished = measured.parent / f"{measured.name}.tar.gz.unfinished"
@@ -141,9 +180,10 @@ def cores_of(text: str) -> list[int]:
 
 def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        description="Measures the coverage of every result archive in INPUT again with measure_archive_coverage.sh of "
-                    "the working tree, in the image of its fuzzer, and writes the archive with the new cov_over_time.csv, "
-                    "_lines.json and _html/ to the same place in OUTPUT; the other files of INPUT are copied. "
+        description="Measures the coverage of every result archive in INPUT again with measure-queue-coverage of the "
+                    "working tree, in the image of its fuzzer, as the run did at its end (Fandango also with the seeds), "
+                    "and writes the archive with the new coverage files to the same place in OUTPUT; the other files "
+                    "of INPUT are copied. "
                     "Archives already in OUTPUT are skipped, so a stopped run goes on where it stopped.")
     parser.add_argument("input", type=Path, help="results directory of a campaign, e.g. results/campaign-1")
     parser.add_argument("output", type=Path, help="directory for the remeasured results")
