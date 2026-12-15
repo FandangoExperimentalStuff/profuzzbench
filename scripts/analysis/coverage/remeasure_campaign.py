@@ -29,7 +29,7 @@ tar -xzf /opt/archive.tar.gz -C "$EXTRACTED" --wildcards "*/replayable-queue/*" 
 tar -xzf /opt/archive.tar.gz -C "$EXTRACTED" --wildcards "*/replayable-queue-trees/*" 2>/dev/null || true
 QUEUE=$(find "$EXTRACTED" -type d -name replayable-queue | head -1)
 measure-queue-coverage "$QUEUE" /opt/output/cov_over_time.csv {SESSIONS_PER_SAMPLE}
-if [ -d "$QUEUE-trees" ]; then
+if tar -tzf /opt/archive.tar.gz | grep -q "/cov_over_time_with_seeds.csv$"; then
   measure-queue-coverage "$QUEUE" /opt/output/cov_over_time_with_seeds.csv {SESSIONS_PER_SAMPLE} with-seeds
 fi
 """
@@ -56,7 +56,8 @@ class ResultArchive:
 
     def measure_command(self, measured: Path, cpuset: str) -> list[str]:
         """Runs measure-queue-coverage of the working tree on the archive's queue in its fuzzer's image, as its run did
-        at the end, with the driver and the specs of the working tree."""
+        at the end, with the driver and the specs of the working tree; also with the seeds if the archive holds a
+        coverage with the seeds."""
         subject = self.subject_directory()
         return ["docker", "run", "--rm", f"--cpuset-cpus={cpuset}",
                 "-v", f"{subject / 'coverage-replay.env'}:/opt/coverage-replay.env:ro",
@@ -181,7 +182,8 @@ def cores_of(text: str) -> list[int]:
 def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(
         description="Measures the coverage of every result archive in INPUT again with measure-queue-coverage of the "
-                    "working tree, in the image of its fuzzer, as the run did at its end (Fandango also with the seeds), "
+                    "working tree, in the image of its fuzzer, as the run did at its end, also with the seeds where "
+                    "the archive has a coverage with them, "
                     "and writes the archive with the new coverage files to the same place in OUTPUT; the other files "
                     "of INPUT are copied. "
                     "Archives already in OUTPUT are skipped, so a stopped run goes on where it stopped.")
