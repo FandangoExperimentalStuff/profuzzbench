@@ -5,7 +5,7 @@
 #   archive: a result archive of AFLNet, StateAFL or Fandango with a replayable-queue
 #   with-seeds: replay the seed files of the subject first, stamped with the start time of the fuzzer
 #   COVERAGE_CPUSET (environment, optional): the CPUs the replay container runs on, e.g. 6,7,14,15
-#   side messages of a Fandango archive (see measure-queue-coverage.sh) are played with the .fan
+#   sessions of a Fandango archive with a session tree (see measure-queue-coverage.sh) are played with the .fan
 #     file in subjects/<subject>/fan-specs of the working tree
 # Writes <output-dir>/cov_over_time.csv (or cov_over_time_with_seeds.csv) with measure-queue-coverage of the working tree,
 # with the line coverage next to it as _lines.json and _html/.
@@ -70,6 +70,6 @@ if [ "$SEED_MODE" = "with-seeds" ]; then
   COVERAGE_FILE=cov_over_time_with_seeds.csv
 fi
 /opt/measure-queue-coverage "$QUEUE" "/opt/output/$COVERAGE_FILE" "$SESSIONS_PER_SAMPLE" > /tmp/replay.log 2>&1 || { tail -n 20 /tmp/replay.log; exit 1; }
-grep -h "side messages:" /tmp/replay.log || true
+grep -h "session trees:" /tmp/replay.log || true
 tail -n 1 /tmp/replay.log
 '

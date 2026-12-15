@@ -4,8 +4,8 @@
 # described by coverage-replay.env (from its client port LOCAL_PORT, if set) and writes the coverage over time to <coverage-csv>, in the cov_over_time.csv format of ProFuzzBench,
 # and the line coverage per file after the last session next to it, as gcovr JSON (<coverage-csv> with _lines.json for .csv)
 # and as HTML report (<coverage-csv> with _html/index.html for .csv), which leaves out the files whose source is missing.
-# Where <queue-dir>-trees/ holds the session trees (Fandango's queues), the replay hands the recorded messages of the spec's
-# parties beside the network party and its timer expiries to the party classes of the spec SIDE_PARTY_SPEC
+# Where <queue-dir>-trees/ holds the session trees (Fandango's queues), the replay plays each session's tree, as Fandango
+# played it, through the party classes of the spec SIDE_PARTY_SPEC
 # (default: the .fan file in $WORKDIR/fan-specs) and its settings in the .env files next to it, run by the Python of
 # Fandango's image (SIDE_PARTY_PYTHON, default /home/ubuntu/fandango/bin/python).
 set -eu
