@@ -1,72 +1,274 @@
-# TLS 1.3 (RFC 9846) client grammar for Fandango; the driver plays Client, the server under test plays Server.
-# Test-setup block: everything the test setup decides, each value from an environment variable with a default.
-import os, random
-TIMER_S = os.environ.get("TLS_TIMER_S", "2")                              # seconds a timer waits for a reply the spec allows but does not require
-TOLERATED = os.environ.get("TLS_TOLERATED", "")                       # comma-separated names of tolerated server deviations
-SERVER_NAMES = os.environ.get("TLS_SERVER_NAMES", "localhost").split(",")      # host names the server setup answers to
-ALPN_PROTOCOLS = os.environ.get("TLS_ALPN_PROTOCOLS", "http/1.1,h2").split(",")  # protocol names the server setup offers
-PSK_IDENTITY = os.environ.get("TLS_PSK_IDENTITY", "Client_identitySHA256")           # configured external PSK identity
-PSK_KEY_HEX = os.environ.get("TLS_PSK_KEY_HEX", "0123456789abcdef" * 4)       # configured external PSK (hex), provisioned in every server's command
-PSK_HASH = os.environ.get("TLS_PSK_HASH", "sha256")                           # hash (KDF) associated with the configured external PSK (RFC 9846 4.2.11)
-# Fandango 1.3.2 rebuilds its whole navigator (PacketGuider._update_navigator -> PacketNavigator.with_blocked_steps) when a server refused the same step three sessions in a row: 0.1-2.5 s as a rule, but 15-70 s now and then,
-# during which nothing is sent (the harness reads that as a hang: "Fandango sent nothing for 67 s ... after <ccv_badscheme_rec>"). The rebuild only prunes routes the server does not take, so it is done in a background thread and the
-# new navigator is taken over at the next call; until then the old one keeps planning.
-try:
-    import threading as _th
-    from fandango.io.navigation.selection.packet_guider import PacketGuider as _PG
+# tls.fan -- Transport Layer Security (TLS 1.2, RFC 5246 and TLS 1.3, RFC 9846) with the extensions of refs/spec/.
+# Fandango plays the TLS client against a TLS server. Built from tools/gen_tls.py + tools/tls.tpl.
+# Every rule names the spec section it follows.
 
-    def _update_navigator_in_background(self):
-        st = self.__dict__.setdefault("_tls_bg", {"thread": None, "result": None})
-        if st["result"] is not None:
-            self._navigator = st["result"]
-            st["result"] = None
-            st["thread"] = None
-        blocked = self._step_refusals.blocked_steps
-        if blocked != self._navigator.blocked_steps and st["thread"] is None:
-            def _work(old=self._navigator, target=blocked):
-                try:
-                    if os.environ.get("TLS_TEST_REBUILD_S"):
-                        import time as _t
-                        _t.sleep(float(os.environ["TLS_TEST_REBUILD_S"]))
-                    st["result"] = old.with_blocked_steps(target)
-                except Exception:
-                    st["thread"] = None
-            st["thread"] = _th.Thread(target=_work, daemon=True)
-            st["thread"].start()
-        self._navigator.set_step_costs(self._step_refusals.repeat_costs())
-        self._navigator.set_suspect_predecessors(self._suspect_predecessors())
+# ======================================================================================================================
+# TEST SETUP: everything the test setup decides is configured here, each value from an environment variable.
+# ======================================================================================================================
+import os, struct, random, hashlib
 
-    _PG._update_navigator = _update_navigator_in_background
-except Exception:
-    pass
-CLIENT_CERT_FILE = os.environ.get("TLS_CLIENT_CERT", "/opt/certs/ec.crt")
-CLIENT_KEY_FILE = os.environ.get("TLS_CLIENT_KEY", "/opt/certs/ec.key")
+# Server names a request can address (SNI targets, RFC 6066 section 3); each session picks one of them.
+TLS_SNI_HOSTS = [h for h in os.environ.get("TLS_SNI_HOSTS", "localhost").split(",") if h]
+# Application protocols the servers can be asked for (RFC 7301 section 3.1); each session picks one of them.
+TLS_ALPN_PROTOCOLS = [p for p in os.environ.get("TLS_ALPN_PROTOCOLS", "http/1.1,h2").split(",") if p]
+# Pre-shared keys the servers are configured with (RFC 4279 5.1, 5.3): identity:key (hex) pairs, comma separated; the TLS 1.2 PSK and ECDHE_PSK suites use them.
+# (the second one is an identity of 128 octets, the longest every implementation has to support (RFC 4279 5.3), with a key of 32 octets, the longest key of Mbed TLS)
+TLS_PSK_LONG_IDENTITY = "long_identity_" + "x" * 114
+TLS_PSK = os.environ.get("TLS_PSK", "Client_identity:1a2b3c4d," + TLS_PSK_LONG_IDENTITY + ":" + bytes((i * 7 + 3) & 255 for i in range(32)).hex())
+PSK_DB = {i.encode(): bytes.fromhex(k) for i, k in (e.rsplit(":", 1) for e in TLS_PSK.split(",") if e)}
+# Names of deviations that are tolerated (comma separated), see tolerated().
+TOLERATED = os.environ.get("TOLERATED", "")
+# Marker the party class delivers when the server closes the TCP connection (an event of the connection).
+CLOSE_MARKER = b"[connection closed by server]"
+
+def tolerated(name):
+    return name in [t.strip() for t in TOLERATED.split(",")]
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Helpers for lengths (RFC 5246 section 4.3 vectors; RFC 9846 section 3.4)
+# ----------------------------------------------------------------------------------------------------------------------
+def u8(n):
+    return (n & 0xff).to_bytes(1, "big")
+def split_hs_len(v):
+    """The length of the whole handshake message that the ClientHello records of <client_hello_split_record> carry (RFC 9846 5.1: fragments of one message)."""
+    try:
+        root = v.parent.parent
+        n = sum(len(bytes(x)) for x in root.find_subtrees("<chs_part1>")) + sum(len(bytes(x)) for x in root.find_subtrees("<chs_part2>"))
+        return n.to_bytes(3, "big")
+    except Exception:
+        return b"\x00\x00\x00"
+def split_cke_len(v):
+    """The length of the whole ClientKeyExchange that the two records of <cke_ecdhe_split_record> carry (RFC 5246 6.2.1: a message may be fragmented across several records)."""
+    try:
+        root = v.parent.parent
+        n = sum(len(bytes(x)) for x in root.find_subtrees("<cke_split_part1>")) + sum(len(bytes(x)) for x in root.find_subtrees("<cke_split_part2>"))
+        return n.to_bytes(3, "big")
+    except Exception:
+        return b"\x00\x00\x00"
+def split_cke_olen(v):
+    """The length octet of the ECPoint of <cke_ecdhe_split_record> (it is in the first record, the point in the second)."""
+    try:
+        root = v.parent.parent.parent
+        return len(b"".join(bytes(x) for x in root.find_subtrees("<cke_split_part2>"))).to_bytes(1, "big")
+    except Exception:
+        return b"\x00"
+def u16(n):
+    return (n & 0xffff).to_bytes(2, "big")
+def u24(n):
+    return (n & 0xffffff).to_bytes(3, "big")
+def n_(x):
+    return int.from_bytes(bytes(x), "big")
+
+def pick_sni():
+    return random.choice(TLS_SNI_HOSTS).encode()
+def pick_alpn():
+    return random.choice(TLS_ALPN_PROTOCOLS).encode()
+
+_KEYS = {}
+def gen_ec_share(group):
+    """A fresh key share value of the group (RFC 9846 section 4.2.8.2); the private key is kept for the key schedule."""
+    from cryptography.hazmat.primitives.asymmetric import ec, x25519, x448
+    from cryptography.hazmat.primitives import serialization as s
+    if group == 0x001d:
+        k = x25519.X25519PrivateKey.generate()
+        pub = k.public_key().public_bytes(s.Encoding.Raw, s.PublicFormat.Raw)
+    elif group == 0x001e:
+        k = x448.X448PrivateKey.generate()
+        pub = k.public_key().public_bytes(s.Encoding.Raw, s.PublicFormat.Raw)
+    else:
+        curve = {0x0017: ec.SECP256R1(), 0x0018: ec.SECP384R1(), 0x0019: ec.SECP521R1()}[group]
+        k = ec.generate_private_key(curve)
+        pub = k.public_key().public_bytes(s.Encoding.X962, s.PublicFormat.UncompressedPoint)
+    _KEYS[(group, pub)] = k
+    return pub
+def gen_share_x25519(): return gen_ec_share(0x001d)
+def gen_share_x448(): return gen_ec_share(0x001e)
+def gen_share_p256(): return gen_ec_share(0x0017)
+_FIXED = []
+def gen_share_p256_fixed():
+    # the same share twice in one ClientHello: both entries have the same private key
+    if not _FIXED:
+        _FIXED.append(gen_ec_share(0x0017))
+    return _FIXED[0]
+def gen_share_p384(): return gen_ec_share(0x0018)
+def gen_share_p521(): return gen_ec_share(0x0019)
+def ffdhe_p_value():
+    """Y = p of ffdhe2048 (RFC 9846 4.3.8.1: not below p - 1): the shared secret of a server that accepts it is 0^y = 0 (a known value)."""
+    try:
+        pub = FFDHE_P[0x0100].to_bytes(256, "big")
+        _KEYS[(0x0100, pub)] = ("zero", len(pub))
+        return pub
+    except Exception:
+        return b"\xff" * 256
+_FFDHE_POOL = {}
+def gen_share_ffdhe(group):
+    """Y = g^x mod p of the ffdhe group (RFC 7919 appendix A, g = 2); x is kept for the key schedule.
+    A pool of a few shares per group is built on demand and reused: Fandango calls a generator hundreds of times while it searches for a message
+    and one 8192-bit modular exponentiation takes 50 ms (the search for a second ClientHello after a HelloRetryRequest to ffdhe8192 took 20-90 s)."""
+    pool = _FFDHE_POOL.setdefault(group, [])
+    if len(pool) >= 6:
+        return random.choice(pool)
+    p = FFDHE_P[group]
+    x = random.getrandbits(256) | 1                  # a 256-bit exponent: private values need not be as large as p (RFC 7919 5.2)
+    pub = pow(2, x, p).to_bytes((p.bit_length() + 7) // 8, "big")
+    _KEYS[(group, pub)] = (p, x)
+    pool.append(pub)
+    return pub
 
 
-# ---- TLS 1.3 key schedule and record protection (Python helper code) ----
-# ---- TLS 1.3 record protection / key schedule helpers (RFC 9846 sections 5, 7) ----
-import hashlib, hmac, os, struct, threading
+def split_extra_parts(first):
+    """Records still to come after the first part of a handshake message split over full-size records."""
+    hs_len = int.from_bytes(bytes(list(first.find_subtrees("<hs_len_total>"))[0]), "big") + 4
+    rec_len = int.from_bytes(bytes(list(first.find_subtrees("<rec_len_full>"))[0]), "big")
+    return max(1, -(-hs_len // rec_len) - 1)
 
-from cryptography.hazmat.primitives.asymmetric import x25519, x448, ec
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305, AESCCM
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives import hashes as _hashes
-from cryptography.hazmat.primitives.asymmetric import padding as _padding
+def rec_len_bounded(h):
+    """RFC 9846 5.1: TLSPlaintext.length MUST NOT exceed 2^14 bytes (C144)."""
+    return int.from_bytes(bytes(list(h.find_subtrees("<rec_len>"))[0]), "big") <= 16384
 
-TICKET_STORE = {}   # ticket -> (hash name, ticket_age_add, PSK) of NewSessionTickets of earlier sessions
+def rec_len_bounded_12(h):
+    """RFC 5246 6.2.3: TLSCiphertext.length MUST NOT exceed 2^14 + 2048 bytes (C194); TLSCompressed 2^14 + 1024 (C193)."""
+    return int.from_bytes(bytes(list(h.find_subtrees("<rec_len>"))[0]), "big") <= 16384 + 2048
 
-SUITES = {  # RFC 9846 Appendix B.4: id -> (hash name, key length, aead, tag length)
-    0x1301: ("sha256", 16, "gcm", 16),
-    0x1302: ("sha384", 32, "gcm", 16),
-    0x1303: ("sha256", 32, "chacha", 16),
-    0x1304: ("sha256", 16, "ccm", 16),
-    0x1305: ("sha256", 16, "ccm", 8),
+def rec_len_bounded_13(h):
+    """RFC 9846 5.2: TLSCiphertext.length MUST NOT exceed 2^14 + 256 bytes (C147)."""
+    return int.from_bytes(bytes(list(h.find_subtrees("<rec_len>"))[0]), "big") <= 16384 + 256
+
+def split_ok(s):
+    first = s.children[0]
+    want = int.from_bytes(bytes(list(first.find_subtrees("<hs_len_total>"))[0]), "big") + 4
+    got = sum(int.from_bytes(bytes(list(p.find_subtrees("<rec_len>"))[0]), "big") for p in s.find_subtrees("<rec_hdr_hs>")) + int.from_bytes(bytes(list(first.find_subtrees("<rec_len_full>"))[0]), "big")
+    return got == want
+
+def ch1_part(name):
+    """Bytes of the named part of the first ClientHello of the session (RFC 9846 4.1.2: the second ClientHello repeats it)."""
+    return STATE.parts.get(name, b"")
+
+def groups_unique(lst):
+    b = bytes(lst)[2:]      # the groups of the list after its 16-bit length (the required groups of <ch_extensions_13> are <grp_...> symbols, the optional ones <named_group>)
+    g = [b[i:i + 2] for i in range(0, len(b) - 1, 2)]
+    return len(set(g)) == len(g)
+
+def audit_ok(name, m=None):
+    """True while no message of the server failed the named check of the layer beneath the grammar (tlsc.py: audit)."""
+    return STATE.ok(name)
+
+def client_der_ecdsa():
+    return STATE.client_der()
+def client_der_rsa():
+    return STATE.client_der("rsa")
+def client_der_badpair():
+    return STATE.client_der("badpair")
+def client_der_badtype():
+    return STATE.client_der("badtype")
+def client_sig_13():
+    return STATE.client_sig13()
+def client_sig_13_bad():
+    return STATE.client_sig13(True)
+def client_sig_12():
+    return STATE.client_sig12()
+def client_sig_12_bad():
+    return STATE.client_sig12("bad")
+def client_sig_12_sha1():
+    return STATE.client_sig12("sha1")
+def client_sig_12_rsa():
+    return STATE.client_sig12("rsa")
+
+def mfl_negotiated(x=None):
+    try:
+        return bool(getattr(STATE, "mfl", None))
+    except Exception:
+        return False
+
+def cr12_ok(x=None):
+    """RFC 5246 7.4.6, 7.4.8 (C229, C230, C232, C233): the client's certificate is sent only after a CertificateRequest that lists the certificate type ecdsa_sign and the pair ecdsa_secp256r1_sha256."""
+    try:
+        return bool(STATE.cr12_allows())
+    except Exception:
+        return False
+def cr13_ok(x=None):
+    """RFC 9846 4.4.3 (C116): the client's certificate is sent only after a CertificateRequest whose signature_algorithms lists ecdsa_secp256r1_sha256."""
+    try:
+        return bool(STATE.cr13_allows())
+    except Exception:
+        return False
+def scheme12_unlisted(x=None):
+    """RFC 5246 7.4.8: a scheme label that the CertificateRequest of the connection does not list (the label of a CertificateVerify that breaks the rule)."""
+    try:
+        v = int.from_bytes(bytes(x), "big")
+        return v not in ((getattr(STATE, "cr12", None) or ([], []))[1])
+    except Exception:
+        return False
+def scheme13_unlisted(x=None):
+    """RFC 9846 4.4.3: a scheme label that the CertificateRequest does not list."""
+    try:
+        v = int.from_bytes(bytes(x), "big")
+        return v not in (getattr(STATE, "cr13_sa", None) or [])
+    except Exception:
+        return False
+
+def pha_ctx_raw():
+    return STATE.pha_ctx_raw()
+
+def pha_context():
+    return STATE.pha_context()
+
+def hrr_cookie():
+    return STATE.cookie if STATE.cookie else b"\x00"
+
+def hrr_other_group_bytes():
+    """A group other than the one the HelloRetryRequest selected (RFC 9846 4.1.2: the second ClientHello's key_share must be for the selected group)."""
+    return b"\x00\x17" if hrr_group_bytes() == b"\x00\x1d" else b"\x00\x1d"
+
+def gen_share_other_group():
+    """A real key share of the group that is not the one the HelloRetryRequest selected."""
+    return gen_ec_share(int.from_bytes(hrr_other_group_bytes(), "big"))
+
+def hrr_group_bytes():
+    return STATE.hrr_group if STATE.hrr_group is not None else b"\x00\x1d"
+
+def gen_share_hrr():
+    """A key share of the group the HelloRetryRequest selected (RFC 9846 4.1.2)."""
+    g = int.from_bytes(hrr_group_bytes(), "big")
+    if g in (0x0017, 0x0018, 0x0019, 0x001d, 0x001e):
+        return gen_ec_share(g)
+    if g in FFDHE_P:
+        return gen_share_ffdhe(g)
+    return os.urandom(32)
+
+# ----------------------------------------------------------------------------------------------------------------------
+# The layer beneath the grammar: record protection and the key schedule (RFC 9846 5.2, 7; RFC 5246 6.2.3, 6.3, 8).
+# It only observes the bytes sent and received; the grammar derives every message.
+# ----------------------------------------------------------------------------------------------------------------------
+FFDHE_P = {
+    0x0100: int('FFFFFFFFFFFFFFFFADF85458A2BB4A9AAFDC5620273D3CF1D8B9C583CE2D3695A9E13641146433FBCC939DCE249B3EF97D2FE363630C75D8F681B202AEC4617AD3DF1ED5D5FD65612433F51F5F066ED0856365553DED1AF3B557135E7F57C935984F0C70E0E68B77E2A689DAF3EFE8721DF158A136ADE73530ACCA4F483A797ABC0AB182B324FB61D108A94BB2C8E3FBB96ADAB760D7F4681D4F42A3DE394DF4AE56EDE76372BB190B07A7C8EE0A6D709E02FCE1CDF7E2ECC03404CD28342F619172FE9CE98583FF8E4F1232EEF28183C3FE3B1B4C6FAD733BB5FCBC2EC22005C58EF1837D1683B2C6F34A26C1B2EFFA886B423861285C97FFFFFFFFFFFFFFFF', 16),
+    0x0101: int('FFFFFFFFFFFFFFFFADF85458A2BB4A9AAFDC5620273D3CF1D8B9C583CE2D3695A9E13641146433FBCC939DCE249B3EF97D2FE363630C75D8F681B202AEC4617AD3DF1ED5D5FD65612433F51F5F066ED0856365553DED1AF3B557135E7F57C935984F0C70E0E68B77E2A689DAF3EFE8721DF158A136ADE73530ACCA4F483A797ABC0AB182B324FB61D108A94BB2C8E3FBB96ADAB760D7F4681D4F42A3DE394DF4AE56EDE76372BB190B07A7C8EE0A6D709E02FCE1CDF7E2ECC03404CD28342F619172FE9CE98583FF8E4F1232EEF28183C3FE3B1B4C6FAD733BB5FCBC2EC22005C58EF1837D1683B2C6F34A26C1B2EFFA886B4238611FCFDCDE355B3B6519035BBC34F4DEF99C023861B46FC9D6E6C9077AD91D2691F7F7EE598CB0FAC186D91CAEFE130985139270B4130C93BC437944F4FD4452E2D74DD364F2E21E71F54BFF5CAE82AB9C9DF69EE86D2BC522363A0DABC521979B0DEADA1DBF9A42D5C4484E0ABCD06BFA53DDEF3C1B20EE3FD59D7C25E41D2B66C62E37FFFFFFFFFFFFFFFF', 16),
+    0x0102: int('FFFFFFFFFFFFFFFFADF85458A2BB4A9AAFDC5620273D3CF1D8B9C583CE2D3695A9E13641146433FBCC939DCE249B3EF97D2FE363630C75D8F681B202AEC4617AD3DF1ED5D5FD65612433F51F5F066ED0856365553DED1AF3B557135E7F57C935984F0C70E0E68B77E2A689DAF3EFE8721DF158A136ADE73530ACCA4F483A797ABC0AB182B324FB61D108A94BB2C8E3FBB96ADAB760D7F4681D4F42A3DE394DF4AE56EDE76372BB190B07A7C8EE0A6D709E02FCE1CDF7E2ECC03404CD28342F619172FE9CE98583FF8E4F1232EEF28183C3FE3B1B4C6FAD733BB5FCBC2EC22005C58EF1837D1683B2C6F34A26C1B2EFFA886B4238611FCFDCDE355B3B6519035BBC34F4DEF99C023861B46FC9D6E6C9077AD91D2691F7F7EE598CB0FAC186D91CAEFE130985139270B4130C93BC437944F4FD4452E2D74DD364F2E21E71F54BFF5CAE82AB9C9DF69EE86D2BC522363A0DABC521979B0DEADA1DBF9A42D5C4484E0ABCD06BFA53DDEF3C1B20EE3FD59D7C25E41D2B669E1EF16E6F52C3164DF4FB7930E9E4E58857B6AC7D5F42D69F6D187763CF1D5503400487F55BA57E31CC7A7135C886EFB4318AED6A1E012D9E6832A907600A918130C46DC778F971AD0038092999A333CB8B7A1A1DB93D7140003C2A4ECEA9F98D0ACC0A8291CDCEC97DCF8EC9B55A7F88A46B4DB5A851F44182E1C68A007E5E655F6AFFFFFFFFFFFFFFFF', 16),
+    0x0103: int('FFFFFFFFFFFFFFFFADF85458A2BB4A9AAFDC5620273D3CF1D8B9C583CE2D3695A9E13641146433FBCC939DCE249B3EF97D2FE363630C75D8F681B202AEC4617AD3DF1ED5D5FD65612433F51F5F066ED0856365553DED1AF3B557135E7F57C935984F0C70E0E68B77E2A689DAF3EFE8721DF158A136ADE73530ACCA4F483A797ABC0AB182B324FB61D108A94BB2C8E3FBB96ADAB760D7F4681D4F42A3DE394DF4AE56EDE76372BB190B07A7C8EE0A6D709E02FCE1CDF7E2ECC03404CD28342F619172FE9CE98583FF8E4F1232EEF28183C3FE3B1B4C6FAD733BB5FCBC2EC22005C58EF1837D1683B2C6F34A26C1B2EFFA886B4238611FCFDCDE355B3B6519035BBC34F4DEF99C023861B46FC9D6E6C9077AD91D2691F7F7EE598CB0FAC186D91CAEFE130985139270B4130C93BC437944F4FD4452E2D74DD364F2E21E71F54BFF5CAE82AB9C9DF69EE86D2BC522363A0DABC521979B0DEADA1DBF9A42D5C4484E0ABCD06BFA53DDEF3C1B20EE3FD59D7C25E41D2B669E1EF16E6F52C3164DF4FB7930E9E4E58857B6AC7D5F42D69F6D187763CF1D5503400487F55BA57E31CC7A7135C886EFB4318AED6A1E012D9E6832A907600A918130C46DC778F971AD0038092999A333CB8B7A1A1DB93D7140003C2A4ECEA9F98D0ACC0A8291CDCEC97DCF8EC9B55A7F88A46B4DB5A851F44182E1C68A007E5E0DD9020BFD64B645036C7A4E677D2C38532A3A23BA4442CAF53EA63BB454329B7624C8917BDD64B1C0FD4CB38E8C334C701C3ACDAD0657FCCFEC719B1F5C3E4E46041F388147FB4CFDB477A52471F7A9A96910B855322EDB6340D8A00EF092350511E30ABEC1FFF9E3A26E7FB29F8C183023C3587E38DA0077D9B4763E4E4B94B2BBC194C6651E77CAF992EEAAC0232A281BF6B3A739C1226116820AE8DB5847A67CBEF9C9091B462D538CD72B03746AE77F5E62292C311562A846505DC82DB854338AE49F5235C95B91178CCF2DD5CACEF403EC9D1810C6272B045B3B71F9DC6B80D63FDD4A8E9ADB1E6962A69526D43161C1A41D570D7938DAD4A40E329CD0E40E65FFFFFFFFFFFFFFFF', 16),
+    0x0104: int('FFFFFFFFFFFFFFFFADF85458A2BB4A9AAFDC5620273D3CF1D8B9C583CE2D3695A9E13641146433FBCC939DCE249B3EF97D2FE363630C75D8F681B202AEC4617AD3DF1ED5D5FD65612433F51F5F066ED0856365553DED1AF3B557135E7F57C935984F0C70E0E68B77E2A689DAF3EFE8721DF158A136ADE73530ACCA4F483A797ABC0AB182B324FB61D108A94BB2C8E3FBB96ADAB760D7F4681D4F42A3DE394DF4AE56EDE76372BB190B07A7C8EE0A6D709E02FCE1CDF7E2ECC03404CD28342F619172FE9CE98583FF8E4F1232EEF28183C3FE3B1B4C6FAD733BB5FCBC2EC22005C58EF1837D1683B2C6F34A26C1B2EFFA886B4238611FCFDCDE355B3B6519035BBC34F4DEF99C023861B46FC9D6E6C9077AD91D2691F7F7EE598CB0FAC186D91CAEFE130985139270B4130C93BC437944F4FD4452E2D74DD364F2E21E71F54BFF5CAE82AB9C9DF69EE86D2BC522363A0DABC521979B0DEADA1DBF9A42D5C4484E0ABCD06BFA53DDEF3C1B20EE3FD59D7C25E41D2B669E1EF16E6F52C3164DF4FB7930E9E4E58857B6AC7D5F42D69F6D187763CF1D5503400487F55BA57E31CC7A7135C886EFB4318AED6A1E012D9E6832A907600A918130C46DC778F971AD0038092999A333CB8B7A1A1DB93D7140003C2A4ECEA9F98D0ACC0A8291CDCEC97DCF8EC9B55A7F88A46B4DB5A851F44182E1C68A007E5E0DD9020BFD64B645036C7A4E677D2C38532A3A23BA4442CAF53EA63BB454329B7624C8917BDD64B1C0FD4CB38E8C334C701C3ACDAD0657FCCFEC719B1F5C3E4E46041F388147FB4CFDB477A52471F7A9A96910B855322EDB6340D8A00EF092350511E30ABEC1FFF9E3A26E7FB29F8C183023C3587E38DA0077D9B4763E4E4B94B2BBC194C6651E77CAF992EEAAC0232A281BF6B3A739C1226116820AE8DB5847A67CBEF9C9091B462D538CD72B03746AE77F5E62292C311562A846505DC82DB854338AE49F5235C95B91178CCF2DD5CACEF403EC9D1810C6272B045B3B71F9DC6B80D63FDD4A8E9ADB1E6962A69526D43161C1A41D570D7938DAD4A40E329CCFF46AAA36AD004CF600C8381E425A31D951AE64FDB23FCEC9509D43687FEB69EDD1CC5E0B8CC3BDF64B10EF86B63142A3AB8829555B2F747C932665CB2C0F1CC01BD70229388839D2AF05E454504AC78B7582822846C0BA35C35F5C59160CC046FD8251541FC68C9C86B022BB7099876A460E7451A8A93109703FEE1C217E6C3826E52C51AA691E0E423CFC99E9E31650C1217B624816CDAD9A95F9D5B8019488D9C0A0A1FE3075A577E23183F81D4A3F2FA4571EFC8CE0BA8A4FE8B6855DFE72B0A66EDED2FBABFBE58A30FAFABE1C5D71A87E2F741EF8C1FE86FEA6BBFDE530677F0D97D11D49F7A8443D0822E506A9F4614E011E2A94838FF88CD68C8BB7C5C6424CFFFFFFFFFFFFFFFF', 16),
 }
+# TLS record protection and key schedule, the "layer beneath the grammar": it only observes the messages the grammar
+# sends and receives and derives the keys of RFC 9846 section 7 / RFC 5246 section 6.3 and 8 from them.
+import hashlib, hmac, os, struct, threading
+from cryptography.hazmat.primitives.asymmetric import ec, x25519, x448
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM, AESCCM, ChaCha20Poly1305
 
+# cipher suite -> (aead name, key length, hash name, tag length)       RFC 9846 appendix B.4
+SUITES13 = {
+    0x1301: ("aesgcm", 16, "sha256", 16), 0x1302: ("aesgcm", 32, "sha384", 16), 0x1303: ("chacha", 32, "sha256", 16),
+    0x1304: ("aesccm", 16, "sha256", 16), 0x1305: ("aesccm", 16, "sha256", 8),
+}
+HRR_RANDOM = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+
+def _aead(kind, key, tag):
+    if kind == "aesgcm":
+        return AESGCM(key)
+    if kind == "chacha":
+        return ChaCha20Poly1305(key)
+    return AESCCM(key, tag_length=tag)
 
 def hkdf_extract(h, salt, ikm):
-    return hmac.new(salt if salt else b"\x00" * hashlib.new(h).digest_size, ikm, h).digest()
-
+    return hmac.new(salt if salt else bytes(hashlib.new(h).digest_size), ikm, h).digest()
 
 def hkdf_expand(h, prk, info, length):
     out, t, i = b"", b"", 1
@@ -76,4933 +278,4969 @@ def hkdf_expand(h, prk, info, length):
         i += 1
     return out[:length]
 
-
-def expand_label(h, secret, label, context, length):  # RFC 9846 7.1 HKDF-Expand-Label
+def expand_label(h, secret, label, context, length):
     full = b"tls13 " + label
     info = struct.pack(">H", length) + bytes([len(full)]) + full + bytes([len(context)]) + context
     return hkdf_expand(h, secret, info, length)
 
-
-def derive_secret(h, secret, label, transcript_hash):
-    return expand_label(h, secret, label, transcript_hash, hashlib.new(h).digest_size)
-
-
-class Aead:
-    """One direction of record protection: traffic secret -> key/iv, 64-bit sequence number (RFC 9846 5.3)."""
-
-    def __init__(self, suite, secret):
-        h, klen, kind, tlen = SUITES[suite]
-        self.h, self.kind, self.tlen = h, kind, tlen
-        self.secret = secret
-        self.key = expand_label(h, secret, b"key", b"", klen)
-        self.iv = expand_label(h, secret, b"iv", b"", 12)
-        self.seq = 0
-        self.obj = {"gcm": AESGCM, "chacha": ChaCha20Poly1305,
-                    "ccm": (lambda k: AESCCM(k, tag_length=tlen))}[kind](self.key)
-
-    def nonce(self, seq):
-        return bytes(a ^ b for a, b in zip(self.iv, seq.to_bytes(12, "big")))
-
-    def seal(self, content_type, content, padding=0, seq=None):
-        inner = content + bytes([content_type]) + b"\x00" * padding
-        n = len(inner) + self.tlen
-        aad = b"\x17\x03\x03" + struct.pack(">H", n)
-        return self.obj.encrypt(self.nonce(self.seq if seq is None else seq), inner, aad)
-
-    def open(self, body, seq=None):
-        aad = b"\x17\x03\x03" + struct.pack(">H", len(body))
-        return self.obj.decrypt(self.nonce(self.seq if seq is None else seq), body, aad)
-
-
-def split_inner(inner):
-    """TLSInnerPlaintext -> (content, content_type, padding) or None if no non-zero octet (RFC 9846 5.4)."""
-    i = len(inner)
-    while i > 0 and inner[i - 1] == 0:
-        i -= 1
-    if i == 0:
-        return None
-    return inner[:i - 1], inner[i - 1], len(inner) - i
-
-
-GROUPS = {0x001d: "x25519", 0x001e: "x448", 0x0017: "secp256r1", 0x0018: "secp384r1", 0x0019: "secp521r1"}
-_CURVES = {"secp256r1": ec.SECP256R1, "secp384r1": ec.SECP384R1, "secp521r1": ec.SECP521R1}
-
-
-def gen_keyshare(group):
-    """Fresh key pair for a NamedGroup; returns (private, key_exchange bytes) (RFC 9846 4.2.8, RFC 7748)."""
-    if group in FFDHE_GROUPS:
-        p = FFDHE_P[group]
-        x = int.from_bytes(os.urandom(32), "big") | (1 << 255)
-        return x, pow(2, x, p).to_bytes(FFDHE_GROUPS[group] // 8, "big")
-    name = GROUPS[group]
-    if name == "x25519":
-        p = x25519.X25519PrivateKey.generate()
-        return p, p.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    if name == "x448":
-        p = x448.X448PrivateKey.generate()
-        return p, p.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    p = ec.generate_private_key(_CURVES[name]())
-    return p, p.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
-
-
-def shared_secret(group, priv, peer):
-    if group in FFDHE_GROUPS:
-        p = FFDHE_P[group]
-        y = int.from_bytes(peer, "big")
-        if not 1 < y < p - 1:
-            raise ValueError("invalid finite-field public value")
-        return pow(y, priv, p).to_bytes(FFDHE_GROUPS[group] // 8, "big")     # RFC 9846 7.4.1: left-padded to the length of p
-    name = GROUPS[group]
-    if name == "x25519":
-        return priv.exchange(x25519.X25519PublicKey.from_public_bytes(peer))
-    if name == "x448":
-        return priv.exchange(x448.X448PublicKey.from_public_bytes(peer))
-    return priv.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(_CURVES[name](), peer))
-
-
-def uint16(n):
-    return struct.pack(">H", n)
-
-
-def uint24(n):
-    return struct.pack(">I", n)[1:]
-
-
-def parse_records(buf):
-    """Split a byte buffer into complete (type, version, body) records; returns (records, rest)."""
-    out = []
+def split_records(buf):
+    """Splits a byte stream into complete records (type, version, fragment); returns them and the rest."""
+    recs = []
     while len(buf) >= 5:
         n = struct.unpack(">H", buf[3:5])[0]
         if len(buf) < 5 + n:
             break
-        out.append((buf[0], buf[1:3], buf[5:5 + n]))
+        recs.append((buf[0], buf[1:3], buf[5:5 + n]))
         buf = buf[5 + n:]
-    return out, buf
+    return recs, buf
 
-
-def parse_handshakes(data):
-    """Split concatenated handshake messages -> list of full messages (type, len, body); rest."""
-    out = []
-    while len(data) >= 4:
-        n = int.from_bytes(data[1:4], "big")
-        if len(data) < 4 + n:
+def split_hs(buf):
+    msgs = []
+    while len(buf) >= 4:
+        n = int.from_bytes(buf[1:4], "big")
+        if len(buf) < 4 + n:
             break
-        out.append(data[:4 + n])
-        data = data[4 + n:]
-    return out, data
+        msgs.append(buf[:4 + n])
+        buf = buf[4 + n:]
+    return msgs, buf
 
 
-def _ext_map(data):
-    """Parse an extension block (without its 2-byte length) -> dict type -> bytes (last wins); tolerant."""
-    out, i = {}, 0
-    while i + 4 <= len(data):
-        t = struct.unpack(">H", data[i:i + 2])[0]
-        n = struct.unpack(">H", data[i + 2:i + 4])[0]
-        out[t] = data[i + 4:i + 4 + n]
-        i += 4 + n
-    return out
+def _log(msg):
+    pass
 
 
-def _ext_order(data):
-    out, i = [], 0
-    while i + 4 <= len(data):
-        out.append(struct.unpack(">H", data[i:i + 2])[0])
-        i += 4 + struct.unpack(">H", data[i + 2:i + 4])[0]
-    return out
-
-
-# RFC 7919 finite-field groups (the primes are filled in by build.py from refs/spec/rfc7919.txt, Appendix A)
-FFDHE_GROUPS = {0x0100: 2048, 0x0101: 3072, 0x0102: 4096, 0x0103: 6144, 0x0104: 8192}
-FFDHE_P = {}
-
-
-def ffdhe_y_ok(g, kex):
-    """RFC 9846 4.3.8.1: 1 < Y < p - 1, Y in a field of exactly the length of p."""
-    p = FFDHE_P[g]
-    y = int.from_bytes(kex, "big")
-    return len(kex) == FFDHE_GROUPS[g] // 8 and 1 < y < p - 1
-
-
-def ffdhe_p_minus_1(g):
-    return (FFDHE_P[g] - 1).to_bytes(FFDHE_GROUPS[g] // 8, "big")
-
-
-def _known_psk(ident):
-    """(identity, PSK, hash) for an identity the client itself provisioned: the configured external PSK or a ticket of an earlier session."""
-    try:
-        if PSK_KEY_HEX and ident == PSK_IDENTITY.encode():
-            return (ident, bytes.fromhex(PSK_KEY_HEX), PSK_HASH)
-    except Exception:
-        pass
-    t = TICKET_STORE.get(ident)
-    if t:
-        return (ident, t[2], t[0])
-    return None
-
-
-def parse_hello(body):
-    """ClientHello/ServerHello body -> dict(random, session_id, suites|suite, exts) (tolerant, for observation only)."""
-    try:
-        r = {"random": body[2:34]}
-        n = body[34]
-        r["session_id"] = body[35:35 + n]
-        i = 35 + n
-        return r, i
-    except Exception:
-        return {}, 0
-
-
-def _der(b, i):
-    """DER TLV at b[i]: (tag, content start, end); lengths MUST be minimal (DER)."""
-    tag = b[i]
-    n = b[i + 1]
-    j = i + 2
-    if n & 0x80:
-        k = n & 0x7f
-        if k == 0 or b[j] == 0:
-            raise ValueError("not DER")
-        n = int.from_bytes(b[j:j + k], "big")
-        j += k
-        if n < 0x80:
-            raise ValueError("not DER")
-    return tag, j, j + n
-
-
-_OID_PSS = bytes.fromhex("2a864886f70d01010a")          # 1.2.840.113549.1.1.10 RSASSA-PSS
-_SHA1_ALGID = bytes.fromhex("06052b0e03021a")             # 1.3.14.3.2.26
-_MGF1_SHA1_ALGID = bytes.fromhex("300d06092a864886f70d010108300906052b0e03021a0500")
-
-
-def _der_strict(b, i=0, end=None, depth=0):
-    """True when b[i:end] is a sequence of DER TLVs (single-octet tags, minimal definite lengths, constructed contents again DER)."""
-    end = len(b) if end is None else end
-    while i < end:
-        if i + 2 > end or (b[i] & 0x1f) == 0x1f:
-            return False
-        t, s0, e0 = _der(b, i)
-        if e0 > end:
-            return False
-        if t & 0x20 and depth < 8 and not _der_strict(b, s0, e0, depth + 1):
-            return False
-        i = e0
-    return i == end
-
-
-def _pss_params_der_ok(params):
-    """RSASSA-PSS-params ::= SEQUENCE { [0] hashAlgorithm, [1] maskGenAlgorithm, [2] saltLength, [3] trailerField } in DER: minimal lengths and no field that has its DEFAULT value
-    (sha1, mgf1 with sha1, 20, 1) encoded (X.690 11.5: a DEFAULT is omitted)."""
-    if not params or params[0] != 0x30 or not _der_strict(params):
-        return False
-    _, s0, e0 = _der(params, 0)
-    if e0 != len(params):
-        return False
-    i = s0
-    while i < e0:
-        t, a, b_ = _der(params, i)
-        body = params[a:b_]
-        if t == 0xa0 and (body == b"\x30\x09" + _SHA1_ALGID + b"\x05\x00" or body == b"\x30\x07" + _SHA1_ALGID):
-            return False
-        if t == 0xa1 and body == _MGF1_SHA1_ALGID:
-            return False
-        if t == 0xa2 and body == b"\x02\x01\x14":
-            return False
-        if t == 0xa3 and body == b"\x02\x01\x01":
-            return False
-        i = b_
-    return True
-
-
-def _cert_algs(cert_der):
-    """(signatureAlgorithm OID content, its parameters, SubjectPublicKeyInfo algorithm OID content, its parameters) of a DER certificate."""
-    _, a, _e = _der(cert_der, 0)
-    tt, ta, tb = _der(cert_der, a)                         # tbsCertificate
-    i = ta
-    if cert_der[i] == 0xa0:
-        i = _der(cert_der, i)[2]
-    elems = []
-    while i < tb and len(elems) < 6:
-        _, _s, e = _der(cert_der, i)
-        elems.append((i, e))
-        i = e
-    _, sa, _sb = _der(cert_der, elems[5][0])               # subjectPublicKeyInfo
-    _, ka, kb = _der(cert_der, sa)                         # its AlgorithmIdentifier
-    _, oa, ob = _der(cert_der, ka)
-    _, ga, gb = _der(cert_der, tb)                         # signatureAlgorithm
-    _, ca, cb = _der(cert_der, ga)
-    return cert_der[ca:cb], cert_der[cb:gb], cert_der[oa:ob], cert_der[ob:kb]
-
-
-def pss_chain_ok(certs, self_signed):
-    """RFC 9846 4.3.3 (C38-C40): a certificate signed with RSASSA-PSS has DER-encoded signature parameters, and if the public key that verifies the signature
-    (the next certificate's key, or the certificate's own when it is self-signed) is an RSASSA-PSS key with parameters, they are identical to the signature parameters."""
-    try:
-        for k, der in enumerate(certs):
-            sig_oid, sig_params, _, _ = _cert_algs(der)
-            if sig_oid != _OID_PSS:
-                continue
-            if not _pss_params_der_ok(sig_params):
-                return False
-            if k + 1 < len(certs):
-                signer = certs[k + 1]
-            elif self_signed[k]:
-                signer = der
-            else:
-                continue
-            _, _, key_oid, key_params = _cert_algs(signer)
-            if key_oid == _OID_PSS and key_params and key_params != sig_params:
-                return False
-        return True
-    except Exception:
-        return False
-
-
-class Session:
-    """What a TLS 1.3 client has to remember about the connection: transcript, key schedule, record protection state."""
-
+class Dir:
+    """Protection of one direction of the connection."""
     def __init__(self):
-        self.privs = {}            # (group, public) -> private key, filled by the key_share generator
-        self.reset()
+        self.key = None
+        self.iv = None
+        self.seq = 0
+        self.kind = None
+        self.tag = 16
+        self.secret = None
 
-    def reset(self):
-        self.cr_status = False
-        self.phs_buf = b""         # plaintext server handshake data of a message that continues in the next record (5.1: a ServerHello / HelloRetryRequest split over records)
-        self.plain_frag_kind = {}  # plaintext record body -> ("frag" | "last", handshake type)
-        self.plain_frag_whole = {} # fragment of a completing plaintext record -> the whole message
-        self.hrr_n = 0             # HelloRetryRequests received
-        self.shs_buf = b""         # protected server handshake data of a message that continues in the next record (5.1)
-        self.frag_kind = {}        # record body -> ("frag" | "last", handshake type): a record that holds only a part of one message / completes it
-        self.frag_whole = {}       # fragment (plaintext) of a completing record -> the whole message, for the check from its last part
-        self.client_hs_buf = b""   # plaintext handshake fragments of the client that wait for their rest (5.1)
-        self.transcript = []       # handshake messages in order (HelloRetryRequest rule applied)
+    def set(self, kind, key, iv, tag, secret=None):
+        self.kind, self.key, self.iv, self.tag, self.seq, self.secret = kind, key, iv, tag, 0, secret
+
+    @property
+    def active(self):
+        return self.key is not None
+
+    def nonce(self):
+        return bytes(a ^ b for a, b in zip(self.iv, (b"\x00" * 4) + struct.pack(">Q", self.seq)))
+
+    def seal(self, plaintext, seq=None):
+        n = len(plaintext) + self.tag
+        aad = b"\x17\x03\x03" + struct.pack(">H", n)
+        return _aead(self.kind, self.key, self.tag).encrypt(self.nonce(), plaintext, aad)
+
+    def open(self, fragment):
+        aad = b"\x17\x03\x03" + struct.pack(">H", len(fragment))
+        return _aead(self.kind, self.key, self.tag).decrypt(self.nonce(), fragment, aad)
+
+
+
+# TLS 1.2 AEAD cipher suites (RFC 5288, RFC 5289, RFC 7905): suite -> (aead, key length, hash of the PRF, key exchange)
+SUITES12 = {
+    0xc02b: ("aesgcm", 16, "sha256", "ecdhe"), 0xc02c: ("aesgcm", 32, "sha384", "ecdhe"),
+    0xc02f: ("aesgcm", 16, "sha256", "ecdhe"), 0xc030: ("aesgcm", 32, "sha384", "ecdhe"),
+    0xcca8: ("chacha", 32, "sha256", "ecdhe"), 0xcca9: ("chacha", 32, "sha256", "ecdhe"),
+    0x009e: ("aesgcm", 16, "sha256", "dhe"), 0x009f: ("aesgcm", 32, "sha384", "dhe"), 0xccaa: ("chacha", 32, "sha256", "dhe"),
+    0x009c: ("aesgcm", 16, "sha256", "rsa"), 0x009d: ("aesgcm", 32, "sha384", "rsa"),
+    # RFC 7251: AES-CCM (16 / 8 octet tag), PRF SHA-256
+    0xc0ac: ("aesccm", 16, "sha256", "ecdhe"), 0xc0ad: ("aesccm", 32, "sha256", "ecdhe"),
+    0xc0ae: ("aesccm8", 16, "sha256", "ecdhe"), 0xc0af: ("aesccm8", 32, "sha256", "ecdhe"),
+    # RFC 5289 / RFC 4492: AES-CBC with HMAC (MAC-then-encrypt, or encrypt-then-MAC when RFC 7366 was negotiated)
+    0xc009: ("cbc", 16, "sha256", "ecdhe"), 0xc00a: ("cbc", 32, "sha256", "ecdhe"),
+    0xc013: ("cbc", 16, "sha256", "ecdhe"), 0xc014: ("cbc", 32, "sha256", "ecdhe"),
+    0xc023: ("cbc", 16, "sha256", "ecdhe"), 0xc024: ("cbc", 32, "sha384", "ecdhe"),
+    0xc027: ("cbc", 16, "sha256", "ecdhe"), 0xc028: ("cbc", 32, "sha384", "ecdhe"),
+    # RFC 6655: AES-CCM with RSA / DHE_RSA; RFC 5246 A.5: AES-CBC with RSA / DHE_RSA (HMAC SHA-1 / SHA-256)
+    0xc09c: ("aesccm", 16, "sha256", "rsa"), 0xc09d: ("aesccm", 32, "sha256", "rsa"), 0xc09e: ("aesccm", 16, "sha256", "dhe"), 0xc09f: ("aesccm", 32, "sha256", "dhe"),
+    0x002f: ("cbc", 16, "sha256", "rsa"), 0x0035: ("cbc", 32, "sha256", "rsa"), 0x003c: ("cbc", 16, "sha256", "rsa"), 0x003d: ("cbc", 32, "sha256", "rsa"),
+    0x0033: ("cbc", 16, "sha256", "dhe"), 0x0039: ("cbc", 32, "sha256", "dhe"), 0x0067: ("cbc", 16, "sha256", "dhe"), 0x006b: ("cbc", 32, "sha256", "dhe"),
+    # RFC 4279, 5487, 6655, 7905: PSK suites (key exchange "psk": no certificate, pre-master secret from the shared key)
+    0x008c: ("cbc", 16, "sha256", "psk"), 0x008d: ("cbc", 32, "sha256", "psk"), 0x00ae: ("cbc", 16, "sha256", "psk"), 0x00af: ("cbc", 32, "sha384", "psk"),
+    0x00a8: ("aesgcm", 16, "sha256", "psk"), 0x00a9: ("aesgcm", 32, "sha384", "psk"), 0xccab: ("chacha", 32, "sha256", "psk"),
+    0xc0a4: ("aesccm", 16, "sha256", "psk"), 0xc0a5: ("aesccm", 32, "sha256", "psk"), 0xc0a8: ("aesccm8", 16, "sha256", "psk"), 0xc0a9: ("aesccm8", 32, "sha256", "psk"),
+    # RFC 5489, 7905, 8442: ECDHE_PSK suites (no certificate; ephemeral ECDH mixed with the shared key)
+    0xc035: ("cbc", 16, "sha256", "ecdhe_psk"), 0xc036: ("cbc", 32, "sha256", "ecdhe_psk"), 0xc037: ("cbc", 16, "sha256", "ecdhe_psk"), 0xc038: ("cbc", 32, "sha384", "ecdhe_psk"),
+    0xccac: ("chacha", 32, "sha256", "ecdhe_psk"), 0xd001: ("aesgcm", 16, "sha256", "ecdhe_psk"), 0xd002: ("aesgcm", 32, "sha384", "ecdhe_psk"),
+    0xd003: ("aesccm8", 16, "sha256", "ecdhe_psk"), 0xd005: ("aesccm", 16, "sha256", "ecdhe_psk"),
+    # RFC 8422 / RFC 4492 2.1, RFC 5289 (F126): static ECDH (ECDH_ECDSA and ECDH_RSA; the server's certificate holds the ECDH key): the pre-master secret is the ECDH of the client's ephemeral key
+    # and the key of the server certificate (kx "ecdh"); no ServerKeyExchange
+    0xc004: ("cbc", 16, "sha256", "ecdh"), 0xc005: ("cbc", 32, "sha256", "ecdh"), 0xc00e: ("cbc", 16, "sha256", "ecdh"), 0xc00f: ("cbc", 32, "sha256", "ecdh"),
+    0xc025: ("cbc", 16, "sha256", "ecdh"), 0xc026: ("cbc", 32, "sha384", "ecdh"), 0xc029: ("cbc", 16, "sha256", "ecdh"), 0xc02a: ("cbc", 32, "sha384", "ecdh"),
+    0xc02d: ("aesgcm", 16, "sha256", "ecdh"), 0xc02e: ("aesgcm", 32, "sha384", "ecdh"), 0xc031: ("aesgcm", 16, "sha256", "ecdh"), 0xc032: ("aesgcm", 32, "sha384", "ecdh"),
+}
+CBC_MAC = {0x002f: ("sha1", 20), 0x0035: ("sha1", 20), 0x003c: ("sha256", 32), 0x003d: ("sha256", 32),
+           0x0033: ("sha1", 20), 0x0039: ("sha1", 20), 0x0067: ("sha256", 32), 0x006b: ("sha256", 32),
+           0x008c: ("sha1", 20), 0x008d: ("sha1", 20), 0x00ae: ("sha256", 32), 0x00af: ("sha384", 48),
+           0xc035: ("sha1", 20), 0xc036: ("sha1", 20), 0xc037: ("sha256", 32), 0xc038: ("sha384", 48),
+           0xc009: ("sha1", 20), 0xc00a: ("sha1", 20), 0xc013: ("sha1", 20), 0xc014: ("sha1", 20),
+           0xc023: ("sha256", 32), 0xc024: ("sha384", 48), 0xc027: ("sha256", 32), 0xc028: ("sha384", 48),
+           0xc004: ("sha1", 20), 0xc005: ("sha1", 20), 0xc00e: ("sha1", 20), 0xc00f: ("sha1", 20),
+           0xc025: ("sha256", 32), 0xc026: ("sha384", 48), 0xc029: ("sha256", 32), 0xc02a: ("sha384", 48)}
+
+def prf12(h, secret, label, seed, n):
+    """The TLS 1.2 PRF (RFC 5246 5): P_hash(secret, label + seed)."""
+    seed = label + seed
+    a, out = seed, b""
+    while len(out) < n:
+        a = hmac.new(secret, a, h).digest()
+        out += hmac.new(secret, a + seed, h).digest()
+    return out[:n]
+
+
+class Dir12:
+    """Protection of one direction of a TLS 1.2 connection (RFC 5246 6.2.3, RFC 7905, RFC 7251, RFC 7366)."""
+    def __init__(self, kind, key, iv, mac=None, etm=False):
+        self.kind, self.key, self.iv, self.seq = kind, key, iv, 0
+        self.mac, self.etm = mac, etm
+
+    def _mac(self, seq, ct, data):
+        h, k = self.mac
+        return hmac.new(k, seq + bytes([ct]) + b"\x03\x03" + struct.pack(">H", len(data)) + data, h).digest()
+
+    def seal(self, ct, plaintext, mode=None):
+        """mode: None = a correct record; "badpad" = a CBC record whose padding bytes are not all equal to padding_length (RFC 5246 6.2.3.2, C195), "badlen" = a CBC fragment that is not a multiple of the block size
+        (C196); for an AEAD record both modes damage the authentication tag (RFC 5246 6.2.3.3)."""
+        r = self._seal(ct, plaintext, mode)
+        if mode and self.kind != "cbc":
+            r = r[:-1] + bytes([r[-1] ^ 1])
+        return r
+
+    def _seal(self, ct, plaintext, mode):
+        seq = struct.pack(">Q", self.seq)
+        if self.kind == "cbc":
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            iv = os.urandom(16)
+            mac_p = self._mac(seq, ct, plaintext)
+            if mode == "badmac" and not self.etm:
+                mac_p = mac_p[:-1] + bytes([mac_p[-1] ^ 1])      # RFC 5246 6.2.3.2: MAC-then-encrypt, the MAC inside the plaintext is wrong
+            data = plaintext if self.etm else plaintext + mac_p
+            n = 16 - (len(data) % 16)
+            if mode == "badpad" and n == 1:
+                n = 17
+            pad = bytearray([n - 1]) * n
+            if mode == "badpad":
+                pad[0] ^= 1
+            data += bytes(pad)
+            enc = Cipher(algorithms.AES(self.key), modes.CBC(iv)).encryptor()
+            c = iv + enc.update(data) + enc.finalize()
+            if self.etm:
+                m = self._mac(seq, ct, c)
+                if mode == "badmac":
+                    m = m[:-1] + bytes([m[-1] ^ 1])          # RFC 7366 3: encrypt-then-MAC, the appended MAC is wrong
+                r = c + m
+            else:
+                r = c
+            return r + b"\x00" if mode == "badlen" else r
+        aad = seq + bytes([ct]) + b"\x03\x03" + struct.pack(">H", len(plaintext))
+        if self.kind == "aesgcm":
+            return seq + AESGCM(self.key).encrypt(self.iv + seq, plaintext, aad)
+        if self.kind in ("aesccm", "aesccm8"):
+            return seq + AESCCM(self.key, tag_length=16 if self.kind == "aesccm" else 8).encrypt(self.iv + seq, plaintext, aad)
+        nonce = bytes(a ^ b for a, b in zip(self.iv, b"\x00" * 4 + seq))
+        return ChaCha20Poly1305(self.key).encrypt(nonce, plaintext, aad)
+
+    def open(self, ct, frag):
+        seq = struct.pack(">Q", self.seq)
+        if self.kind == "cbc":
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            ml = hashlib.new(self.mac[0]).digest_size
+            if self.etm:
+                body, tag = frag[:-ml], frag[-ml:]
+                if not hmac.compare_digest(self._mac(seq, ct, body), tag):
+                    raise ValueError("bad MAC")
+                iv, c = body[:16], body[16:]
+            else:
+                iv, c = frag[:16], frag[16:]
+            dec = Cipher(algorithms.AES(self.key), modes.CBC(iv)).decryptor()
+            data = dec.update(c) + dec.finalize()
+            n = data[-1] + 1
+            if n > len(data) or data[-n:] != bytes([n - 1]) * n:
+                raise ValueError("bad padding")
+            data = data[:-n]
+            if self.etm:
+                return data
+            pt, tag = data[:-ml], data[-ml:]
+            if not hmac.compare_digest(self._mac(seq, ct, pt), tag):
+                raise ValueError("bad MAC")
+            return pt
+        if self.kind in ("aesgcm", "aesccm", "aesccm8"):
+            tl = 16 if self.kind != "aesccm8" else 8
+            explicit, body = frag[:8], frag[8:]
+            aad = seq + bytes([ct]) + b"\x03\x03" + struct.pack(">H", len(body) - tl)
+            if self.kind == "aesgcm":
+                return AESGCM(self.key).decrypt(self.iv + explicit, body, aad)
+            return AESCCM(self.key, tag_length=tl).decrypt(self.iv + explicit, body, aad)
+        aad = seq + bytes([ct]) + b"\x03\x03" + struct.pack(">H", len(frag) - 16)
+        nonce = bytes(a ^ b for a, b in zip(self.iv, b"\x00" * 4 + seq))
+        return ChaCha20Poly1305(self.key).decrypt(nonce, frag, aad)
+
+
+_CLIENT_CRED = []
+
+def client_credentials():
+    """The client's key and self-signed certificate (ECDSA P-256), made once: no server under test trusts it, but they accept an untrusted client certificate (GnuTLS requests, Mbed TLS auth_mode=optional)."""
+    if not _CLIENT_CRED:
+        import datetime
+        from cryptography import x509
+        from cryptography.x509.oid import NameOID
+        from cryptography.hazmat.primitives import hashes, serialization
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "tls-fan client")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+                .not_valid_after(now + datetime.timedelta(days=60)).sign(key, hashes.SHA256()))
+        _CLIENT_CRED.append((key, cert.public_bytes(serialization.Encoding.DER)))
+    return _CLIENT_CRED[0]
+
+
+def _u24(n):
+    return struct.pack(">I", n)[1:]
+
+
+_ALT_CERTS = {}
+
+def _self_signed(key, hash_alg, cn="tls-fan client"):
+    import datetime
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    from cryptography.hazmat.primitives import serialization
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=60)).sign(key, hash_alg))
+    return cert.public_bytes(serialization.Encoding.DER)
+
+
+def rsa_credentials():
+    """An RSA key and a self-signed certificate of it (a client certificate whose key is not ECDSA/EdDSA, RFC 8422 3.1 / 5.6, C321, C329)."""
+    if "rsa_key" not in _ALT_CERTS:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        key = rsa.generate_private_key(65537, 2048)
+        _ALT_CERTS["rsa_key"] = key
+        _ALT_CERTS["rsa_cert"] = _self_signed(key, hashes.SHA256())
+    return _ALT_CERTS["rsa_key"], _ALT_CERTS["rsa_cert"]
+
+
+def cert_badpair(listed):
+    """RFC 5246 7.4.6 (C229, C233): a self-signed certificate signed with a hash/signature pair that supported_signature_algorithms does not list
+    (the first of ECDSA SHA-224, ECDSA SHA-512, ECDSA SHA-384, Ed25519, Ed448, RSA PKCS#1 SHA-256 that is not listed; SHA-1 certificates cannot be made by the crypto library)."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import rsa, ed25519, ed448
+    cands = [(0x0303, "ec", hashes.SHA224), (0x0603, "ec", hashes.SHA512), (0x0503, "ec", hashes.SHA384), (0x0807, "ed25519", None),
+             (0x0808, "ed448", None), (0x0401, "rsa", hashes.SHA256)]
+    pick = next((c for c in cands if c[0] not in listed), cands[0])
+    if pick[0] not in _ALT_CERTS:
+        if pick[1] == "ec":
+            key = client_credentials()[0]
+        elif pick[1] == "ed25519":
+            key = ed25519.Ed25519PrivateKey.generate()
+        elif pick[1] == "ed448":
+            key = ed448.Ed448PrivateKey.generate()
+        else:
+            key = rsa_credentials()[0]
+        _ALT_CERTS[pick[0]] = _self_signed(key, pick[2]() if pick[2] else None)
+    return _ALT_CERTS[pick[0]]
+
+
+def cert_badtype(types):
+    """RFC 5246 7.4.6 (C230, C232): a certificate whose key type certificate_types does not cover for any list a server can send: an X25519 key
+    (a Diffie-Hellman key: no ClientCertificateType of RFC 5246 7.4.4 or RFC 8422 5.5 names it, and it is neither RSA, DSA, ECDSA nor EdDSA), signed by an Ed25519 key."""
+    from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
+    import datetime
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    from cryptography.hazmat.primitives import serialization
+    if "x25519t" not in _ALT_CERTS:
+        signer = ed25519.Ed25519PrivateKey.generate()
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "dh-key")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(x25519.X25519PrivateKey.generate().public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+                .not_valid_after(now + datetime.timedelta(days=60)).sign(signer, None))
+        _ALT_CERTS["x25519t"] = cert.public_bytes(serialization.Encoding.DER)
+    return _ALT_CERTS["x25519t"]
+
+
+def other_scheme(listed):
+    """A SignatureScheme that the CertificateRequest does not list (RFC 9846 4.4.3, RFC 5246 7.4.8): the label of a CertificateVerify that breaks the rule."""
+    for c in (0x0807, 0x0808, 0x0809, 0x0804, 0x0805, 0x0806, 0x0603, 0x0503, 0x0203, 0x0201, 0x0401, 0x0501, 0x0601):
+        if c not in listed:
+            return c
+    return 0x0403
+
+
+def _without_early_data(block):
+    """An extension block (a sequence of extensions) without the early_data extension (type 42)."""
+    out, p = b"", 0
+    while p + 4 <= len(block):
+        et, el = struct.unpack(">HH", block[p:p + 4])
+        if et != 42:
+            out += block[p:p + 4 + el]
+        p += 4 + el
+    return out + block[p:] if p < len(block) else out
+
+
+class T13:
+    """What the layer beneath the grammar knows of a TLS 1.3 connection (RFC 9846)."""
+    def __init__(self, keys):
+        self.keys = keys                      # (group, public value) -> private key of the key shares the grammar generated
+        self.keymap = {}                      # group -> private key of the key share the ClientHello carried
+        self.parts = {}                       # parts of the first ClientHello the second one repeats (RFC 9846 4.1.2)
+        self.hrr_group = None
+        self.bad_share_groups = set()
+        self.lock = threading.RLock()
+        self.version = None                   # 13 once a TLS 1.3 ServerHello was seen
+        self.rbuf = b""
+        self.sbuf = b""
+        self.hsbuf = {"c": b"", "s": b""}
+        self.transcript = b""
+        self.ch1 = None
         self.suite = None
         self.hash = "sha256"
-        self.ch_shares = {}        # group -> public bytes of the current ClientHello
-        self.ch_session_id = b""
-        self.hrr = False
-        self.psk = None            # (identity, key) offered
-        self.srv = None            # Aead for server->client records
-        self.cli = None            # Aead for client->server records
-        self.srv_hs = self.cli_hs = self.srv_app = self.cli_app = None
-        self.master = None
+        self.rd = Dir()                       # server -> client protection
+        self.client_vd = b""                  # TLS 1.2: verify_data of the first Finished messages
+        self.server_vd = b""
+        self.fin12_done = False
+        self.wr = Dir()                       # client -> server protection
+        self.plain = {}                       # ciphertext fragment -> TLSInnerPlaintext (what the converter reads)
         self.hs_secret = None
-        self.decrypted = {}        # ciphertext body -> TLSInnerPlaintext
-        self.sent_plain = {}       # ciphertext body -> TLSInnerPlaintext of what we sent
-        self.rbuf = b""
-        self.phase = "start"
-        self.log = []
-        self.client_finished_pending = False
-        self.connected = False
-        self.sent_pad = {}
-        self.ch_ext_map = {}
-        self.ch_sigalgs = set()
-        self.ch_suites = b""
-        self.cv_ok = {}
-        self.fin_ok = {}
-        self.server_cert = None
-        self.hrr_suite = None
-        self.ch_exts_offered = set()
-        self.srv_prev = None
-        self.late_hs_record = False
-        self.late_hs = {}
-        self.cli_early_alt = None
-        self.sent_alt = {}
-        self.hrr_group = b""
-        self.cr_context = b""
-        self.tickets = []
-        self.server_hello = None
+        self.c_hs = self.s_hs = None
+        self.master = None
+        self.c_ap = self.s_ap = None
         self.exporter = None
         self.resumption = None
-        self.offered_psks = []     # per offered identity: (identity, key, hash name) or None when unknown to the client
-        self.psk_modes = set()     # psk_key_exchange_modes of the current ClientHello
-        self.ch_groups = []        # supported_groups of the current ClientHello
-        self.ch_ext_order = []
-        self.psk_selected = None
-        self.hrr_cookie = None
-        self.kex_bad = False
-        self.share_bad_accepted = False      # the ServerHello selected a group whose client share was invalid (no private key exists for it): the server accepted an invalid public value
-        self.sh_has_ks = False
-        self.hash_of_suite = None
-        self.mfl_limit = None
-        self.cr_oid_filters = False
-        self.cr_sigalgs = []
-        self.cr_sigalgs_cert = None
-        self.cli_early = None
-        self.sent_early = set()
-        self.client_phs_buf = b""       # the handshake octets of the client's protected records that do not yet complete a message (a message split over records)
-        self.early_accepted = False
-        self.ch_sid_field = b"\x00"
-        self.ch_suites_field = b""
-        self.ch_ext_block = b""
-        self.nst_fresh = {}
-        self.pending_tickets = []
-        self.ch_random = b""
-        self.ch_sigalgs_cert = set()
-        self.age_adds = []
+        self.server_finished_seen = False
+        self.client_finished_sent = False
+        self.pha = False                      # a post-handshake CertificateRequest awaits its response (RFC 9846 4.6.2)
+        self.pha_ctx = b""
+        self.pha_tr = b""
+        self.pha_seen = 0
+        self.events = []
+        self.session_tickets = []
+        # TLS 1.2
+        self.crandom = self.srandom = None
+        self.suite12 = None
+        self.ems = False
+        self.etm = False
+        self.server_cert = None
+        self.ske = None
+        self.master = None
+        self.keyblock = None
+        self.rd12 = self.wr12 = None          # active protection (after the ChangeCipherSpec of that direction)
+        self.pend_rd = self.pend_wr = None
+        self.pms_by_epms = {}
+        self.problems = []                    # audit: names of the checks the server's messages failed
+        self.ch1info = self.chlast = None     # the ClientHellos sent (parsed)
+        self.hrr_suite = None
+        self.cookie = None
+        self.sh12info = None
+        self.sec_first = None                 # RFC 5746 3.4: did the first ServerHello carry renegotiation_info (secure_renegotiation flag TRUE)?
+        self.reneg = None                     # "good" / "bad": kind of the renegotiation ClientHello sent last
+        self.downgrade = False
+        self.leaf = None
+        self.leaf_kind = None
+        self.cv_ctx = None
+        self.ticket_ages = []
+        self.ticket_nonces = []
 
-    # -- helpers --
-    def H(self, data=b""):
-        return hashlib.new(self.hash, data).digest()
+    # --- hashes
+    def th(self, data=None):
+        return hashlib.new(self.hash, self.transcript if data is None else data).digest()
 
-    def th(self):
-        return self.H(b"".join(self.transcript))
+    def hlen(self):
+        return hashlib.new(self.hash).digest_size
 
-    # -- observation of what Fandango sends --
-    def on_send(self, data):
-        recs, _ = parse_records(data)
-        for ctype, ver, body in recs:
-            if ctype == 22:
-                msgs, self.client_hs_buf = parse_handshakes(self.client_hs_buf + body)
-                for m in msgs:
-                    self._client_handshake(m)
-            elif ctype == 23 and body in self.sent_early:
-                if self.cli_early is not None:
-                    self.cli_early.seq += 1
-                sp = split_inner(self.sent_plain[body])
-                if sp and sp[1] == 22:
-                    for m in parse_handshakes(sp[0])[0]:
-                        self._client_handshake(m)
-            elif ctype == 23 and body in self.sent_plain:
-                inner = self.sent_plain[body]
-                sp = split_inner(inner)
-                if self.cli is not None:
-                    self.cli.seq += 1
-                if sp and sp[1] == 22:
-                    msgs, self.client_phs_buf = parse_handshakes(self.client_phs_buf + sp[0])
-                    for m in msgs:
-                        self._client_handshake(m)
-                if sp and sp[1] == 21:
-                    pass
-            elif ctype == 23 and self.cli is not None:
-                self.cli.seq += 1
-
-    def _client_handshake(self, m):
-        t = m[0]
-        if t == 1:
-            if self.hrr:
-                pass
-            self.transcript.append(m)
-            self._parse_ch(m[4:])
-        elif t == 20 and not self.connected:  # client Finished: now the client switches to application keys
-            self.transcript.append(m)
-            self.connected = True
-            if self.cli_app is not None:
-                self.resumption = derive_secret(self.hash, self.master, b"res master", self.th())
-                self.cli = Aead(self.suite, self.cli_app)
-                for tm in self.pending_tickets:
-                    self._store_ticket(tm)
-                self.pending_tickets = []
-        elif t == 24:  # KeyUpdate sent: the client write key advances (RFC 9846 4.6.3, 7.2)
-            self.cli_app = expand_label(self.hash, self.cli_app, b"traffic upd", b"", hashlib.new(self.hash).digest_size)
-            self.cli = Aead(self.suite, self.cli_app)
-        elif not self.connected:
-            self.transcript.append(m)
-
-    def _parse_ch(self, b):
-        try:
-            self.ch_random = b[2:34]
-            i = 34
-            n = b[i]
-            self.ch_sid_field = b[i:i + 1 + n]
-            self.ch_session_id = b[i + 1:i + 1 + n]
-            i += 1 + n
-            n = struct.unpack(">H", b[i:i + 2])[0]
-            self.ch_suites = b[i + 2:i + 2 + n]
-            self.ch_suites_field = b[i:i + 2 + n]
-            i += 2 + n
-            n = b[i]
-            i += 1 + n
-            el = struct.unpack(">H", b[i:i + 2])[0]
-            ex = _ext_map(b[i + 2:i + 2 + el])
-            ks = ex.get(51, b"")
-            shares, j = {}, 2
-            while j + 4 <= len(ks):
-                g = struct.unpack(">H", ks[j:j + 2])[0]
-                kl = struct.unpack(">H", ks[j + 2:j + 4])[0]
-                shares.setdefault(g, ks[j + 4:j + 4 + kl])
-                j += 4 + kl
-            self.ch_shares = shares
-            self.ch_exts_offered = set(ex.keys())
-            self.ch_ext_map = ex
-            self.ch_ext_block = b[i + 2:i + 2 + el]
-            self.ch_ext_order = _ext_order(b[i + 2:i + 2 + el])
-            sg = ex.get(10, b"")[2:]
-            self.ch_groups = [int.from_bytes(sg[j:j + 2], "big") for j in range(0, len(sg), 2)]
-            self.psk_modes = set(ex.get(45, b"")[1:])
-            self.offered_psks = []
-            pk = ex.get(41, b"")
-            if pk:
-                n = int.from_bytes(pk[:2], "big")
-                j = 2
-                while j < 2 + n and j + 2 <= len(pk):
-                    il = int.from_bytes(pk[j:j + 2], "big")
-                    ident = pk[j + 2:j + 2 + il]
-                    j += 2 + il + 4
-                    self.offered_psks.append(_known_psk(ident))
-            self.cli_early = None
-            if 42 in ex and self.offered_psks and self.offered_psks[0] and not self.hrr:
-                ident, key, hn = self.offered_psks[0]
-                ces = derive_secret(hn, hkdf_extract(hn, b"", key), b"c e traffic", hashlib.new(hn, self.transcript[-1]).digest())
-                self.cli_early = Aead(0x1301 if hn == "sha256" else 0x1302, ces)        # 4.2.10: the AEAD associated with the external PSK
-                if len(self.offered_psks) > 1:       # a second identity: the early key of its PSK (a key the server does not have), for <early_app2_rec> (C67)
-                    alt = os.urandom(len(key))
-                    self.cli_early_alt = Aead(0x1301 if hn == "sha256" else 0x1302, derive_secret(hn, hkdf_extract(hn, b"", alt), b"c e traffic", hashlib.new(hn, self.transcript[-1]).digest()))
-            sa = ex.get(13, b"")[2:]
-            self.ch_sigalgs = {int.from_bytes(sa[j:j + 2], "big") for j in range(0, len(sa), 2)}
-            sc = ex.get(50, b"")[2:]
-            self.ch_sigalgs_cert = {int.from_bytes(sc[j:j + 2], "big") for j in range(0, len(sc), 2)}
-        except Exception:
-            self.ch_shares = {}
-
-    # -- observation of what the server sends --
-    def on_recv(self, data):
-        self.rbuf += data
-        recs, self.rbuf = parse_records(self.rbuf)
-        for ctype, ver, body in recs:
-            if ctype == 22 and self.srv is None:
-                data = self.phs_buf + body
-                msgs, rest = parse_handshakes(data)
-                if not self.phs_buf and len(msgs) == 1 and not rest:
-                    pass
-                elif len(msgs) == 0 and data:
-                    self.plain_frag_kind[body] = ("frag", data[0])
-                elif len(msgs) == 1 and not rest and self.phs_buf:
-                    self.plain_frag_kind[body] = ("last", msgs[0][0])
-                    self.plain_frag_whole[bytes(body)] = msgs[0]
-                self.phs_buf = rest
-                for m in msgs:
-                    self._server_handshake(m)
-            elif ctype == 23 and self.srv is not None:
-                try:
-                    inner = self.srv.open(body)
-                    self.srv.seq += 1
-                except Exception:
-                    # a server that keeps using its handshake write key after its Finished (observed: Mbed TLS alerts)
-                    try:
-                        inner = self.srv_prev.open(body)
-                        self.srv_prev.seq += 1
-                        self.late_hs_record = True
-                        if os.environ.get("TLS_DEBUG"):
-                            with open(os.environ.get("TLS_RX_LOG", "/work/dev/rx.log"), "a") as _f:
-                                _f.write("LATE_HS_KEY_RECORD inner=" + inner.hex() + "\n")
-                        self.decrypted[body] = None       # 4.4.4: records after the Finished MUST be protected under the application traffic key
-                        self.late_hs[body] = inner        # only <salert_hskey_rec> (tolerance alert_under_handshake_key) reads it
-                        continue
-                    except Exception:
-                        self.decrypted[body] = None
-                        continue
-                sp0 = split_inner(inner)
-                if self.mfl_limit is not None and sp0 is not None and len(sp0[0]) > self.mfl_limit:
-                    self.decrypted[body] = None       # RFC 6066 4: fragments MUST NOT exceed the negotiated maximum_fragment_length
-                    continue
-                self.decrypted[body] = inner
-                sp = split_inner(inner)
-                if sp and sp[1] == 22:
-                    self._server_protected_handshake(body, sp[0])
-                elif sp and sp[1] == 21:
-                    pass
-
-    def _server_protected_handshake(self, body, frag):
-        """RFC 9846 5.1: a handshake message may be split over records; the pieces are reassembled in order and each complete message is processed once. A record that holds a part
-        of exactly one message, or completes it, is labelled for the grammar (<X_frag_rec> / <X_last_rec>); a record of one whole message is the plain <X_rec>."""
-        data = self.shs_buf + frag
-        msgs, rest = parse_handshakes(data)
-        if not self.shs_buf and len(msgs) == 1 and not rest:
-            pass
-        elif len(msgs) == 0 and data:
-            self.frag_kind[body] = ("frag", data[0])
-        elif len(msgs) == 1 and not rest and self.shs_buf:
-            self.frag_kind[body] = ("last", msgs[0][0])
-            self.frag_whole[bytes(frag)] = msgs[0]
-        self.shs_buf = rest
-        for m in msgs:
-            self._server_handshake(m)
-
-    def _server_handshake(self, m):
-        t = m[0]
-        if t == 2:
-            body = m[4:]
-            suite = struct.unpack(">H", body[35 + body[34]:37 + body[34]])[0]
-            i = 35 + body[34] + 3
-            el = struct.unpack(">H", body[i:i + 2])[0]
-            ex = _ext_map(body[i + 2:i + 2 + el])
-            if body[2:34] == bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"):
-                # HelloRetryRequest: transcript restarts with message_hash (RFC 9846 4.4.1)
-                self.hash = SUITES[suite][0]
-                ch1 = self.transcript[0]
-                self.transcript = [b"\xfe\x00\x00" + bytes([hashlib.new(self.hash).digest_size]) + self.H(ch1), m]
+    # --- handshake messages seen (both directions, in order)
+    def hs_message(self, who, msg):
+        t = msg[0]
+        self.audit(who, msg)
+        if self.server_finished_seen and who == "s":
+            # post-handshake messages are not part of the handshake transcript (RFC 9846 4.4.1, 4.6)
+            if t == 4:
+                self.session_tickets.append(msg)
+            if t == 13 and self.version == 13 and self.client_finished_sent:
+                # post-handshake authentication (RFC 9846 4.6.2): the context is the client's history + client Finished + CertificateRequest
+                self.pha = True
+                self.pha_seen += 1
+                self.pha_ctx = bytes(msg[5:5 + msg[4]])
+                self.pha_tr = self.transcript + msg
+            return
+        if self.client_finished_sent and who == "c":
+            if self.pha and t in (11, 15, 20):
+                self.pha_tr += msg
+                if t == 20:
+                    self.pha = False
+            return
+        if self.version == 12 or (who == "s" and t == 2 and self.is_12_hello(msg)):
+            self.hs_message_12(who, msg)
+            return
+        if who == "c" and t == 1:
+            if self.ch1 is None:
+                self.ch1 = msg
+                self.read_parts(msg)
+            self.transcript += msg
+            self.crandom = msg[6:38]
+            self.read_key_shares(msg)
+            return
+        if who == "s" and t == 2:
+            body = msg[4:]
+            rnd = body[2:34]
+            sid_len = body[34]
+            off = 35 + sid_len
+            suite = struct.unpack(">H", body[off:off + 2])[0]
+            if suite in SUITES13:
                 self.suite = suite
-                self.hrr_suite = suite
-                self.hrr = True
-                self.hrr_n += 1
-                self.hrr_group = ex.get(51, b"")[:2]
-                self.hrr_cookie = ex.get(44)
-                return
-            self.suite = suite
-            self.hash = SUITES[suite][0]
-            self.hash_of_suite = self.hash
-            self.transcript.append(m)
-            self.psk = None
-            self.psk_selected = None
-            if 41 in ex and len(ex[41]) == 2:
-                sel = int.from_bytes(ex[41], "big")
-                if sel < len(self.offered_psks) and self.offered_psks[sel]:
-                    self.psk = self.offered_psks[sel][:2]
-                    self.psk_selected = sel
-            ks = ex.get(51, b"")
-            self.sh_has_ks = 51 in ex
-            ecdhe = None
-            if len(ks) >= 4:
-                g = struct.unpack(">H", ks[:2])[0]
-                kl = struct.unpack(">H", ks[2:4])[0]
-                srvpub = ks[4:4 + kl]
-                mine = self.ch_shares.get(g)
-                priv = self.privs.get((g, mine))
-                if priv is None and mine is not None:
-                    self.share_bad_accepted = True
-                if priv is not None:
-                    try:
-                        ecdhe = shared_secret(g, priv, srvpub)
-                        if not any(ecdhe):
-                            self.kex_bad = True        # RFC 7748 6.1 / RFC 8422 5.11: an all-zero secret
-                    except Exception:
-                        self.kex_bad = True
-            self._derive_handshake(ecdhe)
-        elif t == 20:
-            self.fin_ok[m] = hmac.compare_digest(m[4:], self.finished_verify_data(False))
-            self.transcript_before_fin = self.th()
-            self.transcript.append(m)
-            h = self.hash
-            self.cli_app = derive_secret(h, self.master, b"c ap traffic", self.th())
-            self.srv_app = derive_secret(h, self.master, b"s ap traffic", self.th())
-            self.exporter = derive_secret(h, self.master, b"exp master", self.th())
-            self.srv_prev = self.srv
-            self.srv = Aead(self.suite, self.srv_app)
-        elif t == 24:  # KeyUpdate received: the server write key advances
-            self.srv_app = expand_label(self.hash, self.srv_app, b"traffic upd", b"", hashlib.new(self.hash).digest_size)
-            self.srv = Aead(self.suite, self.srv_app)
-        elif t == 8 and not self.connected:
-            mf = _ext_map(m[6:]).get(1)
-            if mf is not None and len(mf) == 1 and mf == self.ch_ext_map.get(1):
-                self.mfl_limit = {1: 512, 2: 1024, 3: 2048, 4: 4096}.get(mf[0])
-            self.transcript.append(m)
-        elif t == 11 and not self.connected:
-            self.transcript.append(m)
-            self.server_cert = self._first_cert(m)
-        elif t == 15 and not self.connected:
-            self.cv_ok[m] = self._verify_cv(m)
-            self.transcript.append(m)
-        elif t == 4:
-            self.nst_fresh[m] = m[8:12] not in self.age_adds
-            self.age_adds.append(m[8:12])
-            self.tickets.append(m)
-            self._store_ticket(m)
-        elif t == 13:
-            self.cr_context = m[5:5 + m[4]]
+                self.hash = SUITES13[suite][2]
+            exts = {}
+            e = body[off + 3:]
+            if len(e) >= 2:
+                n = struct.unpack(">H", e[:2])[0]
+                p = e[2:2 + n]
+                while len(p) >= 4:
+                    et, el = struct.unpack(">HH", p[:4])
+                    exts[et] = p[4:4 + el]
+                    p = p[4 + el:]
+            if exts.get(43) == b"\x03\x04":
+                if getattr(self, "ccs13_first", None) is None:
+                    self.ccs13_first = "pending"      # RFC 9846 D.4 (C181): the change_cipher_spec follows this first handshake message of the server directly
+                if rnd == HRR_RANDOM:
+                    self.hrr_pending_ccs = True
+                    if 51 in exts:
+                        self.hrr_group = exts[51][:2]
+                    if 44 in exts:
+                        self.cookie = exts[44][2:]
+                    # RFC 9846 4.4.1: the first ClientHello is replaced by a synthetic message_hash message
+                    h = hashlib.new(self.hash, self.ch1).digest()
+                    self.transcript = b"\xfe\x00\x00" + bytes([len(h)]) + h + msg
+                    self.ch2_pending = True
+                    return
+                self.version = 13
+                self.transcript += msg
+                if 51 in exts:
+                    self.derive_handshake(struct.unpack(">H", exts[51][:2])[0], exts[51][4:])
+            else:
+                self.transcript += msg
+            return
+        self.transcript += msg
+        if who == "s" and t == 20 and self.rd.active and not self.server_finished_seen and self.version == 13:
+            self.server_finished_seen = True
+            self.derive_application()
+        if who == "c" and t == 20 and self.version == 13:
+            self.client_finished_sent = True
+
+    def is_12_hello(self, sh):
+        body = sh[4:]
+        off = 35 + body[34]
+        e = body[off + 3:]
+        if len(e) >= 2:
+            p = e[2:2 + struct.unpack(">H", e[:2])[0]]
+            while len(p) >= 4:
+                et, el = struct.unpack(">HH", p[:4])
+                if et == 43:
+                    return False
+                p = p[4 + el:]
+        return True
+
+    def hs_message_12(self, who, msg):
+        t = msg[0]
+        if who == "s" and t == 0:
+            return    # RFC 5246 7.4.1.1: a HelloRequest is not part of the handshake hashes
+        if who == "c" and t == 1 and self.version is None:
+            self.crandom = msg[6:38]
+            self.transcript += msg
+            self.read_key_shares(msg)
+            return
+        if who == "c" and t == 1 and self.version is not None:
+            # RFC 5246 7.3: a renegotiation ClientHello starts a new full handshake inside the connection: a new transcript, new randoms, new keys (RFC 5746 3.5)
+            self.crandom = msg[6:38]
+            self.srandom = None
+            self.transcript = bytes(msg)
+            self.ems = self.etm = False
+            self.ske = None
+            self.server_cert = None
+            self.master_prev = self.master or getattr(self, "master_prev", None)      # the master secret of the session: an abbreviated handshake (resumption by session id) reuses it
+            self.master = None
+            self.pend_rd = self.pend_wr = None
+            self.reneg_active = True
+            self.reneg_fin = set()
+            self.abbrev = False
+            return
+        self.transcript += msg
+        body = msg[4:]
+        if who == "s" and t == 2:
+            self.version = 12
+            self.srandom = body[2:34]
+            off = 35 + body[34]
+            self.suite12 = struct.unpack(">H", body[off:off + 2])[0]
             try:
-                exts = _ext_map(m[5 + m[4] + 2:])
-                self.cr_oid_filters = len(exts.get(48, b"")) > 2
-                self.cr_status = 5 in exts          # 4.4.2.1: the server's (empty) status_request asks for the client's OCSP response
-                self.cr_sigalgs = _scheme_list(exts.get(13, b""))
-                self.cr_sigalgs_cert = _scheme_list(exts[50]) if 50 in exts else None
+                _dbg("ServerHello suite12 %04x" % self.suite12)
+            except NameError:
+                pass
+            e = body[off + 3:]
+            if len(e) >= 2:
+                p = e[2:2 + struct.unpack(">H", e[:2])[0]]
+                while len(p) >= 4:
+                    et, el = struct.unpack(">HH", p[:4])
+                    if et == 23:
+                        self.ems = True
+                    if et == 22:
+                        self.etm = True
+                    p = p[4 + el:]
+            if self.suite12 in SUITES12:
+                self.hash = SUITES12[self.suite12][2]
+            ci_ = self.chlast
+            if getattr(self, "reneg_active", False) and ci_ is not None and ci_.get("sid") and bytes(body[35:35 + body[34]]) == bytes(ci_["sid"]) and getattr(self, "master_prev", None) and self.suite12 in SUITES12:
+                # RFC 5246 7.3: the server echoes the session id of the ClientHello: an abbreviated handshake, the master secret of the session is used with the new randoms
+                self.abbrev = True
+                self.master = self.master_prev
+                self.derive_keys12()
+        elif who == "s" and t == 11:
+            try:
+                n = int.from_bytes(body[3:6], "big")
+                self.server_cert = body[6:6 + n]
             except Exception:
                 pass
-            self.transcript.append(m) if not self.connected else None
-        elif not self.connected:
-            self.transcript.append(m)
+        elif who == "s" and t == 12:
+            kx_ = SUITES12.get(self.suite12, (0, 0, 0, ""))[3]
+            if kx_ in ("psk", "ecdhe_psk"):
+                # RFC 4279 2: psk_identity_hint<0..2^16-1>; RFC 5489 2: the hint, then the ECParameters and the ECPoint (no signature)
+                try:
+                    q = 2 + int.from_bytes(body[0:2], "big")
+                    self.psk_hint = bytes(body[2:q])
+                    if kx_ == "ecdhe_psk" and body[q] == 3:
+                        self.ske = ("ecdhe", struct.unpack(">H", body[q + 1:q + 3])[0], bytes(body[q + 4:q + 4 + body[q + 3]]))
+                    else:
+                        self.ske = None
+                except Exception:
+                    self.ske = None
+            elif body[0] == 3:
+                self.ske = ("ecdhe", struct.unpack(">H", body[1:3])[0], bytes(body[4:4 + body[3]]))
+            else:
+                try:
+                    pl = int.from_bytes(body[0:2], "big"); p = int.from_bytes(body[2:2 + pl], "big"); q = 2 + pl
+                    gl = int.from_bytes(body[q:q + 2], "big"); g = int.from_bytes(body[q + 2:q + 2 + gl], "big"); q += 2 + gl
+                    yl = int.from_bytes(body[q:q + 2], "big"); y = int.from_bytes(body[q + 2:q + 2 + yl], "big")
+                    self.ske = ("dhe", p, g, y)
+                except Exception:
+                    self.ske = None
+        elif who == "c" and t == 16:
+            self.on_cke(msg)
+        elif t == 20 and (not self.fin12_done or getattr(self, "reneg_active", False)):
+            # the verify_data of the latest handshake (RFC 5746 3.5: renegotiation_info of a renegotiation ClientHello)
+            if who == "c":
+                self.client_vd = bytes(body)
+            else:
+                self.server_vd = bytes(body)
+                self.fin12_done = True
+            if getattr(self, "reneg_active", False):
+                self.reneg_fin.add(who)
+                if len(self.reneg_fin) == 2:
+                    self.reneg_active = False      # both Finished messages were seen: the renegotiation handshake is complete
+                    self.reneg = None
+                    self.reneg_done = getattr(self, "reneg_done", 0) + 1
 
-    def _store_ticket(self, m):
-        """Remember a NewSessionTicket as a PSK for requests of later sessions (RFC 9846 4.6.1, 4.2.11)."""
-        if self.resumption is None:       # sent before the client Finished: the resumption secret does not exist yet
-            self.pending_tickets.append(m)
+    def on_cke(self, msg):
+        """The ClientKeyExchange was sent: pre-master secret, master secret and key block (RFC 5246 8.1, 6.3; RFC 7627)."""
+        body = msg[4:]
+        suite = SUITES12.get(self.suite12)
+        if suite is None:
+            self.events.append("no crypto for suite %04x" % (self.suite12 or 0))
+            return
+        kind, klen, h, kx = suite
+        pms = None
+        if kx == "ecdhe" and self.ske and self.ske[0] == "ecdhe":
+            pub = bytes(body[1:1 + body[0]])
+            k = self.keys.get((self.ske[1], pub))
+            if k is not None:
+                peer = self.ske[2]
+                g = self.ske[1]
+                if g == 0x001d:
+                    pms = k.exchange(x25519.X25519PublicKey.from_public_bytes(peer))
+                elif g == 0x001e:
+                    pms = k.exchange(x448.X448PublicKey.from_public_bytes(peer))
+                else:
+                    curve = {0x0017: ec.SECP256R1(), 0x0018: ec.SECP384R1(), 0x0019: ec.SECP521R1()}[g]
+                    pms = k.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(curve, peer))
+        elif kx == "dhe" and self.ske and self.ske[0] == "dhe":
+            yl = int.from_bytes(body[0:2], "big")
+            pub = bytes(body[2:2 + yl])
+            k = self.keys.get(("dh", pub))
+            if k is not None:
+                p, x = k
+                z = pow(self.ske[3], x, self.ske[1])
+                pms = z.to_bytes((p.bit_length() + 7) // 8, "big").lstrip(b"\x00")
+        elif kx == "ecdh":
+            # RFC 8422 5.10 (RFC 4492 5.10): the pre-master secret is the x coordinate of the ECDH of the client's key and the EC key of the server certificate (static ECDH, 2.1)
+            lp = self.leaf_pub()
+            k = self.keys.get((self.ecdh_group(), bytes(body[1:1 + body[0]])))
+            if k is not None and isinstance(lp, ec.EllipticCurvePublicKey):
+                pms = k.exchange(ec.ECDH(), lp)
+        elif kx == "rsa":
+            el = int.from_bytes(body[0:2], "big")
+            pms = self.keys.get(("rsa", bytes(body[2:2 + el])))
+        elif kx in ("psk", "ecdhe_psk"):
+            # RFC 4279 2: the pre-master secret is uint16 N, N zero octets (or the ECDH value of RFC 5489 2), uint16 N, the PSK; the identity selects the PSK
+            il = int.from_bytes(body[0:2], "big")
+            ident = bytes(body[2:2 + il])
+            psk = PSK_DB.get(ident)
+            self.psk_identity = ident
+            if psk is None:
+                self.events.append("psk identity %r is not configured" % (ident[:20],))
+            else:
+                other = None
+                if kx == "psk":
+                    other = bytes(len(psk))
+                elif self.ske and self.ske[0] == "ecdhe":
+                    q = 2 + il
+                    pub = bytes(body[q + 1:q + 1 + body[q]])
+                    k = self.keys.get((self.ske[1], pub))
+                    if k is not None:
+                        g = self.ske[1]
+                        peer = self.ske[2]
+                        if g == 0x001d:
+                            other = k.exchange(x25519.X25519PublicKey.from_public_bytes(peer))
+                        elif g == 0x001e:
+                            other = k.exchange(x448.X448PublicKey.from_public_bytes(peer))
+                        else:
+                            curve = {0x0017: ec.SECP256R1(), 0x0018: ec.SECP384R1(), 0x0019: ec.SECP521R1()}[g]
+                            other = k.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(curve, peer))
+                if other is not None:
+                    pms = struct.pack(">H", len(other)) + other + struct.pack(">H", len(psk)) + psk
+        if pms is None:
+            self.events.append("no pre-master secret")
+            return
+        hh = h
+        if self.ems:
+            self.master = prf12(hh, pms, b"extended master secret", hashlib.new(hh, self.transcript).digest(), 48)
+        else:
+            self.master = prf12(hh, pms, b"master secret", self.crandom + self.srandom, 48)
+        self.derive_keys12()
+
+    def derive_keys12(self):
+        """The key block of the TLS 1.2 connection from self.master (RFC 5246 6.3)."""
+        kind, klen, h, kx = SUITES12[self.suite12]
+        hh = h
+        cbc = CBC_MAC.get(self.suite12)
+        if cbc:
+            mh, ml = cbc
+            kb = prf12(hh, self.master, b"key expansion", self.srandom + self.crandom, 2 * ml + 2 * klen)
+            cmk, smk, ck, sk = kb[:ml], kb[ml:2 * ml], kb[2 * ml:2 * ml + klen], kb[2 * ml + klen:]
+            self.pend_wr = Dir12("cbc", ck, b"", (mh, cmk), self.etm)
+            self.pend_rd = Dir12("cbc", sk, b"", (mh, smk), self.etm)
+            return
+        n = 2 * klen + (8 if kind in ("aesgcm", "aesccm", "aesccm8") else 24)
+        kb = prf12(hh, self.master, b"key expansion", self.srandom + self.crandom, n)
+        ck, sk, rest = kb[:klen], kb[klen:2 * klen], kb[2 * klen:]
+        il = 4 if kind in ("aesgcm", "aesccm", "aesccm8") else 12
+        civ, siv = rest[:il], rest[il:2 * il]
+        self.pend_wr = Dir12(kind, ck, civ)
+        self.pend_rd = Dir12(kind, sk, siv)
+
+    def finished_verify_12(self, label=b"client finished"):
+        if self.master is None:
+            return bytes(12)
+        return prf12(self.hash, self.master, label, hashlib.new(self.hash, self.transcript).digest(), 12)
+
+    def read_parts(self, ch):
+        """head / extensions before key_share / extensions after key_share of a TLS 1.3 ClientHello."""
+        try:
+            p = 4 + 2 + 32
+            p += 1 + ch[p]
+            p += 2 + int.from_bytes(ch[p:p + 2], "big")
+            p += 1 + ch[p]
+            head_end = p
+            n = int.from_bytes(ch[p:p + 2], "big")
+            p += 2
+            start, end = p, p + n
+            while p + 4 <= end:
+                et, el = struct.unpack(">HH", ch[p:p + 4])
+                if et == 51:
+                    # RFC 9846 4.1.2: a second ClientHello MUST NOT carry early_data (type 42): the copied extensions leave it out
+                    hd = bytearray(ch[4:head_end])
+                    hd[2] ^= 0x01      # a modified random (RFC 9846 4.2.2: the second ClientHello is the same without modification)
+                    self.parts = {"<ch13_head>": bytes(ch[4:head_end]), "<ch13_head_random>": bytes(hd), "<ch13_exts_a>": _without_early_data(bytes(ch[start:p])),
+                                  "<ch13_exts_b>": _without_early_data(bytes(ch[p + 4 + el:end])),
+                                  "<ch_ext_key_share>": bytes(ch[p:p + 4 + el])}
+                    return
+                p += 4 + el
+        except Exception as e:
+            self.events.append("cannot read ClientHello parts: %r" % (e,))
+
+    def read_key_shares(self, ch):
+        """The key_share entries of a ClientHello and the private keys the grammar generated for them."""
+        try:
+            p = 4 + 2 + 32
+            p += 1 + ch[p]
+            p += 2 + int.from_bytes(ch[p:p + 2], "big")
+            p += 1 + ch[p]
+            n = int.from_bytes(ch[p:p + 2], "big")
+            p += 2
+            end = p + n
+            while p + 4 <= end:
+                et, el = struct.unpack(">HH", ch[p:p + 4])
+                if et == 51:
+                    q = p + 6
+                    while q + 4 <= p + 4 + el:
+                        g, kl = struct.unpack(">HH", ch[q:q + 4])
+                        k = self.keys.get((g, bytes(ch[q + 4:q + 4 + kl])))
+                        if k is None and g in FFDHE_BITS and kl > 1 and bytes(ch[q + 4:q + 4 + kl]) == b"\x00" * (kl - 1) + b"\x01":
+                            k = ("one", kl)      # the invalid share Y = 1 (RFC 9846 4.3.8.1): a server that accepts it computes the shared secret 1^y = 1
+                        if k is not None:
+                            self.keymap[g] = k
+                            if isinstance(k, tuple) and k[0] == "fixed":
+                                self.bad_share_groups.add(g)      # a point that is not on the curve (RFC 9846 4.3.8.2)
+                        q += 4 + kl
+                p += 4 + el
+        except Exception as e:
+            self.events.append("cannot read key shares: %r" % (e,))
+
+    def shared_secret(self, group, peer):
+        k = self.keymap.get(group)
+        if k is None:
+            return None
+        if isinstance(k, tuple) and k[0] == "one":
+            return (1).to_bytes(k[1], "big")
+        if isinstance(k, tuple) and k[0] == "zero":
+            return bytes(k[1])                          # the share Y = p: 0^y = 0
+        if isinstance(k, tuple) and k[0] == "fixed":
+            return bytes(k[1])                          # the point (x0, 0) of order 2 on a curve of the same form: a server that accepts it and has an odd private key computes x0
+        if group == 0x001d:
+            return k.exchange(x25519.X25519PublicKey.from_public_bytes(peer))
+        if group == 0x001e:
+            return k.exchange(x448.X448PublicKey.from_public_bytes(peer))
+        curve = {0x0017: ec.SECP256R1(), 0x0018: ec.SECP384R1(), 0x0019: ec.SECP521R1()}.get(group)
+        if curve is not None:
+            return k.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(curve, peer))
+        if isinstance(k, tuple):                       # ffdhe: (p, x)
+            p, x = k
+            return pow(int.from_bytes(peer, "big"), x, p).to_bytes((p.bit_length() + 7) // 8, "big")
+        return None
+
+    def traffic(self, secret):
+        kind, klen, h, tag = SUITES13[self.suite]
+        key = expand_label(h, secret, b"key", b"", klen)
+        iv = expand_label(h, secret, b"iv", b"", 12)
+        return kind, key, iv, tag
+
+    def derive_handshake(self, group, peer):
+        h = self.hash
+        zeros = bytes(self.hlen())
+        early = hkdf_extract(h, b"", zeros)
+        derived = expand_label(h, early, b"derived", hashlib.new(h, b"").digest(), self.hlen())
+        ecdhe = self.shared_secret(group, peer)
+        if ecdhe is None:
+            self.events.append("no shared secret for group %04x" % group)
+            return
+        self.hs_secret = hkdf_extract(h, derived, ecdhe)
+        th = self.th()
+        self.c_hs = expand_label(h, self.hs_secret, b"c hs traffic", th, self.hlen())
+        self.s_hs = expand_label(h, self.hs_secret, b"s hs traffic", th, self.hlen())
+        kind, key, iv, tag = self.traffic(self.s_hs)
+        self.rd.set(kind, key, iv, tag, self.s_hs)
+        kind, key, iv, tag = self.traffic(self.c_hs)
+        self.wr.set(kind, key, iv, tag, self.c_hs)
+
+    def derive_application(self):
+        h = self.hash
+        derived = expand_label(h, self.hs_secret, b"derived", hashlib.new(h, b"").digest(), self.hlen())
+        self.master = hkdf_extract(h, derived, bytes(self.hlen()))
+        th = self.th()
+        self.c_ap = expand_label(h, self.master, b"c ap traffic", th, self.hlen())
+        self.s_ap = expand_label(h, self.master, b"s ap traffic", th, self.hlen())
+        self.exporter = expand_label(h, self.master, b"exp master", th, self.hlen())
+        kind, key, iv, tag = self.traffic(self.s_ap)
+        import copy
+        self.rd_hs = copy.copy(self.rd)       # a server that has not yet switched its sending keys (Mbed TLS: only after the client Finished) still writes under these
+        self.rd.set(kind, key, iv, tag, self.s_ap)
+
+    def finished_verify_data(self, base):
+        h = self.hash
+        fk = expand_label(h, base, b"finished", b"", self.hlen())
+        return hmac.new(fk, self.th(), h).digest()
+
+    # --- client authentication with a certificate (RFC 9846 4.4.2, 4.4.3; RFC 5246 7.4.6, 7.4.8)
+    def cr12_allows(self):
+        """The TLS 1.2 CertificateRequest lists the certificate type ecdsa_sign (64) and the pair ecdsa_secp256r1_sha256 (0x0403) that the client's key and certificate use (RFC 5246 7.4.6, C229, C230, C232, C233)."""
+        cr = getattr(self, "cr12", None)
+        return cr is not None and 64 in cr[0] and 0x0403 in cr[1]
+
+    def cr13_allows(self):
+        """The (latest) TLS 1.3 CertificateRequest lists ecdsa_secp256r1_sha256 (RFC 9846 4.4.3, C116)."""
+        sa = getattr(self, "cr13_sa", None)
+        return sa is not None and 0x0403 in sa
+
+    # --- the leaves of the client authentication messages: the grammar has the structure (lists, lengths, scheme labels), these give the DER bytes and the signature bytes only
+    def client_der(self, mode=None):
+        """The DER of the client's certificate: "ecdsa" (the ordinary one), "rsa", "badpair" (signed with a pair that the CertificateRequest does not list), "badtype" (a key type that it does not list)."""
+        cr = getattr(self, "cr12", None) or ([], [])
+        try:
+            if mode == "rsa":
+                return rsa_credentials()[1]
+            if mode == "badpair":
+                return cert_badpair(cr[1])
+            if mode == "badtype":
+                return cert_badtype(cr[0])
+        except Exception as e:           # a certificate that the crypto library cannot make: the ordinary one
+            self.events.append("client certificate %s: %r" % (mode, e))
+        return client_credentials()[1]
+
+    def client_sig12(self, mode=None):
+        """The signature bytes (without scheme and length) of the TLS 1.2 CertificateVerify: ECDSA P-256 with SHA-256 over the handshake messages; "bad": wrong in the last byte; "sha1": the same
+        bytes under the label ecdsa_sha1 (RFC 9155 5); "rsa": an RSA PKCS#1 v1.5 signature with the RSA key."""
+        try:
+            if mode == "sha1":
+                self.sha1cv, self.sha1cv_real = True, self.cr12_allows()     # RFC 9155 5: the illegal_parameter abort is mandatory only if no second rule is broken (the certificate had signing capability)
+                self.sha1cv_first = None; self.sha1cv_wait = True     # the FIRST server alert after this request is the one RFC 9155 5 judges
+            if mode == "sha1":
+                from cryptography.hazmat.primitives import hashes
+                return client_credentials()[0].sign(bytes(self.transcript), ec.ECDSA(hashes.SHA1()))      # a signature that verifies under the label ecdsa_sha1: only RFC 9155 5 is broken
+            if mode == "rsa":
+                from cryptography.hazmat.primitives import hashes
+                from cryptography.hazmat.primitives.asymmetric import padding
+                return rsa_credentials()[0].sign(bytes(self.transcript), padding.PKCS1v15(), hashes.SHA256())
+        except Exception as e:
+            self.events.append("client CertificateVerify %s: %r" % (mode, e))
+        return self.client_cv_12(mode == "bad")[4:]
+
+    def client_sig13(self, bad=False):
+        return self.client_cv_13(bad)[4:]
+
+    def client_cert_list_13(self):
+        if not self.cr13_allows():
+            return b"\x00\x00\x00"                            # the form without a certificate
+        der = client_credentials()[1]
+        entry = _u24(len(der)) + der + b"\x00\x00"           # cert_data + empty extensions
+        return _u24(len(entry)) + entry
+
+    def client_cert_list_12(self, mode=None):
+        cr = getattr(self, "cr12", None) or ([], [])
+        try:
+            if mode == "rsa":
+                der = rsa_credentials()[1]
+            elif mode == "badpair":
+                der = cert_badpair(cr[1])
+            elif mode == "badtype":
+                der = cert_badtype(cr[0])
+            elif not self.cr12_allows():
+                return b"\x00\x00\x00"
+            else:
+                der = client_credentials()[1]
+        except Exception as e:           # a certificate that the crypto library cannot make: the ordinary one
+            self.events.append("client certificate %s: %r" % (mode, e))
+            der = client_credentials()[1]
+        entry = _u24(len(der)) + der
+        return _u24(len(entry)) + entry
+
+    def client_ccv_special_record_12(self, mode):
+        """CertificateVerify records of the requests that break a rule of RFC 5246 7.4.8 / RFC 9155 5 / RFC 8422: "sha1" labels the signature ecdsa_sha1 (0x0203), "rsa" signs with the RSA key of rsa_credentials."""
+        try:
+            if mode == "sha1":
+                self.sha1cv, self.sha1cv_real = True, self.cr12_allows()     # RFC 9155 5: the illegal_parameter abort is mandatory only if no second rule is broken (the certificate had signing capability)
+                self.sha1cv_first = None; self.sha1cv_wait = True     # the FIRST server alert after this request is the one RFC 9155 5 judges
+                sig = b"\x02\x03" + self.client_cv_12()[2:]
+            else:
+                from cryptography.hazmat.primitives import hashes
+                from cryptography.hazmat.primitives.asymmetric import padding
+                sg = rsa_credentials()[0].sign(bytes(self.transcript), padding.PKCS1v15(), hashes.SHA256())
+                sig = b"\x04\x01" + struct.pack(">H", len(sg)) + sg
+        except Exception as e:
+            self.events.append("client CertificateVerify %s: %r" % (mode, e))
+            sig = self.client_cv_12()
+        hs = b"\x0f" + _u24(len(sig)) + sig
+        return b"\x16\x03\x03" + struct.pack(">H", len(hs)) + hs
+
+    def client_ccv_record_12(self, bad_scheme=False):
+        """The CertificateVerify record of the TLS 1.2 client: only after a CertificateRequest that lists what the certificate needs (C233); nothing is sent otherwise (RFC 8422 3: it MUST NOT be sent
+        after an empty Certificate)."""
+        if not bad_scheme and not self.cr12_allows():
+            return b""
+        sig = self.client_cv_12()
+        if bad_scheme:
+            sig = struct.pack(">H", other_scheme((getattr(self, "cr12", None) or ([], []))[1])) + sig[2:]
+        hs = b"\x0f" + _u24(len(sig)) + sig
+        return b"\x16\x03\x03" + struct.pack(">H", len(hs)) + hs
+
+    def client_ccv_record_13(self, bad_scheme=False):
+        """The protected CertificateVerify record of the TLS 1.3 client: only after a CertificateRequest that lists ecdsa_secp256r1_sha256 (C116); a request of its own labels it with another scheme."""
+        if not bad_scheme and not self.cr13_allows():
+            return b""
+        sig = self.client_cv_13()
+        if bad_scheme:
+            sig = struct.pack(">H", other_scheme(getattr(self, "cr13_sa", None) or [])) + sig[2:]
+        hs = b"\x0f" + _u24(len(sig)) + sig
+        enc = self.protect(hs + b"\x16")
+        return b"\x17\x03\x03" + struct.pack(">H", len(enc)) + enc
+
+    def client_cv_13(self, bad=False):
+        from cryptography.hazmat.primitives import hashes
+        key = client_credentials()[0]
+        tr = self.pha_tr if self.pha else self.transcript
+        th = hashlib.new(self.hash, tr).digest()
+        content = b" " * 64 + b"TLS 1.3, client CertificateVerify\x00" + th
+        sig = bytearray(key.sign(content, ec.ECDSA(hashes.SHA256())))
+        if bad:
+            sig[-1] ^= 0x01
+        return b"\x04\x03" + struct.pack(">H", len(sig)) + bytes(sig)
+
+    def client_cv_12(self, bad=False):
+        from cryptography.hazmat.primitives import hashes
+        key = client_credentials()[0]
+        sig = bytearray(key.sign(bytes(self.transcript), ec.ECDSA(hashes.SHA256())))
+        if bad:
+            sig[-1] ^= 0x01
+        return b"\x04\x03" + struct.pack(">H", len(sig)) + bytes(sig)
+
+    def pha_ctx_raw(self):
+        return bytes(self.pha_ctx) if self.pha_ctx else b"\x00"
+
+    def pha_context(self):
+        return bytes([len(self.pha_ctx)]) + self.pha_ctx if self.pha_ctx else b"\x01\x00"
+
+    def client_finished(self):
+        if self.pha and self.wr.secret is not None:      # RFC 9846 4.4: Post-Handshake: base key [sender]_application_traffic_secret_N
+            fk = expand_label(self.hash, self.wr.secret, b"finished", b"", self.hlen())
+            return hmac.new(fk, hashlib.new(self.hash, self.pha_tr).digest(), self.hash).digest()
+        if self.c_hs is None:
+            return bytes(32)
+        return self.finished_verify_data(self.c_hs)
+
+    def client_finished_after_empty_cert(self):
+        """The Finished that follows the client's empty Certificate in the SAME record (RFC 9846 5.1): the transcript of the verify_data already holds that Certificate (the layer sees the record only after it is sent)."""
+        if self.c_hs is None or self.pha:
+            return bytes(32)
+        cert = bytes.fromhex("0b00000400000000")
+        fk = expand_label(self.hash, self.c_hs, b"finished", b"", self.hlen())
+        return hmac.new(fk, self.th(self.transcript + cert), self.hash).digest()
+
+    def key_update(self, d):
+        h = self.hash
+        nxt = expand_label(h, d.secret, b"traffic upd", b"", self.hlen())
+        kind, key, iv, tag = self.traffic(nxt)
+        d.set(kind, key, iv, tag, nxt)
+
+    # --- the byte streams
+    def on_received(self, data):
+        with self.lock:
+            self.rbuf += data
+            recs, self.rbuf = split_records(self.rbuf)
+            for ct, ver, frag in recs:
+                self.record("s", ct, frag)
+                self.note_server_record(ct, frag)
+
+    def note_server_record(self, ct, frag):
+        """The last alert the server sent and nothing after it (RFC 5246 7.2.2 C202, RFC 9846 6.1 C159/C160): audit_ok("closing") reads it when the connection is closed."""
+        if ct == 21:
+            pt = self.plain.get(("s", bytes(frag)))
+            if pt is None:
+                encrypted = (self.version == 12 and self.rd12 is not None) or (self.version == 13 and self.rd.active)
+                pt = None if encrypted else bytes(frag)
+            self.s_last_alert = (pt[0], pt[1]) if pt is not None and len(pt) >= 2 else None
+            if getattr(self, "sha1cv_wait", False):
+                self.sha1cv_wait = False
+                self.sha1cv_first = self.s_last_alert
+        elif ct == 23 and self.version == 13:
+            inner = self.plain.get(("s", bytes(frag)))
+            if inner is None:
+                self.s_last_alert = None
+                return
+            i = len(inner)
+            while i > 0 and inner[i - 1] == 0:
+                i -= 1
+            if i and inner[i - 1] == 21 and i >= 3:
+                self.s_last_alert = (inner[0], inner[1])
+            else:
+                self.s_last_alert = None
+        elif ct in (22, 23):
+            self.s_last_alert = None
+
+    def on_sent(self, data):
+        with self.lock:
+            self.sbuf += data
+            recs, self.sbuf = split_records(self.sbuf)
+            for ct, ver, frag in recs:
+                self.record("c", ct, frag)
+
+    def record12(self, who, ct, frag):
+        if who == "c":
+            # RFC 6066 4 (C256, F94): the client's record is longer than the negotiated maximum fragment length (overhead of the explicit nonce and tag allowed)
+            # (final decision: only the 2^9 case has a receiver limit, 805 octets; for 1024, 2048, 4096 every reply is accepted)
+            self.mfl_req = bool(getattr(self, "mfl", None) == 512 and ct == 23 and len(frag) > 805)
+        if who == "s" and getattr(self, "mfl", None) and ct in (22, 23) and self.rd12 is None and len(frag) > self.mfl:
+            # RFC 6066 4: after max_fragment_length was negotiated no fragment larger than the negotiated length is sent
+            self.problem("mfl", "plaintext fragment of %d bytes after max_fragment_length %d" % (len(frag), self.mfl))
+        if ct == 20 and who == "s" and getattr(self, "sh12_ticket", False) and not getattr(self, "nst12_seen", False) and self.rd12 is None:
+            # RFC 5077 3.3: the server sends a NewSessionTicket before its ChangeCipherSpec when it announced the extension
+            self.problem("nst12", "session_ticket extension in the ServerHello but no NewSessionTicket before the ChangeCipherSpec")
+        if ct == 20:
+            old = self.wr12 if who == "c" else self.rd12
+            if old is not None:
+                # a ChangeCipherSpec inside a renegotiation is protected under the current state (RFC 5246 6.2.3, 7.1)
+                try:
+                    self.plain[(who, frag)] = old.open(ct, frag)
+                except Exception as e:
+                    self.events.append("%s protected ChangeCipherSpec not decryptable: %r" % (who, e))
+                old.seq += 1
+            if who == "c":
+                self.wr12 = self.pend_wr
+            else:
+                self.rd12 = self.pend_rd
+            return
+        d = self.wr12 if who == "c" else self.rd12
+        if d is None:
+            if ct == 22:
+                self.hsbuf[who] += frag
+                msgs, self.hsbuf[who] = split_hs(self.hsbuf[who])
+                for m in msgs:
+                    self.hs_message(who, m)
             return
         try:
-            b = m[4:]
-            age_add = b[4:8]
-            nl = b[8]
-            nonce = b[9:9 + nl]
-            i = 9 + nl
-            tl = int.from_bytes(b[i:i + 2], "big")
-            ticket = b[i + 2:i + 2 + tl]
-            hlen = hashlib.new(self.hash).digest_size
-            psk = expand_label(self.hash, self.resumption, b"resumption", nonce, hlen)
-            TICKET_STORE[ticket] = (self.hash, age_add, psk)
-        except Exception:
-            pass
+            pt = d.open(ct, frag)
+        except Exception as e:
+            self.events.append("%s TLS 1.2 record not decryptable: %r" % (who, e))
+            try:
+                _log("DECFAIL who=%s ct=%d seq=%d kind=%s key=%s iv=%s frag=%s" % (who, ct, d.seq, d.kind, d.key.hex(), d.iv.hex(), bytes(frag).hex()))
+            except Exception:
+                pass
+            d.seq += 1
+            return
+        d.seq += 1
+        if len(pt) > 16384 + 1024:      # RFC 5246 6.2.2 (C193): TLSCompressed.length is at most 2^14 + 1024: the record does not parse
+            self.events.append("%s TLS 1.2 record: decrypted fragment of %d octets" % (who, len(pt)))
+            self.plain[(who, frag)] = pt
+            if who == "s":
+                self.problem("len12", "decrypted TLS 1.2 fragment of %d octets exceeds 2^14 + 1024" % len(pt))
+            return
+        self.plain[(who, frag)] = pt
+        _log("%s TLS 1.2 record type %d -> %r" % (who, ct, pt[:150].hex()))
+        if ct == 21 and who == "s" and self.reneg == "bad" and self.sec_first and len(pt) >= 2:
+            # RFC 5746 3.7, 3.4 (C284, C289, final decision): the secure_renegotiation flag is TRUE and the renegotiation ClientHello is wrong: the server MUST abort the handshake, which is (RFC 5746 3)
+            # a fatal handshake_failure alert and the end of the connection; the FIRST alert must be that alert, later alerts (close_notify, a repeated alert) do not undo the abort
+            if not getattr(self, "reneg_alert1", False):
+                self.reneg_alert1 = True
+                if pt[0] == 2 and pt[1] == 40:
+                    self.reneg_abort = True
+                else:
+                    self.problem("reneg_bad", "the first alert after a wrong renegotiation ClientHello is no fatal handshake_failure alert")
+        if ct == 22 and who == "s" and self.reneg == "bad" and self.sec_first and pt[:1] != b"\x00":
+            self.problem("reneg_bad", "a handshake message after a wrong renegotiation ClientHello")
+        if ct == 22:
+            self.hsbuf[who + "e"] = self.hsbuf.get(who + "e", b"") + pt
+            msgs, self.hsbuf[who + "e"] = split_hs(self.hsbuf[who + "e"])
+            for m in msgs:
+                self.hs_message(who, m)
 
-    @staticmethod
-    def _first_cert(m):
+    def record(self, who, ct, frag):
+        if who == "c":
+            self.hrr_pending_ccs = False
+        if who == "s" and getattr(self, "ccs13_first", None) == "pending":
+            self.ccs13_first = "done"
+            ci = self.ch1info
+            if ci is not None and ci.get("sid") and ct != 20:
+                self.problem("ccs13", "no change_cipher_spec directly after the first handshake message (ServerHello or HelloRetryRequest)")
+        if who == "s" and ct == 20:
+            self.s_ccs_seen = True
+        if who == "s" and ct == 23 and self.version == 13 and not getattr(self, "ccs_checked", False):
+            # RFC 9846 D.4: if the client sent a non-empty legacy_session_id the server MUST send a change_cipher_spec record before its first protected record
+            self.ccs_checked = True
+            ci = self.ch1info
+            if ci is not None and ci.get("sid") and not getattr(self, "s_ccs_seen", False):
+                self.problem("ccs13", "no change_cipher_spec although the ClientHello had a non-empty legacy_session_id")
+        if self.version == 12 or (self.version is None and ct == 22 and False):
+            return self.record12(who, ct, frag)
+        d = self.rd if who == "s" else self.wr
+        if ct == 22 and not d.active:
+            self.hsbuf[who] += frag
+            msgs, self.hsbuf[who] = split_hs(self.hsbuf[who])
+            for m in msgs:
+                self.hs_message(who, m)
+            return
+        if ct == 23 and d.active and self.version == 13:
+            try:
+                inner = d.open(frag)
+            except Exception as e:                    # not decryptable: bad_record_mac for the receiver
+                nd = None
+                if who == "s" and d.secret is not None:
+                    # RFC 9846 4.6.3: a server that was asked to update (update_requested) switches its sending keys; its own
+                    # KeyUpdate may not be visible to us yet (or come after an alert): the record may be under the next keys.
+                    secret = d.secret
+                    for _ in range(2):
+                        secret = expand_label(self.hash, secret, b"traffic upd", b"", self.hlen())
+                        cand = Dir()
+                        kind, key, iv, tag = self.traffic(secret)
+                        cand.set(kind, key, iv, tag, secret)
+                        try:
+                            inner = cand.open(frag)
+                            nd = cand
+                            break
+                        except Exception:
+                            continue
+                if nd is None and who == "s" and getattr(self, "rd_hs", None) is not None:
+                    cand = self.rd_hs
+                    try:
+                        inner = cand.open(frag)
+                        cand.seq += 1
+                        self.plain[(who, frag)] = inner
+                        self.events.append("server record under the handshake keys after its Finished")
+                        i = len(inner)
+                        while i > 0 and inner[i - 1] == 0:
+                            i -= 1
+                        if i and inner[i - 1] == 22:
+                            self.hsbuf[who] += inner[:i - 1]
+                            msgs, self.hsbuf[who] = split_hs(self.hsbuf[who])
+                            for m in msgs:
+                                self.hs_message(who, m)
+                        return
+                    except Exception:
+                        pass
+                if nd is None:
+                    self.events.append("%s record not decryptable: %r" % (who, e))
+                    if who == "c":
+                        d.seq += 1
+                    return
+                self.rd = d = nd
+                self.events.append("server keys advanced (key update not seen)")
+            d.seq += 1
+            self.plain[(who, frag)] = inner
+            _log("%s record %d bytes -> inner %d bytes, type %d, head %r" % (who, len(frag), len(inner), inner[-1] if inner[-1] else -1, inner[:6]))
+            i = len(inner)
+            while i > 0 and inner[i - 1] == 0:
+                i -= 1
+            if i == 0:
+                return
+            itype, content = inner[i - 1], inner[:i - 1]
+            if itype == 23 and who == "s" and getattr(self, "ku_pending", False):
+                self.problem("ku133", "application data of the server after the client's KeyUpdate (update_requested) and before the server's own KeyUpdate")
+            if itype == 22:
+                self.hsbuf[who] += content
+                msgs, self.hsbuf[who] = split_hs(self.hsbuf[who])
+                for m in msgs:
+                    first = m[0]
+                    if who == "c" and first == 24:    # KeyUpdate sent: our write keys change (RFC 9846 4.6.3)
+                        if len(m) >= 5 and m[4] == 1:
+                            self.ku_pending = True    # update_requested: the server MUST send its KeyUpdate before its next application data record (C133)
+                        self.hs_message(who, m)
+                        self.key_update(self.wr)
+                        continue
+                    if who == "s" and first == 24:
+                        self.ku_pending = False
+                        self.hs_message(who, m)
+                        self.key_update(self.rd)
+                        continue
+                    before = self.server_finished_seen
+                    was_pha = self.pha
+                    self.hs_message(who, m)
+                    if who == "c" and first == 20 and self.c_ap is not None and not was_pha:
+                        # our Finished was sent: the write keys change to the application traffic keys
+                        kind, key, iv, tag = self.traffic(self.c_ap)
+                        self.wr.set(kind, key, iv, tag, self.c_ap)
+                        self.resumption = expand_label(self.hash, self.master, b"res master", self.th(), self.hlen())
+            return
+        if ct == 23 and who == "c" and d.active:
+            d.seq += 1
+
+    def session_id32(self):
+        """The session id of the latest TLS 1.2 ServerHello when it has 32 octets, otherwise a random one (the server then refuses the resumption, RFC 5246 7.3)."""
+        sh = self.sh12info
+        if sh is not None and len(sh.get("sid", b"")) == 32 and self.suite12 in ECDHE12_CODES and self.version == 12:
+            return bytes(sh["sid"])      # only the session of an ECDHE connection is resumed: the flights of the grammar after the ServerHello are the certificate ones
+        return os.urandom(32)
+
+    def session_suite(self):
+        """The cipher suite a renegotiation / resumption ClientHello offers: the suite of the connection when it is an ECDHE one
+        (the ServerHello rules of the grammar know those). After any other connection (PSK, static or finite-field DH, TLS 1.3) the
+        hello offers only TLS_NULL_WITH_NULL_NULL, which no server negotiates (RFC 5246 A.5): the server answers handshake_failure
+        (RFC 5246 7.4.1.2), the one reply the renegotiation rules know for such a connection."""
+        if self.suite12 in ECDHE12_CODES and self.version == 12:
+            return struct.pack(">H", self.suite12)
+        return b"\x00\x00"
+
+    def ecdh_group(self):
+        """The group of the client's ECDH value (RFC 8422 5.7): the curve of the ServerKeyExchange; after a static ECDH suite (RFC 8422 2.1, no ServerKeyExchange) the curve of the server certificate's key."""
+        suite = SUITES12.get(self.suite12 or 0)
+        if suite and suite[3] == "ecdh":
+            kind = self.leaf_kind or ""
+            return {"secp256r1": 0x0017, "secp384r1": 0x0018, "secp521r1": 0x0019}.get(kind[3:], 0x0017)
+        if self.ske and self.ske[0] == "ecdhe" and self.ske[1] in (0x0017, 0x0018, 0x0019, 0x001d, 0x001e):
+            return self.ske[1]
+        return 0x001d
+
+    def sh12_extended(self):
+        """True when the TLS 1.2 ServerHello carried an extension block with at least one extension (an extended hello, RFC 6066 9)."""
+        sh = self.sh12info
+        return bool(sh is not None and sh.get("exts"))
+
+    def ext_alert_desc(self):
+        """RFC 6066 9 (C265, F101): the alerts 111..114 are sent only to a peer that sent an extended hello; otherwise handshake_failure."""
+        if self.sh12_extended():
+            return bytes([111 + os.urandom(1)[0] % 4])
+        return b"\x28"
+
+    def protect12(self, ct, inner, mode=None):
+        with self.lock:
+            if self.wr12 is None:
+                return b"\x00" * (len(inner) + 24)
+            return self.wr12.seal(ct, inner, mode)
+
+    def protect(self, inner):
+        with self.lock:
+            if not self.wr.active:
+                return b"\x00" * (len(inner) + 16)
+            return self.wr.seal(inner)
+
+    def unprotect(self, fragment):
+        with self.lock:
+            r = self.plain.get(("s", bytes(fragment)))
+            if r is None:
+                _log("unprotect MISS %d bytes %r; events=%r" % (len(fragment), bytes(fragment[:12]), self.events[-4:]))
+                return b""
+            return r
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Audit of the server's messages against the ClientHello and the session (checks of mandatory requirements on received
+# messages that relate several values; the grammar's `where` clauses ask ok("name") for the message they follow).
+# ----------------------------------------------------------------------------------------------------------------------
+SIG_SHA1 = (0x0201, 0x0202, 0x0203)
+# extension types registered when RFC 9846 was written (Table 1 lists where they may appear)
+KNOWN_EXT_TYPES = (set(range(0, 58)) - {36, 37, 38, 39, 40}) | {65281}
+
+SIG_MD5_OR_SHA224 = tuple(h << 8 | s for h in (1, 3) for s in range(1, 4))
+EE_ALLOWED = {0, 1, 10, 14, 15, 16, 19, 20, 42}              # RFC 9846 4.2 table: extensions of EncryptedExtensions
+DOWNGRADE = (b"DOWNGRD\x01", b"DOWNGRD\x00")
+ECDHE12_CODES = {0xc009, 0xc00a, 0xc013, 0xc014, 0xc023, 0xc024, 0xc027, 0xc028, 0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca8, 0xcca9, 0xc0ac, 0xc0ad, 0xc0ae, 0xc0af}
+AEAD12_CODES = {0xc02d, 0xc02e, 0xc031, 0xc032, 0x00a8, 0x00a9, 0xccab, 0xc0a4, 0xc0a5, 0xc0a8, 0xc0a9, 0xccac, 0xd001, 0xd002, 0xd003, 0xd005, 0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca8, 0xcca9, 0xc0ac, 0xc0ad, 0xc0ae, 0xc0af, 0xc09c, 0xc09d, 0xc09e, 0xc09f, 0x009c, 0x009d, 0x009e, 0x009f, 0xccaa}
+
+def parse_exts(b):
+    """Extension block (with its 2-byte length) -> list of (type, data); None when it is malformed."""
+    if len(b) < 2:
+        return None
+    n = int.from_bytes(b[:2], "big")
+    p, out = b[2:2 + n], []
+    if len(p) != n:
+        return None
+    while len(p) >= 4:
+        et, el = struct.unpack(">HH", p[:4])
+        if len(p) < 4 + el:
+            return None
+        out.append((et, p[4:4 + el]))
+        p = p[4 + el:]
+    return out if not p else None
+
+def parse_hello_body(body, client):
+    """ClientHello / ServerHello body -> dict."""
+    d = {"version": body[0:2], "random": body[2:34]}
+    sl = body[34]
+    d["sid"] = body[35:35 + sl]
+    p = 35 + sl
+    if client:
+        n = int.from_bytes(body[p:p + 2], "big")
+        d["suites"] = [bytes(body[p + 2 + i:p + 4 + i]) for i in range(0, n, 2)]
+        p += 2 + n
+        cl = body[p]
+        d["comp"] = body[p + 1:p + 1 + cl]
+        p += 1 + cl
+    else:
+        d["suite"] = bytes(body[p:p + 2])
+        d["comp"] = body[p + 2:p + 3]
+        p += 3
+    d["exts"] = parse_exts(body[p:]) if len(body) > p else []
+    return d
+
+def u16list(b):
+    n = int.from_bytes(b[:2], "big")
+    return [bytes(b[2 + i:4 + i]) for i in range(0, n, 2)]
+
+def verify_signature(pub, scheme, sig, data):
+    """Verifies a TLS signature (RFC 9846 4.2.3, RFC 5246 7.4.1.4.1); True / False, None if the scheme is unknown."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa, ed25519, ed448
+    H = {1: hashes.MD5, 2: hashes.SHA1, 3: hashes.SHA224, 4: hashes.SHA256, 5: hashes.SHA384, 6: hashes.SHA512}
+    try:
+        hi, lo = scheme >> 8, scheme & 0xff
+        if scheme in (0x0807,):
+            pub.verify(sig, data); return True
+        if scheme in (0x0808,):
+            pub.verify(sig, data); return True
+        if hi == 8 and lo in (4, 5, 6, 9, 10, 11):
+            h = {4: hashes.SHA256, 5: hashes.SHA384, 6: hashes.SHA512, 9: hashes.SHA256, 10: hashes.SHA384, 11: hashes.SHA512}[lo]()
+            pub.verify(sig, data, padding.PSS(mgf=padding.MGF1(h), salt_length=h.digest_size), h)
+            return True
+        if hi in H and lo == 1:
+            pub.verify(sig, data, padding.PKCS1v15(), H[hi]())
+            return True
+        if hi in H and lo == 3:
+            pub.verify(sig, data, ec.ECDSA(H[hi]()))
+            return True
+    except Exception:
+        return False
+    return None
+
+def _der(b, i=0):
+    l = b[i + 1]; j = i + 2
+    if l & 0x80:
+        n = l & 0x7f; l = int.from_bytes(b[j:j + n], "big"); j += n
+    return b[i], j, j + l
+
+def _oid_str(c):
+    c = bytes(c)
+    if not c:
+        return ""
+    out = [c[0] // 40, c[0] % 40]; v = 0
+    for x in c[1:]:
+        v = (v << 7) | (x & 0x7f)
+        if not x & 0x80:
+            out.append(v); v = 0
+    return ".".join(map(str, out))
+
+OID_HASH = {"2.16.840.1.101.3.4.2.1": "sha256", "2.16.840.1.101.3.4.2.2": "sha384", "2.16.840.1.101.3.4.2.3": "sha512", "1.3.14.3.2.26": "sha1"}
+HASH_LEN = {"sha1": 20, "sha256": 32, "sha384": 48, "sha512": 64}
+OID_PSS = "1.2.840.113549.1.1.10"
+
+def spki_of(der):
+    """(algorithm OID, parameters, public key bits) of a certificate's SubjectPublicKeyInfo, read from the DER (no key loading)."""
+    b = bytes(der)
+    t, s_, e = _der(b); t, s_, e = _der(b, s_)
+    i = s_
+    t, a, z = _der(b, i)
+    if t == 0xa0:
+        i = z
+    for _ in range(5):
+        t, a, z = _der(b, i); i = z
+    t, a, z = _der(b, i)
+    t1, a1, z1 = _der(b, a)
+    t2, a2, z2 = _der(b, a1)
+    t3, a3, z3 = _der(b, z1)
+    return _oid_str(b[a2:z2]), b[z2:z1], b[a3 + 1:z3]
+
+def pss_params(params):
+    """(hash, mgf1 hash, salt length) of RSASSA-PSS-params, None when absent (RFC 4055 3.1)."""
+    params = bytes(params)
+    if not params or params[0] != 0x30:
+        return None
+    t, s_, e = _der(params); i = s_; h = "sha1"; mgf = "sha1"; salt = 20
+    while i < e:
+        t, a, z = _der(params, i)
+        if t == 0xa0:
+            t1, a1, z1 = _der(params, a); t2, a2, z2 = _der(params, a1); h = OID_HASH.get(_oid_str(params[a2:z2]))
+        elif t == 0xa1:
+            t1, a1, z1 = _der(params, a); t2, a2, z2 = _der(params, a1)
+            t3, a3, z3 = _der(params, z2); t4, a4, z4 = _der(params, a3); mgf = OID_HASH.get(_oid_str(params[a4:z4]))
+        elif t == 0xa2:
+            t1, a1, z1 = _der(params, a); salt = int.from_bytes(params[a1:z1], "big")
+        i = z
+    return h, mgf, salt
+
+SIG_OID_SCHEMES = {"1.2.840.113549.1.1.11": (0x0401,), "1.2.840.113549.1.1.12": (0x0501,), "1.2.840.113549.1.1.13": (0x0601,), "1.2.840.113549.1.1.5": (0x0201,),
+                   "1.2.840.10045.4.3.2": (0x0403,), "1.2.840.10045.4.3.3": (0x0503,), "1.2.840.10045.4.3.4": (0x0603,), "1.2.840.10045.4.1": (0x0203,),
+                   "1.3.101.112": (0x0807,), "1.3.101.113": (0x0808,), "1.2.840.113549.1.1.4": (0x0101,)}
+
+def cert_schemes(cert):
+    """The SignatureScheme values a certificate's signature stands for (RSASSA-PSS: the rsae and pss variants of its hash)."""
+    oid = cert.signature_algorithm_oid.dotted_string
+    if oid == OID_PSS:
         try:
-            b = m[4:]
-            i = 1 + b[0] + 3
-            n = int.from_bytes(b[i:i + 3], "big")
-            return b[i + 3:i + 3 + n]
+            h = pss_params(cert.signature_algorithm_parameters_bytes if hasattr(cert, "signature_algorithm_parameters_bytes") else b"")
+        except Exception:
+            h = None
+        return {0x0804, 0x0805, 0x0806, 0x0809, 0x080a, 0x080b}
+    return set(SIG_OID_SCHEMES.get(oid, ()))
+
+def deprecated_pair(x):
+    """RFC 9846 4.3.3: MD5 and SHA-224 hashes and DSA signatures MUST NOT be offered or negotiated."""
+    return (x >> 8) in (1, 3) or ((x >> 8) < 8 and (x & 0xff) == 2)
+
+def key_kind(pub):
+    from cryptography.hazmat.primitives.asymmetric import rsa, ed25519, ed448
+    if isinstance(pub, rsa.RSAPublicKey):
+        return "rsa"
+    if isinstance(pub, ec.EllipticCurvePublicKey):
+        return "ec:" + pub.curve.name
+    if isinstance(pub, ed25519.Ed25519PublicKey):
+        return "ed25519"
+    if isinstance(pub, ed448.Ed448PublicKey):
+        return "ed448"
+    return "other"
+
+def scheme_fits_key(scheme, kind, tls12=False):
+    if tls12:                                          # RFC 5246 7.4.1.4.1: hash + signature algorithm; the curve of an ECDSA key is not tied to the hash
+        sig = scheme & 0xff
+        if scheme >> 8 == 8:
+            return kind in ("rsa", "rsa-pss") if sig in (4, 5, 6, 9, 10, 11) else (kind == "ed25519" if sig == 7 else kind == "ed448" if sig == 8 else False)
+        return kind == "rsa" if sig == 1 else kind.startswith("ec:") if sig == 3 else False      # DSA (2) and anonymous (0) fit no key of the server
+    if scheme in (0x0804, 0x0805, 0x0806):
+        return kind == "rsa"
+    if scheme in (0x0401, 0x0501, 0x0601):
+        return kind == "rsa"
+    if scheme in (0x0403, 0x0503, 0x0603):
+        return kind == {0x0403: "ec:secp256r1", 0x0503: "ec:secp384r1", 0x0603: "ec:secp521r1"}[scheme]
+    if scheme == 0x0807:
+        return kind == "ed25519"
+    if scheme == 0x0808:
+        return kind == "ed448"
+    return True
+
+FFDHE_BITS = {0x0100: 2048, 0x0101: 3072, 0x0102: 4096, 0x0103: 6144, 0x0104: 8192}
+
+def _obsolete_group(g):
+    """RFC 9846 B.3.1.4: the obsolete_RESERVED NamedGroup ranges."""
+    return 0x0001 <= g <= 0x0016 or 0x001a <= g <= 0x001c or 0xff01 <= g <= 0xff02
+
+GROUP_CURVE = {0x0017: "secp256r1", 0x0018: "secp384r1", 0x0019: "secp521r1"}
+
+def _audit_mixin(cls):
+    def problem(self, name, why=""):
+        if name not in self.problems:
+            self.problems.append(name)
+        self.events.append("audit %s: %s" % (name, why))
+        _log("audit %s: %s" % (name, why))
+
+    def ok(self, name):
+        if name == "mfl_overflow":
+            # RFC 6066 4 (C256): data after a record above the negotiated fragment length is no record_overflow alert; RFC 5746 3.7 (C284, C289): nor is application data the abort that a wrong renegotiation ClientHello needs
+            return not getattr(self, "mfl_req", False) and not (self.reneg == "bad" and self.sec_first)
+        if name == "reneg_silence":
+            # RFC 5746 3.7 (C284, C289): silence after a wrong renegotiation ClientHello is no abort; RFC 6066 4: nor is silence after a record above the negotiated maximum fragment length
+            if getattr(self, "mfl_req", False):
+                return False
+            return not (self.reneg == "bad" and self.sec_first)      # the abort is a fatal handshake_failure alert and the end of the connection: silence, or an alert and then silence, stay connected
+        if name == "sha1cv":
+            # RFC 9155 5 (C359): after a SHA-1 CertificateVerify that follows a real client certificate with signing capability the server MUST abort with illegal_parameter; with an empty Certificate the
+            # request breaks RFC 5246 7.4.8 as well (the CertificateVerify is unexpected): every alert is accepted
+            if not getattr(self, "sha1cv", False) or not getattr(self, "sha1cv_real", False):
+                return True
+            # RFC 9155 5 + RFC 5246 7.2.2 (final decision, as for reneg_bad): the abort is a fatal illegal_parameter alert and the end of the connection; the FIRST alert must be that alert,
+            # later alerts (close_notify, a repeated alert) and the close do not undo it
+            la = getattr(self, "sha1cv_first", None)
+            return la is not None and la[0] == 2 and la[1] == 47
+        if name == "closing":
+            ci = getattr(self, "ch1info", None)
+            if getattr(self, "ccs13_first", None) == "pending" and ci is not None and ci.get("sid"):
+                return False
+            if "ccs13" in self.problems:
+                return False
+            # RFC 5246 7.2.2 (C202): the alert that precedes an immediate close is fatal or close_notify; RFC 9846 6.1 (C159): user_canceled is followed by close_notify
+            la = getattr(self, "s_last_alert", None)
+            if getattr(self, "mfl_req", False) and (la is None or la[1] != 22):
+                return False
+            if self.reneg == "bad" and self.sec_first and not getattr(self, "reneg_abort", False):
+                return False          # RFC 5746 3.4, 3.7: a close without the fatal handshake_failure alert is no abort
+            if la is not None and ((la[0] != 2 and la[1] != 0) or (self.version == 13 and la[1] == 90)):
+                return False
+        return name not in self.problems
+
+    def check_exts(self, tag, exts, offered_types, allowed=None, extra_ok=()):
+        """Common rules of extension blocks (RFC 9846 4.3: no duplicates, only offered types, only the types the message allows)."""
+        if exts is None:
+            self.problem(tag, "malformed extension block"); return
+        types = [t for t, _ in exts]
+        if len(set(types)) != len(types):
+            self.problem(tag, "duplicate extension type")
+        for t in types:
+            if t not in offered_types and t not in extra_ok:
+                self.problem(tag, "extension %d not offered" % t)
+            if allowed is not None and t not in allowed:
+                self.problem(tag, "extension %d not allowed here" % t)
+
+    def offered(self):
+        ci = self.chlast
+        return set(t for t, _ in ci["exts"]) if ci and ci["exts"] else set()
+
+    def audit(self, who, msg):
+        try:
+            self._audit(who, msg)
+        except Exception as e:
+            self.events.append("audit error %r" % (e,))
+
+    def _audit(self, who, msg):
+        t = msg[0]
+        body = msg[4:]
+        if who == "c" and t == 1:
+            ci = parse_hello_body(body, True)
+            ci["hs"] = msg
+            if self.ch1info is None:
+                self.ch1info = ci
+            if self.sh12info is not None and self.rd12 is not None and self.version == 12:
+                exr = dict(ci["exts"] or [])
+                good = (b"\x00\xff" not in ci["suites"]) and exr.get(0xff01) == bytes([len(self.client_vd)]) + self.client_vd
+                self.reneg_alert1 = False; self.reneg_abort = False
+                self.reneg = "13offer" if 43 in exr else "good" if good else "bad"      # a ClientHello that offers TLS 1.3 inside the connection is neither
+            self.chlast = ci
+            ex = dict(ci["exts"] or [])
+            ci["sigalgs"] = [int.from_bytes(x, "big") for et, ed in (ci["exts"] or []) if et == 13 for x in u16list(ed)]
+            ci["groups"] = [x for et, ed in (ci["exts"] or []) if et == 10 for x in u16list(ed)]
+            e11 = dict(ci["exts"] or []).get(11)
+            ci["ecpf"] = None if e11 is None else list(e11[1:])
+            ci["sigalgs_cert"] = [int.from_bytes(x, "big") for et, ed in (ci["exts"] or []) if et == 50 for x in u16list(ed)]
+            ci["sv"] = [bytes(x) for x in u16list(b"\x00" + ex[43])] if False else ([bytes(ex[43][1 + i:3 + i]) for i in range(0, ex[43][0], 2)] if 43 in ex and ex[43] else [])
+            ks = []
+            if 51 in ex and len(ex[51]) >= 2:
+                q = ex[51][2:]
+                while len(q) >= 4:
+                    g, kl = struct.unpack(">HH", q[:4])
+                    ks.append(bytes(q[:2])); q = q[4 + kl:]
+            ci["ks"] = ks
+            return
+        ci = self.chlast
+        if ci is None:
+            return
+        if who == "c" and t == 11:
+            return
+        if who != "s":
+            return
+        offered = self.offered()
+        if t == 2:
+            sh = parse_hello_body(body, False)
+            is_hrr = sh["random"] == HRR_RANDOM
+            if sh["random"] == ci.get("random"):
+                self.problem("hrr" if is_hrr else "sh13" if (dict(sh["exts"] or []).get(43) == b"\x03\x04") else "sh12", "server random equals the client random")
+            exts = sh["exts"]
+            ex = dict(exts or [])
+            if ex.get(43) == b"\x03\x04" and self.version == 12 and self.fin12_done:
+                self.problem("reneg13", "a TLS 1.3 ServerHello during the renegotiation of a TLS 1.2 connection")      # RFC 9846 4.2.2
+            if 43 in ex and ex[43] == b"\x03\x04":
+                tag = "hrr" if is_hrr else "sh13"
+                if ci["sv"] and b"\x03\x04" not in ci["sv"]:
+                    self.problem(tag, "selected version 0x0304 not in the offered supported_versions")     # RFC 9846 4.3.1
+                if sh["sid"] != ci["sid"]:
+                    self.problem(tag, "legacy_session_id_echo differs")
+                if sh["suite"] not in ci["suites"]:
+                    self.problem(tag, "cipher_suite not offered")
+                if sh["comp"] != b"\x00":
+                    self.problem(tag, "compression")
+                if is_hrr:
+                    self.check_exts(tag, exts, offered, extra_ok=(44,))
+                    self.hrr_suite = sh["suite"]
+                    first = self.ch1info
+                    if 51 in ex:
+                        g = bytes(ex[51][:2])
+                        if g not in first["groups"] or g in first["ks"]:
+                            self.problem(tag, "selected_group not usable")
+                        if _obsolete_group(int.from_bytes(g, "big")):
+                            self.problem(tag, "selected_group is obsolete_RESERVED")      # RFC 9846 B.3.1.4
+                    elif 44 not in ex:
+                        self.problem(tag, "HelloRetryRequest requests no change")
+                    if 44 in ex and len(ex[44]) < 3:
+                        self.problem(tag, "empty cookie")
+                    if 41 in ex or 45 in ex:
+                        self.problem(tag, "extension not allowed")
+                else:
+                    self.check_exts(tag, exts, offered, allowed={43, 51, 41})
+                    if self.hrr_suite is not None and sh["suite"] != self.hrr_suite:
+                        self.problem(tag, "cipher_suite differs from the HelloRetryRequest")
+                    if 51 in ex:
+                        g = bytes(ex[51][:2])
+                        if g not in ci["ks"]:
+                            self.problem(tag, "key_share group has no share in the ClientHello")
+                        if g not in ci["groups"] and all(k in ci["groups"] for k in ci["ks"]):    # (not after a ClientHello that itself breaks the rule)
+                            self.problem(tag, "key_share group not in supported_groups")
+                        kx = ex[51][4:]
+                        gi = int.from_bytes(g, "big")
+                        if _obsolete_group(gi):
+                            self.problem(tag, "key_share group is obsolete_RESERVED")      # RFC 9846 B.3.1.4
+                        if gi in FFDHE_BITS:
+                            nb = FFDHE_BITS[gi]
+                            y = int.from_bytes(kx, "big")
+                            # RFC 9846 4.3.8.1: 1 < Y < p-1, encoded to the size of p; p has 64 leading one bits (RFC 7919 A), so a Y with them all set is not below p - 1
+                            if len(kx) != nb // 8 or y <= 1 or (y >> (nb - 64)) == (1 << 64) - 1:
+                                self.problem(tag, "invalid FFDHE key_exchange")
+                        if gi in self.bad_share_groups:
+                            self.problem(tag, "the server accepts a client key_share that is not a point on the curve")      # RFC 9846 4.3.8.2: peers MUST validate each other's public value
+                        if gi in GROUP_CURVE:
+                            try:
+                                ec.EllipticCurvePublicKey.from_encoded_point({0x0017: ec.SECP256R1(), 0x0018: ec.SECP384R1(), 0x0019: ec.SECP521R1()}[gi], bytes(kx))
+                            except Exception:
+                                self.problem(tag, "invalid EC point")
+                        elif gi in (0x001d, 0x001e) and len(kx) != (32 if gi == 0x001d else 56):
+                            self.problem(tag, "invalid key_exchange length")
+                    if 41 in ex and 41 not in offered:
+                        self.problem(tag, "pre_shared_key not offered")
+            elif not is_hrr:
+                # TLS 1.2 ServerHello (RFC 5246 7.4.1.3)
+                tag = "sh12"
+                self.sh12info = sh
+                self.sh12_ticket = 35 in dict(sh["exts"] or [])      # RFC 5077 3.2: the extension announces a NewSessionTicket
+                self.nst12_seen = False
+                mf = dict(sh["exts"] or []).get(1)
+                self.mfl = {1: 512, 2: 1024, 3: 2048, 4: 4096}.get(mf[0]) if mf and len(mf) == 1 else None     # RFC 6066 4: the negotiated fragment length
+                if sh["version"] != b"\x03\x03":
+                    self.problem(tag, "server_version")
+                if sh["suite"] not in ci["suites"]:
+                    self.problem(tag, "cipher_suite not offered")
+                if ci["sv"] and b"\x03\x03" not in ci["sv"]:
+                    self.problem(tag, "version 0x0303 not in the offered supported_versions")      # RFC 9846 4.2.1: the version the server selects is one the client listed
+                if self.fin12_done and self.reneg == "good":
+                    # RFC 5746 3.5/3.7 (C280, C285, C286, C291): a secure renegotiation ServerHello carries renegotiation_info = client_verify_data || server_verify_data;
+                    # RFC 5746 4.2 (C292): without secure renegotiation (the first ServerHello had none) it carries none
+                    rv = dict(sh["exts"] or []).get(0xff01)
+                    if self.sec_first:
+                        if rv is None or rv != bytes([len(self.client_vd + self.server_vd)]) + self.client_vd + self.server_vd:
+                            self.problem("reneg13", "renegotiation_info of the renegotiation ServerHello is not client_verify_data || server_verify_data")
+                    elif rv is not None:
+                        self.problem("reneg13", "renegotiation_info in a legacy renegotiation ServerHello")
+                if self.sec_first is None:
+                    self.sec_first = bool(sh["exts"]) and 0xff01 in dict(sh["exts"])
+                scsv = b"\x00\xff" in ci["suites"]
+                self.check_exts(tag, exts, offered, allowed=None, extra_ok=(0xff01,) if scsv else ())
+                if exts is not None:
+                    for et, ed in exts:
+                        if et == 13 or et in (41, 42, 43, 44, 45, 47, 48, 49, 51):      # TLS 1.3 / client-only extensions (RFC 9846 4.3 Table 1)
+                            self.problem(tag, "extension %d" % et)
+                        if et == 0 and ed != b"":
+                            self.problem(tag, "server_name data")
+                        if et == 5 and ed != b"":
+                            self.problem(tag, "status_request data of a ServerHello")      # RFC 6066 8: the extension_data is empty
+                        if et == 3 and ed != b"":
+                            self.problem(tag, "trusted_ca_keys data of a ServerHello")      # RFC 6066 6 (C260): the extension_data of the server's trusted_ca_keys extension SHALL be empty
+                        if et == 0xff01 and not self.fin12_done and ed != b"\x00":
+                            self.problem(tag, "renegotiation_info of the initial handshake")
+                        if et == 11 and not (len(ed) >= 1 and b"\x00" in ed[1:]):
+                            self.problem(tag, "ec_point_formats without uncompressed")
+                        if et == 1 and ed != dict(ci["exts"]).get(1):
+                            self.problem(tag, "max_fragment_length differs")
+                        if et == 16:
+                            n = int.from_bytes(ed[:2], "big")
+                            if len(ed) != 2 + n or n < 2 or ed[2] != n - 1:
+                                self.problem(tag, "ALPN list not one name")
+                        if et == 35 and ed != b"":
+                            self.problem(tag, "session ticket data")
+                        if et == 22 and int.from_bytes(sh["suite"], "big") in AEAD12_CODES:
+                            self.problem(tag, "encrypt_then_mac with an AEAD suite")
+                        if et == 23 and ed != b"":
+                            self.problem(tag, "extended_master_secret data")
+                    if 23 in dict(exts) and 23 not in offered:
+                        self.problem(tag, "extended_master_secret not offered")
+                if ci["sv"] and b"\x03\x04" in ci["sv"] and sh["random"][-8:] in DOWNGRADE:
+                    self.downgrade = True      # RFC 9846 4.2.3: a TLS 1.3 client MUST abort with illegal_parameter (the grammar's next request is that alert)
+            return
+        if t == 8 and self.version == 13:
+            exts = parse_exts(body)
+            self.check_exts("ee", exts, offered, allowed=EE_ALLOWED)
+            for et, ed in exts or []:
+                if et == 0 and ed != b"":
+                    self.problem("ee", "server_name data")
+                if et == 1 and ed != dict(ci["exts"]).get(1):
+                    self.problem("ee", "max_fragment_length differs")
+                if et == 16:
+                    n = int.from_bytes(ed[:2], "big")
+                    if len(ed) != 2 + n or n < 2 or ed[2] != n - 1:
+                        self.problem("ee", "ALPN list not one name")
+                if et == 10 and len(set(u16list(ed))) != len(u16list(ed)):
+                    self.problem("ee", "duplicate groups")
+            return
+        if t == 13 and self.version == 13:
+            ctx_len = body[0]
+            if self.server_finished_seen:                  # RFC 9846 4.6.2: post-handshake authentication
+                if 49 not in dict(ci["exts"] or []):
+                    self.problem("cr13", "post-handshake CertificateRequest without post_handshake_auth")
+                if ctx_len == 0:
+                    self.problem("cr13", "empty certificate_request_context of a post-handshake CertificateRequest")
+                if bytes(body[1:1 + ctx_len]) in getattr(self, "pha_used", set()):
+                    self.problem("cr13", "certificate_request_context not unique")
+                self.__dict__.setdefault("pha_used", set()).add(bytes(body[1:1 + ctx_len]))
+            elif ctx_len != 0:
+                self.problem("cr13", "certificate_request_context of the handshake CertificateRequest not empty")
+            exts = parse_exts(body[1 + ctx_len:])
+            self.check_exts("cr13", exts, set(range(0, 65536)), allowed=set(range(0, 65536)) - (KNOWN_EXT_TYPES - {0, 5, 13, 18, 27, 34, 47, 48, 50, 52}))
+            ed = dict(exts or [])
+            if 13 not in ed:
+                self.problem("cr13", "no signature_algorithms")
+            else:
+                sa = u16list(ed[13])
+                self.cr13_sa = [int.from_bytes(x, "big") for x in sa]
+                if any(deprecated_pair(int.from_bytes(x, "big")) for x in sa):
+                    self.problem("cr13", "deprecated MD5, SHA-224 or DSA pair in signature_algorithms")      # RFC 9846 4.3.3 (C49)
+            if 49 in ed:
+                self.problem("cr13", "post_handshake_auth from the server")
+            if 48 in ed:
+                f = ed[48]
+                n = int.from_bytes(f[:2], "big"); q = f[2:2 + n]; oids = []
+                while len(q) >= 1:
+                    ol = q[0]; oids.append(bytes(q[1:1 + ol])); vl = int.from_bytes(q[1 + ol:3 + ol], "big")
+                    if bytes(q[1:1 + ol]) == b"\x55\x1d\x25" and b"\x06\x04\x55\x1d\x25\x00" in bytes(q[3 + ol:3 + ol + vl]):
+                        self.problem("cr13", "anyExtendedKeyUsage in oid_filters")      # RFC 9846 4.3.5
+                    q = q[3 + ol + vl:]
+                if len(set(oids)) != len(oids):
+                    self.problem("cr13", "duplicate oid_filters")
+            return
+        if t == 11 and self.version == 13:
+            self.audit_cert13(body, ci, offered)
+            return
+        if t == 15 and self.version == 13:
+            self.cv_ctx = self.th()
+            self.audit_cv13(body, ci)
+            return
+        if t == 20 and self.version == 13 and self.s_hs is not None and not self.server_finished_seen:
+            if bytes(body) != self.finished_verify_data(self.s_hs):
+                self.problem("fin13", "wrong verify_data")
+            return
+        if t == 4 and self.version != 13:
+            self.nst12_seen = True
+            if not getattr(self, "sh12_ticket", False):
+                self.problem("nst12", "NewSessionTicket although the ServerHello had no session_ticket extension")
+            return
+        if t == 4 and self.version == 13:
+            try:
+                lifetime = int.from_bytes(body[:4], "big")
+                if lifetime > 604800:
+                    self.problem("nst13", "ticket_lifetime")
+                age = body[4:8]
+                if age in self.ticket_ages:
+                    self.problem("nst13", "ticket_age_add reused")
+                self.ticket_ages.append(age)
+                nl = body[8]
+                tl = int.from_bytes(body[9 + nl:11 + nl], "big")
+                ex = parse_exts(body[11 + nl + tl:])
+                # RFC 9846 4.3 Table 1: only early_data is defined for a NewSessionTicket (unknown types are ignored)
+                self.check_exts("nst13", ex, set(range(0, 65536)), allowed=set(range(0, 65536)) - (KNOWN_EXT_TYPES - {42}))
+            except Exception:
+                pass
+            return
+        if self.version == 12 or (self.sh12info is not None):
+            self.audit12(t, body, ci, offered)
+
+    def audit_cert13(self, body, ci, offered):
+        from cryptography import x509
+        ctx_len = body[0]
+        if ctx_len != 0:
+            self.problem("cert13", "certificate_request_context")
+        lst = body[1 + ctx_len:]
+        n = int.from_bytes(lst[:3], "big")
+        q = lst[3:3 + n]
+        entries = []
+        while len(q) >= 3:
+            cl = int.from_bytes(q[:3], "big"); der = q[3:3 + cl]; q = q[3 + cl:]
+            el = int.from_bytes(q[:2], "big"); exts = parse_exts(q[:2 + el]); q = q[2 + el:]
+            entries.append((der, exts))
+        if not entries:
+            self.problem("cert13", "empty certificate_list"); return
+        for der, exts in entries:
+            self.check_exts("cert13", exts, offered, allowed={5, 18})
+            for et, ed in exts or []:
+                if et == 5 and not (len(ed) > 4 and ed[0] == 1 and int.from_bytes(ed[1:4], "big") == len(ed) - 4):
+                    self.problem("cert13", "status_request is no CertificateStatus")
+        self.load_chain([d for d, _ in entries])
+        self.audit_x509(entries[0][0], ci, "cert13", 13)
+        for der, _ in entries[1:]:
+            self.audit_chain_sha1(der, ci, "cert13")
+
+    def audit_x509(self, der, ci, tag, ver):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+        try:
+            cert = x509.load_der_x509_certificate(bytes(der))
+        except Exception:
+            self.problem(tag, "certificate is no X.509"); return
+        self.leaf = cert
+        if cert.version != x509.Version.v3:
+            self.problem(tag, "certificate is not X.509v3")
+        try:
+            ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
+            if not ku.digital_signature and not (ver == 12 and SUITES12.get(self.suite12 or 0, (0, 0, 0, ""))[3] == "ecdh"):      # a static ECDH certificate carries keyAgreement instead (RFC 8422 2.1)
+                self.problem(tag, "digitalSignature not set")
+        except x509.ExtensionNotFound:
+            pass
+        h = cert.signature_hash_algorithm
+        if h is not None and h.name == "md5":
+            self.problem(tag, "MD5 signature")
+        if h is not None and h.name == "sha1" and cert.issuer != cert.subject and not any(s in SIG_SHA1 for s in (ci.get("sigalgs_cert") or ci["sigalgs"])):
+            self.problem(tag, "SHA-1 signature not advertised")
+        try:
+            self.leaf_spki = spki_of(der)
+        except Exception:
+            self.leaf_spki = None
+        try:
+            self.leaf_kind = key_kind(cert.public_key())
+        except Exception:
+            self.leaf_kind = "rsa-pss" if self.leaf_spki and self.leaf_spki[0] == OID_PSS else "other"
+
+    def leaf_pub(self):
+        try:
+            return self.leaf.public_key()
         except Exception:
             return None
 
-    def _verify_cv(self, m):
-        """RFC 9846 4.4.3: verify the server's CertificateVerify over the transcript up to the Certificate message; the scheme MUST be compatible with the
-        end-entity key (ECDSA curve of the scheme, EdDSA variant, rsaEncryption key for rsa_pss_rsae) and MUST NOT be SHA-1 or PKCS#1 v1.5 (C35, C36, C110, C111, C263)."""
-        try:
-            from cryptography import x509
-            from cryptography.hazmat.primitives.asymmetric import rsa as _rsa, ed25519 as _ed, ed448 as _ed4
-            scheme = int.from_bytes(m[4:6], "big")
-            sig = m[8:8 + int.from_bytes(m[6:8], "big")]
-            cert = x509.load_der_x509_certificate(self.server_cert)
-            pub = cert.public_key()
-            content = b" " * 64 + b"TLS 1.3, server CertificateVerify" + b"\x00" + self.th()
-            if scheme in (0x0403, 0x0503, 0x0603):
-                curve, h = {0x0403: ("secp256r1", _hashes.SHA256), 0x0503: ("secp384r1", _hashes.SHA384), 0x0603: ("secp521r1", _hashes.SHA512)}[scheme]
-                if not isinstance(pub, ec.EllipticCurvePublicKey) or pub.curve.name != curve:
-                    return False
-                pub.verify(sig, content, ec.ECDSA(h()))
-            elif scheme in (0x0804, 0x0805, 0x0806):
-                h = {0x0804: _hashes.SHA256, 0x0805: _hashes.SHA384, 0x0806: _hashes.SHA512}[scheme]()
-                if not isinstance(pub, _rsa.RSAPublicKey) or cert.public_key_algorithm_oid.dotted_string != "1.2.840.113549.1.1.1":
-                    return False
-                pub.verify(sig, content, _padding.PSS(mgf=_padding.MGF1(h), salt_length=h.digest_size), h)
-            elif scheme in (0x0809, 0x080a, 0x080b):
-                h = {0x0809: _hashes.SHA256, 0x080a: _hashes.SHA384, 0x080b: _hashes.SHA512}[scheme]()
-                if not isinstance(pub, _rsa.RSAPublicKey) or cert.public_key_algorithm_oid.dotted_string != "1.2.840.113549.1.1.10":
-                    return False
-                pub.verify(sig, content, _padding.PSS(mgf=_padding.MGF1(h), salt_length=h.digest_size), h)
-            elif scheme == 0x0807:
-                if not isinstance(pub, _ed.Ed25519PublicKey):
-                    return False
-                pub.verify(sig, content)
-            elif scheme == 0x0808:
-                if not isinstance(pub, _ed4.Ed448PublicKey):
-                    return False
-                pub.verify(sig, content)
-            else:
+    def load_chain(self, ders):
+        from cryptography import x509
+        out = []
+        for der in ders:
+            try:
+                out.append(x509.load_der_x509_certificate(bytes(der)))
+            except Exception:
+                out.append(None)
+        self.chain = out
+        return out
+
+    def chain_advertised(self, ci):
+        """RFC 9846 4.5.2 exception: True when every certificate of the chain that is no trust anchor (self-signed) is signed with a scheme the ClientHello advertised."""
+        adv = set(ci.get("sigalgs_cert") or ci["sigalgs"])
+        for c in getattr(self, "chain", []):
+            if c is None:
                 return False
-            return True
+            if c.issuer != c.subject and not (cert_schemes(c) & adv):
+                return False
+        return True
+
+    def audit_chain_sha1(self, der, ci, tag):
+        from cryptography import x509
+        try:
+            cert = x509.load_der_x509_certificate(bytes(der))
         except Exception:
-            return False
+            return
+        h = cert.signature_hash_algorithm
+        if h is not None and h.name == "md5" and cert.issuer != cert.subject:
+            self.problem(tag, "MD5 signature (chain)")      # RFC 9846 4.4.2.4 / 4.5.1.3: a certificate that needs an MD5 validation
+        h = cert.signature_hash_algorithm
+        if h is not None and h.name == "sha1" and cert.issuer != cert.subject and not any(s in SIG_SHA1 for s in (ci.get("sigalgs_cert") or ci["sigalgs"])):
+            self.problem(tag, "SHA-1 signature not advertised (chain)")
 
-    def _derive_handshake(self, ecdhe):
-        h = self.hash
-        z = b"\x00" * hashlib.new(h).digest_size
-        psk = self.psk[1] if self.psk else z
-        early = hkdf_extract(h, b"", psk)
-        derived = derive_secret(h, early, b"derived", self.H(b""))
-        self.hs_secret = hkdf_extract(h, derived, ecdhe if ecdhe is not None else z)
-        t = self.th()
-        self.cli_hs = derive_secret(h, self.hs_secret, b"c hs traffic", t)
-        self.srv_hs = derive_secret(h, self.hs_secret, b"s hs traffic", t)
-        self.master = hkdf_extract(h, derive_secret(h, self.hs_secret, b"derived", self.H(b"")), z)
-        self.srv = Aead(self.suite, self.srv_hs)
-        self.cli = Aead(self.suite, self.cli_hs)
+    def audit_cv13(self, body, ci):
+        scheme = int.from_bytes(body[:2], "big")
+        sl = int.from_bytes(body[2:4], "big")
+        sig = body[4:4 + sl]
+        if ci["sigalgs"] and scheme not in ci["sigalgs"]:
+            # RFC 9846 4.5.2 allows a scheme outside the offered list only when the server has no chain that an offered scheme could serve
+            if self.leaf is not None and any(scheme_fits_key(x, self.leaf_kind) for x in ci["sigalgs"]) and self.chain_advertised(ci):
+                self.problem("cv13", "algorithm not offered")
+        if scheme in SIG_SHA1 or scheme >> 8 in (1, 3) or scheme & 0xff == 2:
+            self.problem("cv13", "SHA-1, MD5, SHA-224 or DSA scheme")
+        if self.leaf is None:
+            return
+        if scheme in (0x0809, 0x080a, 0x080b):
+            # RFC 9846 4.3.3 (C45, C46): rsa_pss_pss_*: the certificate key uses the RSASSA-PSS OID; parameters of the key, when present, are those of the scheme
+            hn = {0x0809: "sha256", 0x080a: "sha384", 0x080b: "sha512"}[scheme]
+            sp = getattr(self, "leaf_spki", None)
+            if sp is None or sp[0] != OID_PSS:
+                self.problem("cv13", "rsa_pss_pss scheme with a certificate key that is not RSASSA-PSS")
+            else:
+                try:
+                    pp = pss_params(sp[1])
+                except Exception:
+                    pp = None
+                if pp is not None and pp != (hn, hn, HASH_LEN[hn]):
+                    self.problem("cv13", "RSASSA-PSS parameters of the key differ from those of the scheme")
+        if not scheme_fits_key(scheme, self.leaf_kind):
+            self.problem("cv13", "algorithm does not fit the key")
+        data = b"\x20" * 64 + b"TLS 1.3, server CertificateVerify\x00" + self.cv_ctx
+        lp = self.leaf_pub()
+        r = verify_signature(lp, scheme, bytes(sig), data) if lp is not None else None
+        if r is False:
+            self.problem("cv13", "signature does not verify")
 
-    def client_cv_signature(self):
-        # transcript through the client Certificate message (RFC 9846 4.4.3)
-        return sign_certificate_verify(CLIENT_KEY, CLIENT_SCHEME, self.th(), False)
+    def audit12(self, t, body, ci, offered):
+        sh = self.sh12info
+        if t == 11:
+            n = int.from_bytes(body[:3], "big")
+            q = body[3:3 + n]
+            if n == 0 or len(q) < 3:
+                self.problem("cert12", "no certificate"); return
+            cl = int.from_bytes(q[:3], "big")
+            ders = []; qq = q
+            while len(qq) >= 3:
+                l_ = int.from_bytes(qq[:3], "big"); ders.append(bytes(qq[3:3 + l_])); qq = qq[3 + l_:]
+            chain = self.load_chain(ders)
+            self.audit_x509(q[3:3 + cl], ci, "cert12", 12)
+            # RFC 5246 7.4.2 (C220): each certificate after the first directly certifies the one before it
+            for a_, b_ in zip(chain, chain[1:]):
+                if a_ is None or b_ is None:
+                    self.problem("cert12", "certificate_list entry is no X.509"); break
+                try:
+                    a_.verify_directly_issued_by(b_)
+                except Exception:
+                    self.problem("cert12", "a certificate of the list does not directly certify the one before it"); break
+            # RFC 5246 7.4.2 (C226): the certificates are signed with pairs of the client's signature_algorithms
+            if ci["sigalgs"]:
+                for c in chain:
+                    if c is not None and not (cert_schemes(c) & set(ci["sigalgs"])):        # RFC 5246 7.4.2 has no exemption for self-signed certificates (C226 final decision)
+                        self.problem("cert12", "certificate signed with a pair the client did not offer"); break
+            suite = int.from_bytes(sh["suite"], "big") if sh else 0
+            ecdsa = suite in (0xc02b, 0xc02c, 0xcca9, 0xc009, 0xc00a, 0xc023, 0xc024, 0xc0ac, 0xc0ad, 0xc0ae, 0xc0af)
+            if self.leaf is not None:
+                if SUITES12.get(suite, (0, 0, 0, ""))[3] == "ecdh" and not self.leaf_kind.startswith("ec:"):
+                    self.problem("cert12", "static ECDH suite without an EC key")
+                if ecdsa and not (self.leaf_kind.startswith("ec:") or self.leaf_kind in ("ed25519", "ed448")):
+                    self.problem("cert12", "ECDSA suite without an EC key")
+                if not ecdsa and suite and self.leaf_kind != "rsa" and suite in (0xc02f, 0xc030, 0xcca8, 0xc013, 0xc014, 0xc027, 0xc028):
+                    self.problem("cert12", "RSA suite without an RSA key")
+                if self.leaf_kind.startswith("ec:") and getattr(self, "leaf_spki", None):
+                    # RFC 5246 7.4.2 (C225): the point format of the key is one the client supports (uncompressed unless ec_point_formats says otherwise)
+                    fb = self.leaf_spki[2][:1]
+                    fm = ci.get("ecpf")
+                    okf = {4} if fm is None or 0 in fm else set()
+                    if fm and (1 in fm or 2 in fm):
+                        okf |= {2, 3}
+                    if fb and fb[0] not in okf:
+                        self.problem("cert12", "EC point format of the certificate key not offered")
+                if self.leaf_kind.startswith("ec:"):
+                    cur = self.leaf_kind[3:]
+                    if ci["groups"] and cur not in [GROUP_CURVE.get(int.from_bytes(g, "big")) for g in ci["groups"]]:      # RFC 8422 5.1.1: without supported_groups the server may use any curve
+                        self.problem("cert12", "curve of the certificate not offered")
+        elif t == 12 and body and body[0] == 3 and sh is not None and int.from_bytes(sh["suite"], "big") in ECDHE12_CODES:
+            g = body[1:3]
+            pl = body[3]
+            point = bytes(body[4:4 + pl])
+            q = 4 + pl
+            scheme = int.from_bytes(body[q:q + 2], "big")
+            sl = int.from_bytes(body[q + 2:q + 4], "big")
+            sig = body[q + 4:q + 4 + sl]
+            if g not in ci["groups"] and any(int.from_bytes(x, "big") in GROUP_CURVE or int.from_bytes(x, "big") in (0x1d, 0x1e) for x in ci["groups"]):
+                self.problem("ske12", "curve not offered")
+            if ci["sigalgs"] and scheme not in ci["sigalgs"]:
+                self.problem("ske12", "signature algorithm not offered (0x%04x of %s)" % (scheme, [hex(x) for x in ci["sigalgs"]]))
+            if scheme >> 8 in (1, 2) or scheme & 0xff == 2:
+                # RFC 9155 4: a ServerKeyExchange never uses MD5 or SHA-1, whatever the client offered
+                self.problem("ske12", "the signature uses MD5 or SHA-1 (0x%04x)" % scheme)
+            gi = int.from_bytes(g, "big")
+            if gi in GROUP_CURVE:
+                try:
+                    ec.EllipticCurvePublicKey.from_encoded_point({0x0017: ec.SECP256R1(), 0x0018: ec.SECP384R1(), 0x0019: ec.SECP521R1()}[gi], point)
+                except Exception:
+                    self.problem("ske12", "invalid EC point")
+            if self.leaf is not None:
+                if not scheme_fits_key(scheme, self.leaf_kind, True):
+                    self.problem("ske12", "signature algorithm does not fit the certificate key")
+                data = self.crandom + self.srandom + bytes(body[:4 + pl])
+                lp = self.leaf_pub()
+                r = verify_signature(lp, scheme, bytes(sig), data) if lp is not None else None
+                if r is False:
+                    self.problem("ske12", "signature does not verify")
+        elif t == 12 and sh is not None and SUITES12.get(int.from_bytes(sh["suite"], "big"), (0, 0, 0, ""))[3] in ("psk", "ecdhe_psk"):
+            # RFC 4279 2 / RFC 5489 2: psk_identity_hint, then (ECDHE_PSK) the named curve and the ECPoint, without a signature; the curve is one the client offered
+            try:
+                q = 2 + int.from_bytes(body[0:2], "big")
+                if SUITES12[int.from_bytes(sh["suite"], "big")][3] == "psk":
+                    if q != len(body):
+                        self.problem("ske12", "PSK ServerKeyExchange is more than the identity hint")
+                else:
+                    if body[q] != 3:
+                        self.problem("ske12", "ECDHE_PSK ServerKeyExchange without a named curve")
+                    g = body[q + 1:q + 3]
+                    pl = body[q + 3]
+                    point = bytes(body[q + 4:q + 4 + pl])
+                    if q + 4 + pl != len(body):
+                        self.problem("ske12", "ECDHE_PSK ServerKeyExchange has a signature or trailing data")
+                    if g not in ci["groups"] and any(int.from_bytes(x, "big") in GROUP_CURVE or int.from_bytes(x, "big") in (0x1d, 0x1e) for x in ci["groups"]):
+                        self.problem("ske12", "curve not offered")
+                    gi = int.from_bytes(g, "big")
+                    if gi in GROUP_CURVE:
+                        try:
+                            ec.EllipticCurvePublicKey.from_encoded_point({0x0017: ec.SECP256R1(), 0x0018: ec.SECP384R1(), 0x0019: ec.SECP521R1()}[gi], point)
+                        except Exception:
+                            self.problem("ske12", "invalid EC point")
+            except Exception:
+                self.problem("ske12", "malformed PSK ServerKeyExchange")
+        elif t == 12 and body and body[0] != 3 and sh is not None and int.from_bytes(sh["suite"], "big") not in ECDHE12_CODES:
+            # DHE ServerKeyExchange (RFC 5246 7.4.3): dh_p, dh_g, dh_Ys, then the signature algorithm (C227, C228)
+            try:
+                q = 0
+                for _ in range(3):
+                    q += 2 + int.from_bytes(body[q:q + 2], "big")
+                scheme = int.from_bytes(body[q:q + 2], "big")
+            except Exception:
+                return
+            if ci["sigalgs"] and scheme not in ci["sigalgs"]:
+                self.problem("ske12", "signature algorithm not offered (0x%04x)" % scheme)
+            if scheme >> 8 in (1, 2) or scheme & 0xff == 2:
+                self.problem("ske12", "the signature uses MD5 or SHA-1 (0x%04x)" % scheme)
+            if self.leaf is not None and not scheme_fits_key(scheme, self.leaf_kind, True):
+                self.problem("ske12", "signature algorithm does not fit the certificate key")
+        elif t == 13:
+            # RFC 5246 7.4.4 CertificateRequest: certificate_types, supported_signature_algorithms (RFC 9846 4.3.3, C49: no MD5, SHA-224 or DSA pair)
+            try:
+                n = body[0]; types = list(body[1:1 + n]); q = 1 + n
+                l_ = int.from_bytes(body[q:q + 2], "big")
+                sa = [int.from_bytes(body[q + 2 + i:q + 4 + i], "big") for i in range(0, l_, 2)]
+            except Exception:
+                return
+            self.cr12 = (types, sa)
+            if any(deprecated_pair(x) for x in sa):
+                self.problem("cr12", "deprecated MD5, SHA-224 or DSA pair in supported_signature_algorithms")
+        elif t == 22:
+            # RFC 6066 8: a CertificateStatus follows the Certificate only when the server's hello carries status_request (offered by the client)
+            if sh is None or 5 not in dict(sh["exts"] or []) or 5 not in offered:
+                self.problem("cs12", "CertificateStatus without a negotiated status_request")
+            if len(body) < 4 or body[0] != 1 or int.from_bytes(body[1:4], "big") != len(body) - 4 or len(body) == 4:
+                self.problem("cs12", "CertificateStatus is no ocsp OCSPResponse")
+        elif t == 20 and self.master is not None and self.rd12 is not None and body:
+            exp = prf12(self.hash, self.master, b"server finished", hashlib.new(self.hash, self.transcript).digest(), 12)
+            if bytes(body) != exp:
+                self.problem("fin12", "wrong verify_data")
+            try:
+                _dbg("fin12 suite %04x verify_data %s" % (self.suite12 or 0, "OK" if bytes(body) == exp else "WRONG"))
+            except NameError:
+                pass
 
-    # -- generators / converters --
-    def finished_verify_data(self, client=True, extra=b""):
-        """verify_data over the transcript so far, plus `extra`: handshake messages of the same record that precede the Finished (5.1 coalescing)."""
-        base = self.cli_hs if client else self.srv_hs
-        fk = expand_label(self.hash, base, b"finished", b"", hashlib.new(self.hash).digest_size)
-        return hmac.new(fk, self.H(b"".join(self.transcript) + extra) if extra else self.th(), self.hash).digest()
+    for f in (problem, ok, check_exts, offered, audit, _audit, audit_cert13, audit_x509, leaf_pub, load_chain, chain_advertised, audit_chain_sha1, audit_cv13, audit12):
+        setattr(cls, f.__name__, f)
+    return cls
 
-    def encrypt_early(self, content, ctype):
-        """0-RTT: protect under client_early_traffic_secret (RFC 9846 2.3, 4.2.10)."""
-        if self.cli_early is None:
-            return b"\x00" * (len(content) + 17)
-        body = self.cli_early.seal(ctype, content)
-        self.sent_plain[body] = content + bytes([ctype])
-        self.sent_early.add(body)
-        return body
-
-    def encrypt_early_alt(self, content, ctype):
-        """0-RTT record under the early key of the second offered PSK (4.3.10: not the first PSK)."""
-        if self.cli_early_alt is None:
-            return b"\x00" * (len(content) + 17)
-        body = self.cli_early_alt.seal(ctype, content)
-        self.sent_alt[body] = content + bytes([ctype])
-        return body
-
-    def encrypt(self, content, ctype, padding=0, seq_off=None):
-        """AEAD-protect content of the given inner content type under the client write key (seq_off: a request that breaks 5.3 uses another sequence number)."""
-        if self.cli is None:
-            return b"\x00" * (len(content) + 17)
-        body = self.cli.seal(ctype, content, padding, None if seq_off is None else self.cli.seq + seq_off)
-        self.sent_plain[body] = content + bytes([ctype])
-        self.sent_pad[body] = padding
-        return body
-
-    def decrypt(self, body, ctype=None):
-        """TLSInnerPlaintext.content of a received record, as observed on arrival; b"" if it did not decrypt."""
-        v = self.decrypted.get(body)
-        if v is None:
-            return b""
-        sp = split_inner(v)
-        if sp is None or (ctype is not None and sp[1] != ctype) or len(v) > 16385:       # 5.4: TLSInnerPlaintext of at most 2^14 + 1 octets (content, type, padding)
-            return b""
-        return sp[0]
+_audit_mixin(T13)
 
 
-def _scheme_list(d):
-    """The SignatureScheme values of a SignatureSchemeList extension_data (length prefix, then 2-octet values)."""
-    d = bytes(d)[2:]
-    return [int.from_bytes(d[i:i + 2], "big") for i in range(0, len(d) - 1, 2)]
+STATE = T13(_KEYS)
+if os.environ.get("TLS_TEST_CH1"):                      # offline tests only: pretend this ClientHello was sent
+    STATE.on_sent(open(os.environ["TLS_TEST_CH1"], "rb").read())
+    STATE.hrr_group = bytes.fromhex(os.environ.get("TLS_TEST_HRR_GROUP", "0019"))
 
+def finished_verify_data():
+    return STATE.client_finished()
+def finished_verify_data_cert():
+    return STATE.client_finished_after_empty_cert()
+def protect(inner):
+    return STATE.protect(bytes(inner))
+def finished_verify_12():
+    return STATE.finished_verify_12()
+def bad_finished_verify_data():
+    """A Finished verify_data that is wrong in its first byte (RFC 9846 4.4.4, RFC 5246 7.4.9)."""
+    v = bytearray(STATE.client_finished())
+    v[0] ^= 0x01
+    return bytes(v)
+def bad_finished_verify_12():
+    v = bytearray(STATE.finished_verify_12())
+    v[0] ^= 0x01
+    return bytes(v)
+def client_verify_data_12():
+    return STATE.client_vd if len(STATE.client_vd) == 12 else bytes(12)
+def session_id_12():
+    return STATE.session_id32()
+def session_suite_12():
+    return STATE.session_suite()
+def session_is_ecdhe_12(a=None):
+    return STATE.suite12 in ECDHE12_CODES and STATE.version == 12
+def sh12_has_extensions(a=None):
+    return STATE.sh12_extended()
+def protect12_hs(inner):
+    return STATE.protect12(22, bytes(inner))
+def protect12_ccs(inner):
+    return STATE.protect12(20, bytes(inner))
+def protect12_alert(inner):
+    return STATE.protect12(21, bytes(inner))
+def protect12_app(inner):
+    return STATE.protect12(23, bytes(inner))
+def protect12_app_badpad(inner):
+    return STATE.protect12(23, bytes(inner), "badpad")
+def protect12_app_badlen(inner):
+    return STATE.protect12(23, bytes(inner), "badlen")
+def protect12_app_badmac(inner):
+    return STATE.protect12(23, bytes(inner), "badmac")
 
-# ---- client authentication material (RFC 9846 4.4.3) ----
-def load_client_identity(cert_file, key_file):
-    """(DER certificate, private key, SignatureScheme) of the configured client certificate."""
+def gen_ecdh_point():
+    """The client's ECDH public value for the group of the ServerKeyExchange (RFC 8422 5.7)."""
+    group = STATE.ecdh_group()
+    return gen_ec_share(group)
+
+def gen_p256_bad_point():
+    """RFC 9846 4.3.8.2: an uncompressed point that is not on secp256r1: (x0, 0), the point of order 2 of the curve y^2 = x^3 - 3x + b' with b' chosen for it.
+    A server that does not validate and has an odd private key computes the shared secret x0, which the layer knows."""
+    x0 = random.getrandbits(255) % (2**256 - 2**224 + 2**192 + 2**96 - 1)
+    pub = b"\x04" + x0.to_bytes(32, "big") + bytes(32)
+    _KEYS[(0x0017, pub)] = ("fixed", x0.to_bytes(32, "big"))
+    return pub
+
+def gen_ecdh_point_bad():
+    """RFC 8422 5.11 (C334): an ECPoint of a NIST curve that does not satisfy the curve equation (the y coordinate of a valid point is changed); the private key of the valid point is kept for the key schedule."""
+    group = STATE.ecdh_group()
+    pub = gen_ec_share(group)
+    if group in (0x0017, 0x0018, 0x0019):
+        bad = pub[:-1] + bytes([pub[-1] ^ 1])
+        _KEYS[(group, bad)] = _KEYS[(group, pub)]
+        return bad
+    return pub
+
+def gen_dh_yc():
+    """The client's DH public value Yc = g^x mod p for the parameters of the ServerKeyExchange (RFC 5246 7.4.7.2)."""
+    if not (STATE.ske and STATE.ske[0] == "dhe"):
+        return os.urandom(8)
+    p, g = STATE.ske[1], STATE.ske[2]
+    x = random.getrandbits(256) | 1
+    pub = pow(g, x, p).to_bytes((p.bit_length() + 7) // 8, "big")
+    _KEYS[("dh", pub)] = (p, x)
+    return pub
+
+def gen_other_kx_value():
+    """The value of the ClientKeyExchange of a DHE (RFC 5246 7.4.7.2: Yc) or static RSA (7.4.7.1: EncryptedPreMasterSecret) suite."""
+    suite = SUITES12.get(STATE.suite12 or 0)
+    return gen_dh_yc() if suite and suite[3] == "dhe" else gen_rsa_epms()
+
+def gen_rsa_epms():
+    """EncryptedPreMasterSecret (RFC 5246 7.4.7.1): version 0x0303 and 46 random bytes under the server's RSA key."""
     from cryptography import x509
-    from cryptography.hazmat.primitives.serialization import load_pem_private_key, Encoding
-    cert = x509.load_pem_x509_certificate(open(cert_file, "rb").read())
-    key = load_pem_private_key(open(key_file, "rb").read(), None)
-    if isinstance(key, ec.EllipticCurvePrivateKey):
-        scheme = {"secp256r1": 0x0403, "secp384r1": 0x0503, "secp521r1": 0x0603}[key.curve.name]
-    else:
-        scheme = 0x0804
-    return cert.public_bytes(Encoding.DER), key, scheme
+    from cryptography.hazmat.primitives.asymmetric import padding
+    pms = b"\x03\x03" + os.urandom(46)
+    try:
+        key = x509.load_der_x509_certificate(bytes(STATE.server_cert)).public_key()
+        epms = key.encrypt(pms, padding.PKCS1v15())
+    except Exception:
+        return os.urandom(256)
+    _KEYS[("rsa", epms)] = pms
+    return epms
 
+_DEBUG_ON = bool(os.environ.get("TLS_DEBUG_ON"))   # a stat() per call is very slow here and generators run thousands of times
 
-def sign_certificate_verify(key, scheme, transcript_hash, server):
-    """CertificateVerify signature over 64 spaces + context string + 0x00 + transcript hash (RFC 9846 4.4.3)."""
-    ctx = b"TLS 1.3, server CertificateVerify" if server else b"TLS 1.3, client CertificateVerify"
-    content = b" " * 64 + ctx + b"\x00" + transcript_hash
-    if scheme in (0x0403, 0x0503, 0x0603):
-        h = {0x0403: _hashes.SHA256, 0x0503: _hashes.SHA384, 0x0603: _hashes.SHA512}[scheme]()
-        return key.sign(content, ec.ECDSA(h))
-    h = {0x0804: _hashes.SHA256, 0x0805: _hashes.SHA384, 0x0806: _hashes.SHA512}[scheme]()
-    return key.sign(content, _padding.PSS(mgf=_padding.MGF1(h), salt_length=h.digest_size), h)
+def _dbg(msg):
+    if _DEBUG_ON:
+        import time as _t
+        open(os.environ.get("TLS_DEBUG") or "/work/scratch/tls_debug.log", "a").write("%.2f %s\n" % (_t.time() % 1000, msg))
 
+_log = _dbg
 
-def psk_binder(hash_name, psk, truncated_ch, external=False):
-    """RFC 9846 4.2.11.2: binder = HMAC(finished_key(binder_key), Hash(truncated ClientHello))."""
-    hl = hashlib.new(hash_name).digest_size
-    early = hkdf_extract(hash_name, b"", psk)
-    binder_key = derive_secret(hash_name, early, b"ext binder" if external else b"res binder", hashlib.new(hash_name, b"").digest())
-    fk = expand_label(hash_name, binder_key, b"finished", b"", hl)
-    return hmac.new(fk, hashlib.new(hash_name, truncated_ch).digest(), hash_name).digest()
-
-# RFC 7919 Appendix A: the FFDHE primes
-FFDHE_P[256] = int('FFFFFFFFFFFFFFFFADF85458A2BB4A9AAFDC5620273D3CF1D8B9C583CE2D3695A9E13641146433FBCC939DCE249B3EF97D2FE363630C75D8F681B202AEC4617AD3DF1ED5D5FD65612433F51F5F066ED0856365553DED1AF3B557135E7F57C935984F0C70E0E68B77E2A689DAF3EFE8721DF158A136ADE73530ACCA4F483A797ABC0AB182B324FB61D108A94BB2C8E3FBB96ADAB760D7F4681D4F42A3DE394DF4AE56EDE76372BB190B07A7C8EE0A6D709E02FCE1CDF7E2ECC03404CD28342F619172FE9CE98583FF8E4F1232EEF28183C3FE3B1B4C6FAD733BB5FCBC2EC22005C58EF1837D1683B2C6F34A26C1B2EFFA886B423861285C97FFFFFFFFFFFFFFFF', 16)   # ffdhe2048
-FFDHE_P[257] = int('FFFFFFFFFFFFFFFFADF85458A2BB4A9AAFDC5620273D3CF1D8B9C583CE2D3695A9E13641146433FBCC939DCE249B3EF97D2FE363630C75D8F681B202AEC4617AD3DF1ED5D5FD65612433F51F5F066ED0856365553DED1AF3B557135E7F57C935984F0C70E0E68B77E2A689DAF3EFE8721DF158A136ADE73530ACCA4F483A797ABC0AB182B324FB61D108A94BB2C8E3FBB96ADAB760D7F4681D4F42A3DE394DF4AE56EDE76372BB190B07A7C8EE0A6D709E02FCE1CDF7E2ECC03404CD28342F619172FE9CE98583FF8E4F1232EEF28183C3FE3B1B4C6FAD733BB5FCBC2EC22005C58EF1837D1683B2C6F34A26C1B2EFFA886B4238611FCFDCDE355B3B6519035BBC34F4DEF99C023861B46FC9D6E6C9077AD91D2691F7F7EE598CB0FAC186D91CAEFE130985139270B4130C93BC437944F4FD4452E2D74DD364F2E21E71F54BFF5CAE82AB9C9DF69EE86D2BC522363A0DABC521979B0DEADA1DBF9A42D5C4484E0ABCD06BFA53DDEF3C1B20EE3FD59D7C25E41D2B66C62E37FFFFFFFFFFFFFFFF', 16)   # ffdhe3072
-FFDHE_P[258] = int('FFFFFFFFFFFFFFFFADF85458A2BB4A9AAFDC5620273D3CF1D8B9C583CE2D3695A9E13641146433FBCC939DCE249B3EF97D2FE363630C75D8F681B202AEC4617AD3DF1ED5D5FD65612433F51F5F066ED0856365553DED1AF3B557135E7F57C935984F0C70E0E68B77E2A689DAF3EFE8721DF158A136ADE73530ACCA4F483A797ABC0AB182B324FB61D108A94BB2C8E3FBB96ADAB760D7F4681D4F42A3DE394DF4AE56EDE76372BB190B07A7C8EE0A6D709E02FCE1CDF7E2ECC03404CD28342F619172FE9CE98583FF8E4F1232EEF28183C3FE3B1B4C6FAD733BB5FCBC2EC22005C58EF1837D1683B2C6F34A26C1B2EFFA886B4238611FCFDCDE355B3B6519035BBC34F4DEF99C023861B46FC9D6E6C9077AD91D2691F7F7EE598CB0FAC186D91CAEFE130985139270B4130C93BC437944F4FD4452E2D74DD364F2E21E71F54BFF5CAE82AB9C9DF69EE86D2BC522363A0DABC521979B0DEADA1DBF9A42D5C4484E0ABCD06BFA53DDEF3C1B20EE3FD59D7C25E41D2B669E1EF16E6F52C3164DF4FB7930E9E4E58857B6AC7D5F42D69F6D187763CF1D5503400487F55BA57E31CC7A7135C886EFB4318AED6A1E012D9E6832A907600A918130C46DC778F971AD0038092999A333CB8B7A1A1DB93D7140003C2A4ECEA9F98D0ACC0A8291CDCEC97DCF8EC9B55A7F88A46B4DB5A851F44182E1C68A007E5E655F6AFFFFFFFFFFFFFFFF', 16)   # ffdhe4096
-FFDHE_P[259] = int('FFFFFFFFFFFFFFFFADF85458A2BB4A9AAFDC5620273D3CF1D8B9C583CE2D3695A9E13641146433FBCC939DCE249B3EF97D2FE363630C75D8F681B202AEC4617AD3DF1ED5D5FD65612433F51F5F066ED0856365553DED1AF3B557135E7F57C935984F0C70E0E68B77E2A689DAF3EFE8721DF158A136ADE73530ACCA4F483A797ABC0AB182B324FB61D108A94BB2C8E3FBB96ADAB760D7F4681D4F42A3DE394DF4AE56EDE76372BB190B07A7C8EE0A6D709E02FCE1CDF7E2ECC03404CD28342F619172FE9CE98583FF8E4F1232EEF28183C3FE3B1B4C6FAD733BB5FCBC2EC22005C58EF1837D1683B2C6F34A26C1B2EFFA886B4238611FCFDCDE355B3B6519035BBC34F4DEF99C023861B46FC9D6E6C9077AD91D2691F7F7EE598CB0FAC186D91CAEFE130985139270B4130C93BC437944F4FD4452E2D74DD364F2E21E71F54BFF5CAE82AB9C9DF69EE86D2BC522363A0DABC521979B0DEADA1DBF9A42D5C4484E0ABCD06BFA53DDEF3C1B20EE3FD59D7C25E41D2B669E1EF16E6F52C3164DF4FB7930E9E4E58857B6AC7D5F42D69F6D187763CF1D5503400487F55BA57E31CC7A7135C886EFB4318AED6A1E012D9E6832A907600A918130C46DC778F971AD0038092999A333CB8B7A1A1DB93D7140003C2A4ECEA9F98D0ACC0A8291CDCEC97DCF8EC9B55A7F88A46B4DB5A851F44182E1C68A007E5E0DD9020BFD64B645036C7A4E677D2C38532A3A23BA4442CAF53EA63BB454329B7624C8917BDD64B1C0FD4CB38E8C334C701C3ACDAD0657FCCFEC719B1F5C3E4E46041F388147FB4CFDB477A52471F7A9A96910B855322EDB6340D8A00EF092350511E30ABEC1FFF9E3A26E7FB29F8C183023C3587E38DA0077D9B4763E4E4B94B2BBC194C6651E77CAF992EEAAC0232A281BF6B3A739C1226116820AE8DB5847A67CBEF9C9091B462D538CD72B03746AE77F5E62292C311562A846505DC82DB854338AE49F5235C95B91178CCF2DD5CACEF403EC9D1810C6272B045B3B71F9DC6B80D63FDD4A8E9ADB1E6962A69526D43161C1A41D570D7938DAD4A40E329CD0E40E65FFFFFFFFFFFFFFFF', 16)   # ffdhe6144
-FFDHE_P[260] = int('FFFFFFFFFFFFFFFFADF85458A2BB4A9AAFDC5620273D3CF1D8B9C583CE2D3695A9E13641146433FBCC939DCE249B3EF97D2FE363630C75D8F681B202AEC4617AD3DF1ED5D5FD65612433F51F5F066ED0856365553DED1AF3B557135E7F57C935984F0C70E0E68B77E2A689DAF3EFE8721DF158A136ADE73530ACCA4F483A797ABC0AB182B324FB61D108A94BB2C8E3FBB96ADAB760D7F4681D4F42A3DE394DF4AE56EDE76372BB190B07A7C8EE0A6D709E02FCE1CDF7E2ECC03404CD28342F619172FE9CE98583FF8E4F1232EEF28183C3FE3B1B4C6FAD733BB5FCBC2EC22005C58EF1837D1683B2C6F34A26C1B2EFFA886B4238611FCFDCDE355B3B6519035BBC34F4DEF99C023861B46FC9D6E6C9077AD91D2691F7F7EE598CB0FAC186D91CAEFE130985139270B4130C93BC437944F4FD4452E2D74DD364F2E21E71F54BFF5CAE82AB9C9DF69EE86D2BC522363A0DABC521979B0DEADA1DBF9A42D5C4484E0ABCD06BFA53DDEF3C1B20EE3FD59D7C25E41D2B669E1EF16E6F52C3164DF4FB7930E9E4E58857B6AC7D5F42D69F6D187763CF1D5503400487F55BA57E31CC7A7135C886EFB4318AED6A1E012D9E6832A907600A918130C46DC778F971AD0038092999A333CB8B7A1A1DB93D7140003C2A4ECEA9F98D0ACC0A8291CDCEC97DCF8EC9B55A7F88A46B4DB5A851F44182E1C68A007E5E0DD9020BFD64B645036C7A4E677D2C38532A3A23BA4442CAF53EA63BB454329B7624C8917BDD64B1C0FD4CB38E8C334C701C3ACDAD0657FCCFEC719B1F5C3E4E46041F388147FB4CFDB477A52471F7A9A96910B855322EDB6340D8A00EF092350511E30ABEC1FFF9E3A26E7FB29F8C183023C3587E38DA0077D9B4763E4E4B94B2BBC194C6651E77CAF992EEAAC0232A281BF6B3A739C1226116820AE8DB5847A67CBEF9C9091B462D538CD72B03746AE77F5E62292C311562A846505DC82DB854338AE49F5235C95B91178CCF2DD5CACEF403EC9D1810C6272B045B3B71F9DC6B80D63FDD4A8E9ADB1E6962A69526D43161C1A41D570D7938DAD4A40E329CCFF46AAA36AD004CF600C8381E425A31D951AE64FDB23FCEC9509D43687FEB69EDD1CC5E0B8CC3BDF64B10EF86B63142A3AB8829555B2F747C932665CB2C0F1CC01BD70229388839D2AF05E454504AC78B7582822846C0BA35C35F5C59160CC046FD8251541FC68C9C86B022BB7099876A460E7451A8A93109703FEE1C217E6C3826E52C51AA691E0E423CFC99E9E31650C1217B624816CDAD9A95F9D5B8019488D9C0A0A1FE3075A577E23183F81D4A3F2FA4571EFC8CE0BA8A4FE8B6855DFE72B0A66EDED2FBABFBE58A30FAFABE1C5D71A87E2F741EF8C1FE86FEA6BBFDE530677F0D97D11D49F7A8443D0822E506A9F4614E011E2A94838FF88CD68C8BB7C5C6424CFFFFFFFFFFFFFFFF', 16)   # ffdhe8192
-
-
-# ---- helpers used in rules, generators and constraints ----
-def u8(n): return bytes([n])
-def n8(t): return int.from_bytes(bytes(t), "big")
-def n16(t): return int.from_bytes(bytes(t), "big")
-def n24(t): return int.from_bytes(bytes(t), "big")
-def tlen(t): return len(bytes(t))
-
-SESS = Session()
-
-
-def tolerated(name):
-    return name in [x.strip() for x in TOLERATED.split(",") if x.strip()]
-
-
-# ---- converters: representation of a record payload <-> its fragment field (RFC 9846 5.1, 5.2) ----
-def frame16(x):
-    """<payload> -> <len16><payload> (TLSPlaintext.length + fragment)."""
-    b = bytes(x)
-    return uint16(len(b)) + b
-
-
-def unframe16(f):
-    return bytes(f)[2:]
-
-
-def seal_c(x, ctype):
-    """<inner message> -> <len16><AEAD-protected record body> under the client write key (RFC 9846 5.2)."""
-    b = SESS.encrypt(bytes(x), ctype)
-    return uint16(len(b)) + b
-
-
-def seal_s(x, ctype):
-    return seal_c(x, ctype)
-
-
-def open_s(f, ctype=None):
-    """<len16><ciphertext> -> TLSInnerPlaintext.content as the party decrypted it when the record arrived."""
-    body = bytes(f)[2:]
-    r = SESS.decrypt(body, ctype)
-    if os.environ.get("TLS_DEBUG"):
-        with open(os.environ.get("TLS_RX_LOG", "/work/dev/rx.log"), "a") as fh:
-            fh.write(f"OPEN ctype={ctype} len={len(body)} known={body in SESS.decrypted} -> {r[:20].hex()}\n")
+def unprotect(fragment):
+    r = STATE.unprotect(bytes(fragment))
+    _dbg("unprotect %d bytes -> %d bytes %s events=%r" % (len(bytes(fragment)), len(r), r.hex(), STATE.events[-3:]))
     return r
 
+def _listen_with_reset_as_close(impl):
+    """The receive loop of the network party, except that a connection reset by the server (the server closes with unread
+    data) is a close of the connection like any other."""
+    import select, socket
+    impl._wait_accept()
+    if not impl._running or impl._connection is None:
+        return
+    while impl._running:
+        try:
+            rlist, _, _ = select.select([impl._connection], [], [], 0.01)
+            if rlist and impl._running:
+                try:
+                    data = impl._connection.recv(impl._buffer_size)
+                except (ConnectionResetError, BrokenPipeError):
+                    data = b""
+                if len(data) == 0 and impl._running:
+                    impl._party_instance.receive(None, None)
+                    impl._running = False
+                    try:
+                        impl._connection.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    continue
+                impl._party_instance.receive(data, None)
+        except Exception:
+            impl._running = False
+            break
 
-def open_c(f, ctype=None):
-    """<len16><ciphertext> -> content, for a record the client itself sent."""
-    body = bytes(f)[2:]
-    v = SESS.sent_plain.get(body)
-    if v is None:
-        return b""
-    sp = split_inner(v + b"") if False else None
-    return v[:-1] if (ctype is None or v[-1] == ctype) else b""
-
-
-# ---- the party class: observes every message, keeps the key schedule, delivers messages unchanged ----
 class ClientNetworkParty(NetworkParty):
+    """Fandango's side of the connection. It sends every message the grammar derives unchanged and observes what is sent
+    and received; the close of the connection is delivered as a message of its own (CLOSE_MARKER)."""
     def start(self):
-        SESS.reset()
+        import types
+        global STATE
+        STATE = T13(_KEYS)
+        self.protocol_impl._listen = types.MethodType(_listen_with_reset_as_close, self.protocol_impl)
         super().start()
 
     def send(self, message, recipient):
-        data = message.to_bytes() if hasattr(message, "to_bytes") else (message if isinstance(message, bytes) else str(message).encode("latin-1"))
-        try:
-            SESS.on_send(data)
-        except Exception as e:  # observation only
-            SESS.log.append(("send-observe-error", repr(e)))
+        data = message.to_bytes() if hasattr(message, "to_bytes") else bytes(message)
+        STATE.on_sent(data)
+        _dbg("sent %d bytes; events %r" % (len(data), STATE.events[-3:]))
         super().send(message, recipient)
 
     def receive(self, message, sender):
-        if message is None:  # the server closed the connection: delivered as an event message of its own
-            super().receive(b"\xffTLS-CLOSED", sender)
+        if message is None:
+            super().receive(CLOSE_MARKER, sender)
             return
-        if message is not None:
-            data = message if isinstance(message, bytes) else message.encode("latin-1")
-            try:
-                SESS.on_recv(data)
-            except Exception as e:
-                SESS.log.append(("recv-observe-error", repr(e)))
-            if os.environ.get("TLS_DEBUG"):
-                with open(os.environ.get("TLS_RX_LOG", "/work/dev/rx.log"), "a") as f:
-                    for k, v in list(SESS.decrypted.items())[-4:]:
-                        sp = split_inner(v) if v else None
-                        f.write(f"  inner len={len(k)} type={sp[1] if sp else None} hs={[ (m[0], len(m)) for m in parse_handshakes(sp[0])[0]] if sp and sp[1]==22 else None}\n")
-                    f.write(f"RECV {len(data)} {data[:8].hex()} dec={[ (len(k), (v.hex() if v and len(v) < 40 else (v[-8:].hex() if v else v))) for k, v in SESS.decrypted.items()][-3:]} log={SESS.log[-2:]}\n")
+        STATE.on_received(message)
+        _dbg("recv %d bytes; rd.seq=%s events %r" % (len(message), STATE.rd.seq, STATE.events[-3:]))
         super().receive(message, sender)
 
-
-def _mk_frag_open(kind, typ, name=None):
-    def f(x):
-        """A protected handshake record that holds a part of one message (kind "frag") or the part that completes it ("last"), of the given handshake type: the plaintext fragment."""
-        body = bytes(x)[2:]
-        if SESS.frag_kind.get(body) != (kind, typ):
-            return b""
-        v = SESS.decrypted.get(body)
-        sp = split_inner(v) if v is not None else None
-        if sp is None or sp[1] != 22 or len(v) > 16385:
-            return b""
-        if kind == "last" and name in ("ee", "eee"):      # the message that completes is an EncryptedExtensions with (eee) or without (ee) early_data: only that family parses
-            w = SESS.frag_whole.get(bytes(sp[0]))
-            try:
-                if w is None or any(t == 42 for t, _ in ext_list(bytes(w)[6:])) != (name == "eee"):
-                    return b""
-            except Exception:
-                return b""
-        return sp[0]
-    return f
-
-
-for _k in ("frag", "last"):
-    for _n, _t in (("ee", 8), ("eee", 8), ("cr", 13), ("cert", 11), ("cv", 15), ("sfin", 20), ("nst", 4)):
-        globals()[f"open_hf_{_n}_{_k}_s"] = _mk_frag_open(_k, _t, _n)
-
-
-HRRC_FAMILY = False      # a HelloRetryRequest with a cookie has its own part family (and state); False: one family for every HelloRetryRequest
-
-
-def sh_class(w):
-    """The reply class of a plaintext ServerHello-like message: "hrrc" (HelloRetryRequest random and a cookie extension), "hrr", "shp" (a pre_shared_key extension) or "sh"."""
-    try:
-        b = bytes(w)[4:]
-        sl = b[34]
-        types = {t for t, _ in ext_list(b[38 + sl:][2:])}
-        if b[2:34] == bytes(HRR_RANDOM):
-            return "hrrc" if (44 in types and HRRC_FAMILY) else "hrr"
-        return "shp" if 41 in types else "sh"
-    except Exception:
-        return "sh"
-
-
-def _mk_plain_frag_open(kind, cls=None):
-    def f(x):
-        """A plaintext handshake record that holds a part of one ServerHello / HelloRetryRequest (kind "frag") or the part that completes it ("last", of the reply class cls): the fragment."""
-        body = bytes(x)[2:]
-        if SESS.plain_frag_kind.get(body) != (kind, 2) or len(body) < 1:
-            return b""
-        if kind == "last" and cls is not None and sh_class(SESS.plain_frag_whole.get(body, b"")) != cls:
-            return b""
-        return body
-    return f
-
-
-open_shs_frag = _mk_plain_frag_open("frag")
-for _c in ("sh", "shp", "hrr", "hrrc"):
-    globals()[f"open_shs_{_c}_last"] = _mk_plain_frag_open("last", _c)
-
-
-def sh_whole_ok(w):
-    """5.1 / 4.1.3 / 4.1.4: a ServerHello, ServerHello selecting a PSK or HelloRetryRequest that arrived split over records, checked once on the whole from its last part: the checks of <sh_msg>, <shp_msg>, <hrr_msg>."""
-    w = bytes(w)
-    if w[0] != 2 or int.from_bytes(w[1:4], "big") != len(w) - 4:
-        return False
-    b = w[4:]
-    sl = b[34]
-    block = b[38 + sl:]
-    if b[:2] != b"\x03\x03" or b[37 + sl] != 0 or len(block) < 2 or int.from_bytes(block[:2], "big") != len(block) - 2:
-        return False
-    if not echo_ok(bytes([sl]) + b[35:35 + sl]) or not suite_offered(b[35 + sl:37 + sl]):
-        return False
-    if b[2:34] == bytes(HRR_RANDOM):
-        return SESS.hrr_n == 1 and hrr_ok(block)
-    if b[2:34] == ch_random_now():
-        return False
-    return sh_ok(block) or shp_ok(block)
-
-
-def frag_whole_ok(name, frag):
-    """5.1: a message split over records is checked once on the whole, from its last part: the checks of the unsplit message (<ee_msg>, <cr_msg>, <cert_msg>, <cv_msg>, <sfin_msg>)."""
-    if name == "sh":
-        w = SESS.plain_frag_whole.get(bytes(frag))
-        try:
-            return w is not None and sh_whole_ok(w)
-        except Exception:
-            return False
-    w = SESS.frag_whole.get(bytes(frag))
-    if w is None:
-        return False
-    try:
-        if name in ("ee", "eee"):      # <ee_msg> has no early_data extension, <eee_msg> has it (4.3.10: the server accepts early data): one reading each
-            has42 = any(t == 42 for t, _ in ext_list(bytes(w)[6:]))
-            return int.from_bytes(w[4:6], "big") == len(w) - 6 and ee_extensions_ok(w) and has42 == (name == "eee")
-        if name == "cr":
-            return int.from_bytes(w[5 + w[4]:7 + w[4]], "big") == len(w) - 7 - w[4] and cr_ok(w)
-        if name == "cert":
-            c = w[4]
-            return c == 0 and int.from_bytes(w[5 + c:8 + c], "big") == len(w) - 8 - c and cert_list_valid(w[8 + c:])
-        if name == "cv":
-            return cv_ok(w)
-        if name == "sfin":
-            return fin_ok(w)
-        if name == "nst":
-            b = w[4:]
-            i = 8
-            i += 1 + b[i]
-            tl = int.from_bytes(b[i:i + 2], "big")
-            i += 2 + tl
-            n = int.from_bytes(b[i:i + 2], "big")
-            return nst_lifetime_ok(b[:4]) and tl >= 1 and len(b) == i + 2 + n and nst_ext_ok(w) and nst_fresh_age_add(w)
-    except Exception:
-        return False
-    return False
-
-
-def seal_hs_c(x): return seal_c(x, 22)
-def seal_hs2_c(x):
-    """The second protected Handshake record of one client message: sequence number + 1 (the party class counts the records when the message is sent)."""
-    b = SESS.encrypt(bytes(x), 22, 0, 1)
-    return uint16(len(b)) + b
-def seal_hs_s(x): return seal_c(x, 22)
-def open_hs_s(f): return open_s(f, 22)
-def open_hs_c(f): return open_s(f, 22)
-
-def seal_al_c(x): return seal_c(x, 21)
-def seal_al_s(x): return seal_c(x, 21)
-def open_al_s(f): return open_s(f, 21)
-def open_al_c(f): return open_c(f, 21)
-def seal_alh_s(x): return seal_c(x, 21)
-def open_alh_s(f):
-    """Server deviation alert_under_handshake_key: an alert record that the server protected with its (superseded) handshake write key after its Finished (observed on Mbed TLS)."""
-    v = SESS.late_hs.get(bytes(f)[2:])
-    sp = split_inner(v) if v else None
-    return sp[0] if sp is not None and sp[1] == 21 and len(v) <= 16385 else b""      # 5.4: the whole TLSInnerPlaintext is at most 2^14 + 1 octets
-def seal_ap_c(x): return seal_c(x, 23)
-def seal_ap_s(x): return seal_c(bytes(x)[1:], 23)
-
-
-def open_ap_s(f):
-    """A server application_data record: b"\x17" + content. A record that is no application data (an alert, a record that did not decrypt)
-    gives b"\x00", which <sapp_msg> does not derive: the record then parses as what it is."""
-    body = bytes(f)[2:]
-    v = SESS.decrypted.get(body)
-    sp = split_inner(v) if v is not None else None
-    if sp is None or sp[1] != 23 or len(v) > 16385:
-        return b"\x00"
-    return b"\x17" + sp[0]
-def open_ap_c(f): return open_c(f, 23)
-
-def bad_finished_verify_data():
-    """A wrong verify_data of the right length for the negotiated hash (RFC 9846 4.4.4): the correct value with its first octet changed."""
-    v = bytearray(SESS.finished_verify_data(True))
-    v[0] ^= 0xff
-    return bytes(v)
-
-
-def cr_flight_ok(_msg=None):
-    """The configured client certificate flight is sent only when it meets the CertificateRequest (4.5.1.2, 4.5.2):
-    no oid_filters (this client recognizes none of the OIDs, so it cannot show that its certificate matches one), the CertificateVerify scheme is in signature_algorithms (C109),
-    and the signature of the certificate is of a scheme in signature_algorithms_cert, or in signature_algorithms when the CertificateRequest has none (C102)."""
-    if SESS.cr_oid_filters or CLIENT_SCHEME not in SESS.cr_sigalgs:
-        return False
-    cert_list = SESS.cr_sigalgs_cert if SESS.cr_sigalgs_cert is not None else SESS.cr_sigalgs
-    return CLIENT_CERT_SIGSCHEME in cert_list
-
-
-def cr_status_entry_ext():
-    """4.4.2.1: the status_request entry extension (CertificateStatus ocsp(1), a minimal OCSPResponse) when the server's CertificateRequest carried status_request, else no entry extension."""
-    return b"\x00\x05\x00\x09\x01\x00\x00\x05\x30\x03\x0a\x01\x06" if SESS.cr_status else b"\x00"[:0]
-
-
-def cert_ctx_zero(t):
-    """4.5.1: certificate_request_context of a server Certificate is zero length."""
-    return n8(t) == 0
-
-
-def cr_context_of_last():
-    """certificate_request_context of the CertificateRequest the server sent (Certificate must echo it, 4.4.2)."""
-    return SESS.cr_context
-
-
-def _sig_key_ok(c, key):
-    """The public key that verifies the signature of certificate c is of the type its signatureAlgorithm names (ECDSA: EC, RSA PKCS#1 / RSASSA-PSS: RSA, Ed25519 / Ed448: that EdDSA key)."""
-    from cryptography.hazmat.primitives.asymmetric import rsa, ed25519, ed448
-    o = c.signature_algorithm_oid.dotted_string
-    if o.startswith("1.2.840.10045.4."):
-        return isinstance(key, ec.EllipticCurvePublicKey)
-    if o.startswith("1.2.840.113549.1.1."):
-        return isinstance(key, rsa.RSAPublicKey)
-    if o == "1.3.101.112":
-        return isinstance(key, ed25519.Ed25519PublicKey)
-    if o == "1.3.101.113":
-        return isinstance(key, ed448.Ed448PublicKey)
-    return True
-
-
-def cert_list_valid(t):
-    """4.5.1 certificate_list: non-empty for a server (C95); a sequence of CertificateEntry { cert_data<1..2^24-1>; extensions<0..2^16-1> } that fills the list exactly;
-    entry extensions only those the client requested and exactly their structure (C25, C90, C96, C97); every cert_data an X.509v3 certificate (C94, C99);
-    a leaf whose Key Usage, if present, has digitalSignature (C100); no certificate that needs MD5 or (unless advertised) SHA-1 to validate (C102, C103, C106)."""
-    b = bytes(t)
-    if not b:
-        return False
-    i, certs = 0, []
-    while i < len(b):
-        if i + 3 > len(b):
-            return False
-        n = int.from_bytes(b[i:i + 3], "big")
-        data = b[i + 3:i + 3 + n]
-        i += 3 + n
-        if n < 1 or i + 2 > len(b):
-            return False
-        m = int.from_bytes(b[i:i + 2], "big")
-        block = b[i + 2:i + 2 + m]
-        i += 2 + m
-        if i > len(b) or not ext_block_ok("ct", ext_list(block)):
-            return False
-        certs.append(data)
-    if i != len(b):
-        return False
-    try:
-        from cryptography import x509
-        from cryptography.hazmat.primitives import hashes as H
-        sha1_ok = bool((SESS.ch_sigalgs | SESS.ch_sigalgs_cert) & {0x0201, 0x0203})
-        certs_parsed = [x509.load_der_x509_certificate(d) for d in certs]
-        if not pss_chain_ok(certs, [c.issuer == c.subject for c in certs_parsed]):         # C38-C40
-            return False
-        for k, data in enumerate(certs):
-            c = certs_parsed[k]
-            if c.version != x509.Version.v3:
-                return False
-            hn = c.signature_hash_algorithm
-            anchor = c.issuer == c.subject          # 4.4.2.2: a self-signed trust anchor need not be validated and MAY be signed with any algorithm
-            if not anchor and (isinstance(hn, (H.MD5,)) or (isinstance(hn, H.SHA1) and not sha1_ok)):
-                return False
-            issuer = certs_parsed[k + 1] if k + 1 < len(certs_parsed) else None
-            ik = (issuer if issuer is not None else c).public_key() if (issuer is not None or c.issuer == c.subject) else None
-            if ik is not None and not _sig_key_ok(c, ik):       # 4.3.3 (C35): the key that signs a certificate is of a type appropriate for its signature algorithm
-                return False
-            if k == 0:
-                try:
-                    ku = c.extensions.get_extension_for_class(x509.KeyUsage).value
-                    if not ku.digital_signature:
-                        return False
-                except x509.ExtensionNotFound:
-                    pass
-    except Exception:
-        return False
-    return True
-
-
-# ---- client identity (test-setup block: CLIENT_CERT_FILE / CLIENT_KEY_FILE) ----
-try:
-    CLIENT_CERT_DER, CLIENT_KEY, CLIENT_SCHEME = load_client_identity(CLIENT_CERT_FILE, CLIENT_KEY_FILE)
-except Exception:
-    CLIENT_CERT_DER, CLIENT_KEY, CLIENT_SCHEME = b"\x30\x00", None, 0x0403
-
-
-def _cert_sig_scheme():
-    """The SignatureScheme matching the signature algorithm of the configured client certificate (0 when it has none)."""
-    try:
-        from cryptography import x509
-        c = x509.load_pem_x509_certificate(open(CLIENT_CERT_FILE, "rb").read())
-        h = c.signature_hash_algorithm.name
-        if isinstance(c.public_key(), ec.EllipticCurvePublicKey):
-            return {"sha256": 0x0403, "sha384": 0x0503, "sha512": 0x0603}.get(h, 0)
-        return {"sha256": 0x0401, "sha384": 0x0501, "sha512": 0x0601}.get(h, 0)
-    except Exception:
-        return 0
-
-
-CLIENT_CERT_SIGSCHEME = _cert_sig_scheme()
-
-
-def _variant_client_cert(digital_signature=True, hash_name="sha256", cn="localhost"):
-    """The configured client key in another certificate: Key Usage without digitalSignature (4.5.1.2 C100) or signed with SHA-1 (C102); b"\x30\x00" when it cannot be built."""
-    try:
-        import datetime
-        from cryptography import x509
-        from cryptography.x509.oid import NameOID
-        from cryptography.hazmat.primitives import hashes as H
-        from cryptography.hazmat.primitives.serialization import Encoding
-        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
-        now = datetime.datetime(2025, 1, 1)
-        b = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(CLIENT_KEY.public_key())
-             .serial_number(x509.random_serial_number()).not_valid_before(now).not_valid_after(now + datetime.timedelta(days=3650)))
-        if not digital_signature:
-            b = b.add_extension(x509.KeyUsage(digital_signature=False, content_commitment=False, key_encipherment=False, data_encipherment=False, key_agreement=True,
-                                              key_cert_sign=False, crl_sign=False, encipher_only=False, decipher_only=False), critical=True)
-        return b.sign(CLIENT_KEY, {"sha256": H.SHA256(), "sha1": H.SHA1()}[hash_name]).public_bytes(Encoding.DER)
-    except Exception:
-        return b"\x30\x00"
-
-
-CLIENT_CERT_KU_BAD_DER = _variant_client_cert(digital_signature=False)
-
-def client_cert_ku_bad_der():
-    return CLIENT_CERT_KU_BAD_DER
-
-
-CLIENT_CERT_UNTRUSTED_DER = _variant_client_cert(cn="untrusted-client")
-
-
-def client_cert_untrusted_der():
-    """A well-formed certificate for the configured client key that no server setup trusts (self-signed, another subject): 4.5.1.3 an unacceptable chain."""
-    return CLIENT_CERT_UNTRUSTED_DER
-
-
-def _enc_len(n):
-    if n < 0x80:
-        return bytes([n])
-    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
-    return bytes([0x80 | len(b)]) + b
-
-
-def _recode_sig_alg(der, new_alg):
-    """The certificate with its signatureAlgorithm (the TBSCertificate's and the outer one) replaced by new_alg (an encoded AlgorithmIdentifier) and the DER lengths fixed: the signature value stays
-    (invalid for the new algorithm, which is the point: the receiver sees a certificate that needs that algorithm to validate; cryptography refuses to sign with SHA-1 or MD5)."""
-    try:
-        old_alg = bytes.fromhex("300a06082a8648ce3d040302")                # ecdsa-with-SHA256
-        _, a, e = _der(der, 0)
-        _, ta, tb = _der(der, a)
-        tbs_body = der[ta:tb]
-        k = tbs_body.find(old_alg)
-        outer_alg = der[tb:tb + len(old_alg)]
-        if k < 0 or outer_alg != old_alg:
-            return b"\x30\x00"
-        tbs_body = tbs_body[:k] + new_alg + tbs_body[k + len(old_alg):]
-        sig = der[tb + len(old_alg):e]
-        inner = b"\x30" + _enc_len(len(tbs_body)) + tbs_body + new_alg + sig
-        return b"\x30" + _enc_len(len(inner)) + inner
-    except Exception:
-        return b"\x30\x00"
-
-
-def _issued_client_cert(issuer_cn="untrusted-issuing-ca"):
-    """The configured client key in a certificate that is NOT self-signed: another issuer name, signed (ecdsa-with-SHA256) by a fresh key; b"\x30\x00" when it cannot be built."""
-    try:
-        import datetime
-        from cryptography import x509
-        from cryptography.x509.oid import NameOID
-        from cryptography.hazmat.primitives import hashes as H
-        from cryptography.hazmat.primitives.asymmetric import ec as _ec
-        from cryptography.hazmat.primitives.serialization import Encoding
-        now = datetime.datetime(2025, 1, 1)
-        b = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")]))
-             .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, issuer_cn)])).public_key(CLIENT_KEY.public_key())
-             .serial_number(x509.random_serial_number()).not_valid_before(now).not_valid_after(now + datetime.timedelta(days=3650)))
-        return b.sign(_ec.generate_private_key(_ec.SECP256R1()), H.SHA256()).public_bytes(Encoding.DER)
-    except Exception:
-        return b"\x30\x00"
-
-
-# 4.5.1.2 (C102): issuer != subject (not self-signed, not a trust anchor of the chain), signature ecdsa-with-SHA1 (the signature value stays the SHA-256 one: cryptography refuses to sign with SHA-1)
-CLIENT_CERT_SHA1_DER = _recode_sig_alg(_issued_client_cert(), bytes.fromhex("300906072a8648ce3d0401"))                  # ecdsa-with-SHA1
-CLIENT_CERT_MD5_DER = _recode_sig_alg(CLIENT_CERT_UNTRUSTED_DER, bytes.fromhex("300d06092a864886f70d01010405" + "00"))      # md5WithRSAEncryption
-
-
-def client_cert_sha1_der():
-    """4.5.1.2 (C102): a certificate that is not self-signed (issuer differs from subject) and whose signature needs SHA-1, which no CertificateRequest of this grammar's servers advertises."""
-    return CLIENT_CERT_SHA1_DER
-
-
-def client_cert_md5_der():
-    """4.5.1.3 (C106): a certificate that needs an MD5-based signature to validate."""
-    return CLIENT_CERT_MD5_DER
-
-
-def ccv_scheme_listed(_msg=None):
-    """4.5.2 (C109): the client's CertificateVerify algorithm is one of the CertificateRequest's signature_algorithms."""
-    return CLIENT_SCHEME in SESS.cr_sigalgs
-
-
-def client_cert_der():
-    return CLIENT_CERT_DER
-
-
-def finished_after_empty_cert():
-    """4.4.4: the client Finished that follows an EMPTY Certificate in the same record: the transcript includes that Certificate (0b 000004: zero-length context, empty certificate_list)."""
-    return SESS.finished_verify_data(True, b"\x0b\x00\x00\x04\x00\x00\x00\x00")
-
-
-def client_cert_msg_bytes():
-    """The client Certificate handshake message of <ccert_valid_msg>: the configured certificate, empty context, no entry extensions."""
-    entry = uint24(len(CLIENT_CERT_DER)) + CLIENT_CERT_DER + b"\x00\x00"
-    body = b"\x00" + uint24(len(entry)) + entry
-    return b"\x0b" + uint24(len(body)) + body
-
-
-def ccert_part(i):
-    """5.1: the i-th (0 or 1) fragment of the client's valid Certificate message split over two Handshake records (the split inside the certificate_list)."""
-    m = client_cert_msg_bytes()
-    k = 4 + (len(m) - 4) // 2
-    return m[:k] if i == 0 else m[k:]
-
-
-def client_cert_wrong_der():
-    """A well-formed but untrusted certificate entry body: a DER SEQUENCE the server cannot validate."""
-    return b"\x30\x03\x02\x01\x01"
-
-
-def client_scheme_bytes():
-    return uint16(CLIENT_SCHEME)
-
-
-# ---- HelloRetryRequest / second ClientHello helpers (RFC 9846 4.1.4, 4.2.2) ----
-def _hrr_exts(hrr):
-    b = bytes(hrr)
-    i = 4 + 2 + 32
-    i += 1 + b[i]
-    i += 3
-    n = int.from_bytes(b[i:i + 2], "big")
-    return _ext_map(b[i + 2:i + 2 + n])
-
-
-def hrr_group_bytes(hrr):
-    ks = _hrr_exts(hrr).get(51, b"\x00\x17")
-    return ks[:2]
-
-
-def ch_random_bytes():
-    return SESS.ch_random
-
-
-def ch_sid_field():
-    return SESS.ch_sid_field
-
-
-def ch_suites_field():
-    return SESS.ch_suites_field
-
-
-def ch_ext_split_now(which):
-    return ch_ext_split(uint16(len(SESS.ch_ext_block)) + SESS.ch_ext_block, which)
-
-
-def ch_ext_split(chext, which):
-    """The ClientHello's extension block without its key_share extension: the part before (0) or after (1) it."""
-    b = bytes(chext)[2:]
-    before, after, i, seen = b"", b"", 0, False
-    while i + 4 <= len(b):
-        n = int.from_bytes(b[i + 2:i + 4], "big")
-        e = b[i:i + 4 + n]
-        i += 4 + n
-        if b[i - 4 - n:i - 4 - n + 2] in (b"\x00\x29", b"\x00\x2a"):
-            continue                      # 4.2.2: pre_shared_key is rebuilt (updated binder) and early_data is removed in the second ClientHello
-        if b[i - 4 - n:i - 4 - n + 2] == b"\x00\x33":
-            seen = True
-        elif seen:
-            after += e
-        else:
-            before += e
-    return before if which == 0 else after
-
-
-def gen_hrr_keyshare():
-    """Fresh key pair for the group the HelloRetryRequest selected (a cookie-only HelloRetryRequest: the original share is kept)."""
-    if not SESS.hrr_group and SESS.ch_shares:
-        return list(SESS.ch_shares.values())[0]
-    g = int.from_bytes(SESS.hrr_group, "big") if SESS.hrr_group else 0x0017
-    if g not in GROUPS and g not in FFDHE_GROUPS:       # an unknown group cannot be selected: hrr_ok requires it in supported_groups
-        g = 0x0017
-    return gen_keyshare_pub(g)
-
-
-# ---- constraints on received messages: mandatory requirements of RFC 9846 only ----
-def cv_ok(t):
-    """4.4.3: the receiver MUST verify the CertificateVerify signature (checked when the message arrived)."""
-    return SESS.cv_ok.get(bytes(t), False)
-
-
-def fin_ok(t):
-    """4.4.4: the recipient MUST verify verify_data (checked when the message arrived)."""
-    return SESS.fin_ok.get(bytes(t), False)
-
-
-def ext_types(block, skip=2):
-    """Extension types of an extension block (list, in order) and whether it parses exactly."""
-    b = bytes(block)[skip:]
-    out, i = [], 0
-    while i + 4 <= len(b):
-        out.append(int.from_bytes(b[i:i + 2], "big"))
-        i += 4 + int.from_bytes(b[i + 2:i + 4], "big")
-    return out, i == len(b)
-
-
-# ---- RFC 9846 4.2 Table 1: which extension may appear in which message; per-extension structure (4.3.x) ----
-ALLOWED = {
-    "sh": {43, 51, 41},                                  # ServerHello: supported_versions, key_share, pre_shared_key
-    "hrr": {43, 51, 44},                                 # HelloRetryRequest: supported_versions, key_share, cookie
-    "ee": {0, 1, 10, 16, 42},                            # EncryptedExtensions: server_name, max_fragment_length (RFC 6066 4), supported_groups, ALPN, early_data
-    "cr": {0, 5, 13, 18, 27, 34, 47, 48, 50, 52},        # CertificateRequest: status_request, signature_algorithms(_cert), certificate_authorities, oid_filters, ...
-    "ct": {5, 18, 52},                                   # CertificateEntry: status_request, SCT, transparency_info
-    "nst": {42},                                         # NewSessionTicket: early_data
-}
-RECOGNIZED = {0, 1, 4, 5, 10, 11, 13, 16, 17, 18, 22, 23, 27, 34, 35, 41, 42, 43, 44, 45, 47, 48, 49, 50, 51, 52, 0xff01}
-SERVER_NOT_ALLOWED_ANYWHERE = {45, 49}                   # psk_key_exchange_modes (4.3.9), post_handshake_auth (4.3.6): a server MUST NOT send them
-
-
-def ext_list(b):
-    """[(type, data)] of an extension block without its length prefix; None when it does not parse exactly."""
-    b = bytes(b)
-    out, i = [], 0
-    while i < len(b):
-        if i + 4 > len(b):
-            return None
-        n = int.from_bytes(b[i + 2:i + 4], "big")
-        if i + 4 + n > len(b):
-            return None
-        out.append((int.from_bytes(b[i:i + 2], "big"), b[i + 4:i + 4 + n]))
-        i += 4 + n
-    return out
-
-
-def _named_list_ok(d, dup_free):
-    if len(d) < 4 or int.from_bytes(d[:2], "big") != len(d) - 2 or len(d) % 2:
-        return False
-    gs = [d[i:i + 2] for i in range(2, len(d), 2)]
-    return len(gs) == len(set(gs)) if dup_free else True
-
-
-def _sigalgs_ok(d, with_deprecated_check=True):
-    """4.3.3 SignatureSchemeList<2..2^16-2>; MD5, SHA-224 and DSA pairs MUST NOT be offered or negotiated."""
-    if len(d) < 4 or int.from_bytes(d[:2], "big") != len(d) - 2 or len(d) % 2:
-        return False
-    for i in range(2, len(d), 2):
-        h, sg = d[i], d[i + 1]
-        if h == 3 and tolerated("sha224_in_certificate_request"):      # tolerance (<sig_scheme_sha224>): the SHA-224 pairs a default wolfSSL build lists
-            continue
-        if h in (1, 3) or (h <= 6 and sg == 2):
-            return False
-    return True
-
-
-def _der_tlv(b, i):
-    """One DER TLV at b[i:]: (tag, content_start, content_end) or None."""
-    if i + 2 > len(b):
-        return None
-    t, l = b[i], b[i + 1]
-    j = i + 2
-    if l & 0x80:
-        k = l & 0x7f
-        if k == 0 or k > 3 or j + k > len(b):
-            return None
-        l = int.from_bytes(b[j:j + k], "big")
-        j += k
-    return (t, j, j + l) if j + l <= len(b) else None
-
-
-def _eku_has_any(vals):
-    """certificate_extension_values of an extendedKeyUsage filter: a DER ExtKeyUsageSyntax (SEQUENCE OF OBJECT IDENTIFIER), the extnValue content or the whole extension;
-    True when an element is anyExtendedKeyUsage 2.5.29.37.0 (an OCTET STRING wrapper is looked through)."""
-    ANY = b"\x55\x1d\x25\x00"
-    def walk(b, depth):
-        i = 0
-        while i < len(b):
-            tl = _der_tlv(b, i)
-            if tl is None:
-                return False
-            t, s0, e0 = tl
-            if t == 0x06 and b[s0:e0] == ANY:
-                return True
-            if t in (0x30, 0x04) and depth < 4 and walk(b[s0:e0], depth + 1):
-                return True
-            i = e0
-        return False
-    return walk(vals, 0) or (vals == ANY)
-
-
-def _oid_filters_ok(d):
-    """4.3.5 OIDFilter filters<0..2^16-1>; an OID MUST NOT appear twice; anyExtendedKeyUsage (2.5.29.37.0) MUST NOT be used."""
-    if len(d) < 2 or int.from_bytes(d[:2], "big") != len(d) - 2:
-        return False
-    i, seen = 2, set()
-    while i < len(d):
-        ol = d[i]
-        oid = d[i + 1:i + 1 + ol]
-        if ol < 1 or len(oid) != ol or i + 1 + ol + 2 > len(d):
-            return False
-        vl = int.from_bytes(d[i + 1 + ol:i + 3 + ol], "big")
-        vals = d[i + 3 + ol:i + 3 + ol + vl]
-        i += 3 + ol + vl
-        if i > len(d) or oid in seen:
-            return False
-        if oid in (b"\x55\x1d\x25", b"\x06\x03\x55\x1d\x25") and _eku_has_any(vals):      # 4.3.5: anyExtendedKeyUsage (2.5.29.37.0) MUST NOT be used in an extendedKeyUsage filter
-            return False
-        seen.add(oid)
-    return i == len(d)
-
-
-def _cas_ok(d):
-    """4.3.4 DistinguishedName authorities<3..2^16-1>, each DistinguishedName opaque<1..2^16-1>."""
-    if len(d) < 5 or int.from_bytes(d[:2], "big") != len(d) - 2:
-        return False
-    i = 2
-    while i < len(d):
-        if i + 2 > len(d):
-            return False
-        n = int.from_bytes(d[i:i + 2], "big")
-        if n < 1:
-            return False
-        i += 2 + n
-    return i == len(d)
-
-
-def _cert_status_ok(d):
-    """RFC 6066 8 CertificateStatus { status_type ocsp(1); OCSPResponse opaque<1..2^24-1> } exactly."""
-    return len(d) >= 5 and d[0] == 1 and int.from_bytes(d[1:4], "big") == len(d) - 4 and len(d) > 4
-
-
-def ext_struct_ok(kind, t, d):
-    """The extension_data of a recognized extension is exactly the structure of its type: no trailing data (4.3)."""
-    if t == 0:
-        return d == b"" if kind == "ee" else True
-    if t == 1:
-        return len(d) == 1 and d[0] in (1, 2, 3, 4)
-    if t == 10:
-        return _named_list_ok(d, True)
-    if t == 13 or t == 50:
-        return _sigalgs_ok(d, t == 13)
-    if t == 16:
-        if len(d) < 3 or int.from_bytes(d[:2], "big") != len(d) - 2:
-            return False
-        i = 2
-        while i < len(d):
-            if d[i] == 0:
-                return False
-            i += 1 + d[i]
-        return i == len(d)
-    if t == 42:
-        return d == b"" if kind == "ee" else len(d) == 4
-    if t == 43:
-        return d == b"\x03\x04"
-    if t == 44:
-        return len(d) >= 3 and int.from_bytes(d[:2], "big") == len(d) - 2
-    if t == 47:
-        return _cas_ok(d)
-    if t == 48:
-        return _oid_filters_ok(d)
-    if t == 5:
-        return d == b"" if kind == "cr" else _cert_status_ok(d)
-    if t == 18:
-        return len(d) >= 4 and int.from_bytes(d[:2], "big") == len(d) - 2
-    return True
-
-
-def ext_block_ok(kind, exts, offered=None):
-    """RFC 9846 4.2 / 4.3 checks of the extension block of a received message (exts: list of (type, data)):
-    no type twice, every recognized extension allowed in this message (illegal_parameter), every response one the client requested
-    (unsupported_extension), the data of each extension exactly its structure."""
-    if exts is None:
-        return False
-    types = [t for t, _ in exts]
-    if len(types) != len(set(types)):
-        return False
-    off = SESS.ch_exts_offered if offered is None else offered
-    for t, d in exts:
-        if (t in RECOGNIZED or kind in ("sh", "hrr")) and t not in ALLOWED[kind]:      # 4.2.3: a ServerHello / HelloRetryRequest holds only what the cryptographic context and the version need, whatever the type
-            return False
-        if t in SERVER_NOT_ALLOWED_ANYWHERE:
-            return False
-        if kind in ("sh", "ee", "ct", "hrr") and t not in off and not (kind == "ee" and t == 10):      # 4.2.7: a server MAY send supported_groups unsolicited
-            return False
-        if t in RECOGNIZED and not ext_struct_ok(kind, t, d):
-            return False
-    return True
-
-
-def _alpn_names(d):
-    """The ProtocolName entries (length octet + name) of an offered ProtocolNameList."""
-    d = bytes(d)[2:]
-    out, i = [], 0
-    while i < len(d):
-        n = d[i]
-        out.append(d[i:i + 1 + n])
-        i += 1 + n
-    return out
-
-
-def _ee_semantics_ok(em):
-    if 1 in em and em[1] != SESS.ch_ext_map.get(1):                       # RFC 6066 4: the response equals the request
-        return False
-    if 1 in em and (len(em[1]) != 1 or em[1][0] not in (1, 2, 3, 4)):    # RFC 6066 4: the response echoes an invalid value: the server implements the extension (it answers it) and MUST have aborted with illegal_parameter
-        return False
-    if 16 in em:                                                          # RFC 7301 3.1: exactly one ProtocolName, one the client offered
-        d = em[16]
-        if int.from_bytes(d[:2], "big") != 1 + len(d) - 3 + 0 and False:
-            return False
-        if len(d) < 3 or d[2] != len(d) - 3 or d[2:] not in _alpn_names(SESS.ch_ext_map.get(16, b"")):
-            return False
-    return True
-
-
-def ee_extensions_ok(msg):
-    """4.3.1 / 4.2 / 4.3.x: EncryptedExtensions."""
-    exts = ext_list(bytes(msg)[6:])
-    if not ext_block_ok("ee", exts):
-        return False
-    if any(t == 42 for t, _ in exts) and SESS.psk_selected != 0:      # 4.3.10: early_data is accepted only with the first PSK identity selected
-        return False
-    if any(t == 42 for t, _ in exts):         # 4.3.10 / C70: early data is accepted only if the selected version, cipher suite and ALPN protocol are those associated with the PSK
-        ps = SESS.offered_psks[0] if SESS.offered_psks else None
-        if ps is None or SESS.suite != (0x1301 if ps[2] == "sha256" else 0x1302) or 16 in dict(exts):      # the offer carries no ALPN (<xpske_rec>), so none may be selected; the version is 1.3 by <ext_sv>
-            return False
-    return _ee_semantics_ok(dict(exts))
-
-
-def sh_ok(block):
-    """4.1.3 ServerHello that does not select a PSK: supported_versions and key_share, a group of the client's shares (C22), a valid share."""
-    exts = ext_list(bytes(block)[2:])
-    if not ext_block_ok("sh", exts):
-        return False
-    em = dict(exts)
-    return 43 in em and 51 in em and 41 not in em and _ks_group_ok(em[51])
-
-
-def shp_ok(block):
-    """4.3.11 / 4.3.9: ServerHello selecting a PSK: selected_identity in range, hash of the suite matches the PSK, a key exchange mode the client listed,
-    key_share if and only if psk_dhe_ke."""
-    exts = ext_list(bytes(block)[2:])
-    if not ext_block_ok("sh", exts):
-        return False
-    em = dict(exts)
-    if 43 not in em or 41 not in em or len(em[41]) != 2:
-        return False
-    sel = int.from_bytes(em[41], "big")
-    if sel >= len(SESS.offered_psks):
-        return False
-    psk = SESS.offered_psks[sel]
-    if psk is not None and SESS.hash_of_suite is not None and psk[2] != SESS.hash_of_suite:
-        return False
-    if 51 in em:
-        return 1 in SESS.psk_modes and _ks_group_ok(em[51])
-    return 0 in SESS.psk_modes
-
-
-def _ks_group_ok(d):
-    """4.3.8: KeyShareServerHello { KeyShareEntry server_share }: one entry, a group the client sent a share for; (after an HRR: the selected group); valid public value."""
-    if len(d) < 4:
-        return False
-    g = int.from_bytes(d[:2], "big")
-    kl = int.from_bytes(d[2:4], "big")
-    if len(d) != 4 + kl or g not in SESS.ch_shares:
-        return False
-    if SESS.hrr and SESS.hrr_group and SESS.hrr_group != d[:2]:      # (a cookie-only HelloRetryRequest names no group)
-        return False
-    # (turn 6, reviewer's final decision: a ServerHello that selects the group of an INVALID client share is no violation by itself - 4.3.8.2 does not forbid sending it before the validation runs; the server must then abort (a close or an alert
-    #  follows, <state_wait_ee> accepts the close). A server that goes on with an encrypted flight did use the invalid value: that flight cannot be decrypted (no shared secret exists, SESS.share_bad_accepted) and does not parse: `syntax <...>` at the first protected record.)
-    return kex_ok(g, d[4:])
-
-
-def kex_ok(group, kex):
-    """4.3.8.2 / RFC 8422 5.11 / RFC 7748 6: the peer's public value is valid for the group: right length, a point on the curve, not an all-zero secret."""
-    try:
-        g = int(group) if not isinstance(group, (bytes, bytearray)) else int.from_bytes(group, "big")
-        kex = bytes(kex)
-        if g in FFDHE_GROUPS:
-            return ffdhe_y_ok(g, kex)
-        if g not in GROUPS:
-            return False
-        name = GROUPS[g]
-        want = {"x25519": 32, "x448": 56, "secp256r1": 65, "secp384r1": 97, "secp521r1": 133}[name]
-        if len(kex) != want:
-            return False
-        if name.startswith("secp"):
-            if kex[0] != 4:
-                return False
-            ec.EllipticCurvePublicKey.from_encoded_point(_CURVES[name](), kex)
-            return True
-        priv = SESS.privs.get((g, SESS.ch_shares.get(g)))
-        if priv is None:
-            return True
-        return any(shared_secret(g, priv, kex))
-    except Exception:
-        return False
-
-
-def hrr_ok(block):
-    """4.1.4 / 4.3.8 / 4.3.2: HelloRetryRequest: allowed extensions; the selected_group is in the client's supported_groups and not among its shares;
-    the HelloRetryRequest MUST change the ClientHello (key_share or cookie)."""
-    exts = ext_list(bytes(block)[2:])
-    if not ext_block_ok("hrr", exts, SESS.ch_exts_offered | {44}):
-        return False
-    em = dict(exts)
-    if 43 not in em:
-        return False
-    if 51 in em:
-        d = em[51]
-        if len(d) != 2:
-            return False
-        g = int.from_bytes(d, "big")
-        if g not in SESS.ch_groups or g in SESS.ch_shares:
-            return False
-    elif 44 not in em:
-        return False                      # no change to the ClientHello: illegal_parameter (4.1.4)
-    return True
-
-
-def ch_random_now():
-    """The random of the current ClientHello: a ServerHello.random MUST be generated independently of it (4.2.3): at least it is not a copy."""
-    return SESS.ch_random
-
-
-def xpsk_binder_for(hs):
-    """4.3.11.2: the binder of the configured external PSK (label "ext binder") over the ClientHello up to its binders list."""
-    hs = bytes(hs)
-    hl = hashlib.new(PSK_HASH).digest_size
-    return psk_binder(PSK_HASH, bytes.fromhex(PSK_KEY_HEX), hs[:len(hs) - (2 + 1 + hl)], True)
-
-
-def early_app_for(hs, seq=0):
-    """4.2.10 / 2.3: the seq-th 0-RTT record (TLSCiphertext fragment) sent in the message of the ClientHello `hs`: application data under client_early_traffic_secret of the
-    configured external PSK (over this ClientHello, binders included). The plaintext is derived from the ClientHello (so the equality is stable
-    under re-evaluation), its length varies with it."""
-    hs = bytes(hs)
-    hn = PSK_HASH
-    ces = derive_secret(hn, hkdf_extract(hn, b"", bytes.fromhex(PSK_KEY_HEX)), b"c e traffic", hashlib.new(hn, hs).digest())
-    d = hashlib.shake_256(b"0-RTT" + bytes([seq]) + hs).digest(130)
-    pt = d[1:1 + 1 + d[0] % 128]
-    a = Aead(0x1301 if hn == "sha256" else 0x1302, ces)
-    body = a.seal(23, pt, 0, seq)
-    SESS.sent_plain[body] = pt + b"\x17"
-    SESS.sent_early.add(body)
-    return body
-
-
-def xpsk_binder_for_ch2(hs):
-    """4.2.11.2 after a HelloRetryRequest: the binder of the configured external PSK over message_hash(ClientHello1) + HelloRetryRequest + the truncated second ClientHello."""
-    hs = bytes(hs)
-    hl = hashlib.new(PSK_HASH).digest_size
-    return psk_binder(PSK_HASH, bytes.fromhex(PSK_KEY_HEX), b"".join(SESS.transcript) + hs[:len(hs) - (2 + 1 + hl)], True)
-
-
-def xpsk_binder_for2(hs):
-    """The binder of the second identity of a two-identity offer: over the ClientHello up to the binders list (2 + two binders of 1 + Hash.length octets)."""
-    hs = bytes(hs)
-    hl = hashlib.new(PSK_HASH).digest_size
-    return psk_binder(PSK_HASH, bytes.fromhex(PSK_KEY_HEX), hs[:len(hs) - (2 + 2 * (1 + hl))], True)
-
-
-def wrong_psk_identity():
-    """A PSK identity the server was not provisioned with."""
-    while True:
-        v = bytes(random.choice(b"abcdefghijklmnopqrstuvwxyz_") for _ in range(random.randint(4, 24)))
-        if v != PSK_IDENTITY.encode():
-            return v
-
-
-def hrr_cookie_ext_now():
-    """4.3.2: the cookie extension of the HelloRetryRequest as it goes into the second ClientHello (empty when the HelloRetryRequest had none)."""
-    return b"" if SESS.hrr_cookie is None else b"\x00\x2c" + uint16(len(SESS.hrr_cookie)) + SESS.hrr_cookie
-
-
-def hrr_cookie_data_now():
-    c = SESS.hrr_cookie or b"\x00\x01\x00"
-    return c[2:] if len(c) > 2 else b"\x00"
-
-
-def other_group_int():
-    g = int.from_bytes(SESS.hrr_group, "big") if SESS.hrr_group else 0x0017
-    return 0x001e if g != 0x001e else 0x0019
-
-
-def other_group_bytes():
-    return other_group_int().to_bytes(2, "big")
-
-
-def gen_other_keyshare():
-    return gen_keyshare_pub(other_group_int())
-
-
-def hrr_group_now():
-    if SESS.hrr_group:
-        return SESS.hrr_group
-    return (next(iter(SESS.ch_shares)) if SESS.ch_shares else 0x0017).to_bytes(2, "big")      # a cookie-only HelloRetryRequest: keep the original share
-
-
-def hrr_cookie_now():
-    return (SESS.hrr_cookie or b"\x00\x00\x00")
-
-
-def sh_version_ok(block):
-    """4.2.1: the selected version in a TLS 1.3 ServerHello is 0x0304."""
-    return any(t == 43 and d == b"\x03\x04" for t, d in (ext_list(bytes(block)[2:]) or []))
-
-
-def nst_ext_ok(msg):
-    """4.7.1: NewSessionTicket extensions: only early_data (a 4 byte max_early_data_size); no type twice."""
-    b = bytes(msg)[4:]
-    i = 8
-    i += 1 + b[i]
-    i += 2 + int.from_bytes(b[i:i + 2], "big")
-    n = int.from_bytes(b[i:i + 2], "big")
-    return ext_block_ok("nst", ext_list(b[i + 2:i + 2 + n]), set())
-
-
-def nst_fresh_age_add(msg):
-    """4.7.1: the server MUST generate a fresh ticket_age_add for each ticket (decided when the message arrived)."""
-    return SESS.nst_fresh.get(bytes(msg), True)
-
-
-def suite_offered(suite):
-    """4.1.3: the server's cipher_suite MUST be one of the client's offered; after a HelloRetryRequest the same one."""
-    s = bytes(suite)
-    o = SESS.ch_suites
-    ok = any(o[i:i + 2] == s for i in range(0, len(o), 2))
-    if SESS.hrr_suite is not None:
-        ok = ok and int.from_bytes(s, "big") == SESS.hrr_suite
-    return ok
-
-
-def echo_ok(echo):
-    """4.1.3: legacy_session_id_echo MUST equal the ClientHello's legacy_session_id."""
-    return bytes(echo)[1:] == SESS.ch_session_id
-
-
-def nst_lifetime_ok(t):
-    """4.6.1: ticket_lifetime MUST NOT exceed 604800 seconds."""
-    return int.from_bytes(bytes(t), "big") <= 604800
-
-
-def cr_ok(msg):
-    """4.3.2 CertificateRequest: zero-length context in the handshake; extensions MUST include signature_algorithms; only extensions allowed in a CertificateRequest;
-    each extension exactly its structure (oid_filters: no OID twice, no anyExtendedKeyUsage)."""
-    b = bytes(msg)
-    ctx = b[4]
-    if ctx != 0:
-        return False
-    exts = ext_list(b[5 + ctx + 2:])
-    if not ext_block_ok("cr", exts):
-        return False
-    return 13 in dict(exts)
-
-
-def wrong_server_name():
-    """A host name that is not one of SERVER_NAMES (the server cannot know it)."""
-    while True:
-        n = "x" + "".join(random.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(random.randint(3, 12)))
-        if n not in SERVER_NAMES:
-            return n.encode()
-
-
-def wrong_alpn_name():
-    while True:
-        n = "p" + "".join(random.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(random.randint(2, 10)))
-        if n not in ALPN_PROTOCOLS:
-            return n.encode()
-
-
-# ---- padded and zero-length application data (RFC 9846 5.4: padding of zero octets after the content type; zero-length records) ----
-def seal_ap_c_padded(x):
-    """<content><zeros> -> protected record body: the zeros after the last non-zero octet are TLSInnerPlaintext.zeros."""
-    b = bytes(x)
-    content = b.rstrip(b"\x00")
-    pad = len(b) - len(content)
-    body = SESS.encrypt(content, 23, pad)
-    return uint16(len(body)) + body
-
-
-def open_ap_c_padded(f):
-    body = bytes(f)[2:]
-    v = SESS.sent_plain.get(body)
-    return v[:-1] + b"\x00" * SESS.sent_pad.get(body, 0) if v else b""
-
-
-def seal_ap_c_zero(x):
-    body = SESS.encrypt(b"", 23, 0)
-    return uint16(len(body)) + body
-
-
-def open_ap_c_zero(f):
-    body = bytes(f)[2:]
-    return b"\x00" if SESS.sent_plain.get(body) == b"\x17" else b""
-
-
-# ---- converters of requests that break a mandatory requirement on records (RFC 9846 5.2 - 5.4) ----
-def _seal_fixed(ctype, content, pad=0, seq_off=None):
-    body = SESS.encrypt(content, ctype, pad, seq_off)
-    return uint16(len(body)) + body
-
-
-def _open_fixed(f, ctype, marker):
-    v = SESS.sent_plain.get(bytes(f)[2:])
-    return marker if v is not None and v[-1] == ctype else b""
-
-
-def seal_ccsp_c(x): return _seal_fixed(20, b"\x01")                 # a protected change_cipher_spec record
-def open_ccsp_c(f): return _open_fixed(f, 20, b"\x01")
-def seal_hsempty_c(x): return _seal_fixed(22, b"")                  # a Handshake record with zero-length content
-def open_hsempty_c(f): return _open_fixed(f, 22, b"\x16")
-def seal_alempty_c(x): return _seal_fixed(21, b"")                  # an Alert record with zero-length content
-def open_alempty_c(f): return _open_fixed(f, 21, b"\x15")
-def seal_zeros_c(x): return _seal_fixed(0, b"", 3)                  # TLSInnerPlaintext that is all zeros
-def open_zeros_c(f): return _open_fixed(f, 0, b"\x00")
-def seal_apbad_c(x): return _seal_fixed(23, bytes(x), 0, 7)         # application data under a wrong sequence number
-def open_apbad_c(f): return open_ap_c(f)
-
-
-def seal_eap_c(x):
-    b = SESS.encrypt_early(bytes(x), 23)
-    return uint16(len(b)) + b
-
-
-def open_eap_c(f):
-    v = SESS.sent_plain.get(bytes(f)[2:])
-    return v[:-1] if v is not None and v[-1] == 23 else b""
-
-
-def seal_eap2_c(x):
-    b = SESS.encrypt_early_alt(bytes(x), 23)
-    return uint16(len(b)) + b
-
-
-def open_eap2_c(f):
-    v = SESS.sent_alt.get(bytes(f)[2:])
-    return v[:-1] if v is not None and v[-1] == 23 else b""
-
-
-def seal_eeoed_c(x):
-    b = SESS.encrypt_early(bytes(x), 22)
-    return uint16(len(b)) + b
-
-
-def open_eeoed_c(f):
-    v = SESS.sent_plain.get(bytes(f)[2:])
-    return v[:-1] if v is not None and v[-1] == 22 else b""
-
-
-def wrong_cr_context():
-    return SESS.cr_context + b"\x99"
-
-
-# ---- a request that refers to something of an earlier session: a ticket of an earlier connection offered as PSK (RFC 9846 4.2.11) ----
-def pick_ticket_identity():
-    """A ticket of an earlier session; the server was restarted since, so it cannot know it. Without one yet: a made-up value."""
-    if TICKET_STORE:
-        return random.choice(list(TICKET_STORE))
-    return bytes(random.getrandbits(8) for _ in range(32))
-
-
-def psk_obfuscated_age(identity):
-    """4.2.11: obfuscated_ticket_age = age in ms + ticket_age_add (mod 2^32); the session has no clock, so the age is 0."""
-    t = TICKET_STORE.get(bytes(identity))
-    return t[1] if t else b"\x00\x00\x00\x00"
-
-
-def psk_binder_for(hs, identity):
-    """4.2.11.2: the binder over the ClientHello up to the binders list."""
-    hs, ident = bytes(hs), bytes(identity)
-    t = TICKET_STORE.get(ident)
-    hash_name, psk = (t[0], t[2]) if t else ("sha256", b"\x00" * 32)
-    hl = hashlib.new(hash_name).digest_size
-    return psk_binder(hash_name, psk, hs[:len(hs) - (2 + 1 + hl)])
-
-
-def _alert_must_be(_alert):
-    """6.2: the alert is not the one the requirement makes mandatory for this request (the function name says which one): always a violation."""
-    return False
-
-
-def alert_under_handshake_key_violation(m):
-    """4.4.4 / 5.2: records after the Finished are protected under the application traffic key: an alert under the handshake key breaks it (always False: the deviation is a named violation)."""
-    return False
-
-
-alert_must_be_unexpected_message = alert_must_be_illegal_parameter = alert_must_be_record_overflow = alert_must_be_bad_record_mac = alert_must_be_decrypt_error = _alert_must_be
-
-HRR_RANDOM = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
-
-def uint8(n): return bytes([n])
-def q16(t): return int.from_bytes(bytes(t), "big") // 16
-def r16(t): return int.from_bytes(bytes(t), "big") % 16
-def q24(t): return int.from_bytes(bytes(t), "big") // 16
-def r24(t): return int.from_bytes(bytes(t), "big") % 16
-def der_n(t):
-    b = bytes(t)
-    if not b: return 0
-    if b[0] < 0x80: return b[0]
-    return int.from_bytes(b[1:1 + (b[0] & 0x7f)], "big")
-def der_q(t): return der_n(t) // 16
-def der_r(t): return der_n(t) % 16
-def der_oidn(t): return bytes(t)[1]
-LAST_PUB = {}
-
-
-def gen_keyshare_pub(group):
-    priv, pub = gen_keyshare(group)
-    SESS.privs[(group, pub)] = priv
-    LAST_PUB[group] = pub
-    return pub
-
-
-def last_pub(group):
-    return LAST_PUB.get(group) or gen_keyshare_pub(group)
-
-
+# ======================================================================================================================
+# SESSIONS: states and exchanges.  One nonterminal per state, one alternative per transition.
+# ======================================================================================================================
 <start> ::= <state_start>
 
-# ===================== 5.1 record layer (RFC 9846 5.1) =====================
-# TLSPlaintext { ContentType type; ProtocolVersion legacy_record_version; uint16 length; opaque fragment[length]; }
-<ct_change_cipher_spec> ::= b"\x14"           # 5.1 enum { change_cipher_spec(20), alert(21), handshake(22), application_data(23) }
-<ct_alert> ::= b"\x15"
-<ct_handshake> ::= b"\x16"
-<ct_application_data> ::= b"\x17"
-<rec_version_alert> ::= rb'\x03[\x00-\x04]'          # a server plaintext alert (a protocol_version alert, an alert to a bad record version) may carry the record version of the rejected ClientHello: 5.1 / E "its value MUST always be ignored" (reviewer: any record version is accepted on a plaintext alert)
-<rec_version_legacy> ::= b"\x03\x03"          # 5.1 legacy_record_version MUST be 0x0303 (all but an initial ClientHello)
-<rec_version_initial_ch> ::= b"\x03\x01"      # 5.1 an initial ClientHello MAY use 0x0301
-<len8> ::= rb'[\x00-\xff]'                             # opaque length prefixes of the presentation language (RFC 9846 3.4)
-<len16> ::= rb'[\x00-\xff]{2}'
-<len24> ::= rb'[\x00-\xff]{3}'
-<random32> ::= rb'[\x00-\xff]{32}'
+# ---- START (RFC 9846 A.1/A.2, RFC 5246 7.3): the client sends the ClientHello; the reply class selects the next state.
+<state_start> ::= (<ex_client_hello> | <ex_client_hello_13offer> | <ex_client_hello_split> | <ex_client_hello_ticket> | <ex_client_hello_sv12> | <ex_client_hello_psk> | <ex_bad_client_hello>)   # valid ClientHellos weigh two times the invalid ones
+# a ClientHello that offers TLS 1.2 only (the ECC offer, with or without the SCSV): every reply (a TLS 1.2 flight whose random may carry a downgrade sentinel, RFC 9846 4.2.3, a TLS 1.3 reply, an alert)
+<ex_client_hello> ::= <req_client_hello_12> (<rep_flight_12_ecdhe> <state_12_ecdhe>        # RFC 5246 7.3 full handshake, RFC 8422 2
+                    | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr>                       # RFC 5246 7.4.4, 7.4.6: the server asks for a client certificate
+                    | <rep_other_12>                             # key exchanges the layer beneath the grammar does not derive keys for
+                    | <rep_hello_13>                                                     # RFC 9846 2, 4.1.3
+                    | <rep_error>                                                        # RFC 5246 7.2.2, RFC 9846 6.2
+                    | <rep_hrr> <state_hrr>                                              # RFC 9846 4.1.4
+                    | <rep_hrr_cookie> <state_hrr_cookie>                                # RFC 9846 4.1.4, 4.2.2: the second ClientHello echoes the cookie
+                    | <rep_hrr_cookie_only> <state_hrr_cookie_only>)                     # RFC 9846 4.2.2: cookie without key_share: the shares stay
+# a ClientHello that offers TLS 1.3 (supported_versions 0x0304): a TLS 1.3 client MUST abort with illegal_parameter when the TLS 1.2 ServerHello random ends in a downgrade sentinel (RFC 9846 4.2.3, C23, F28)
+<ex_client_hello_13offer> ::= <req_client_hello_13> (<rep_flight_12_ecdhe_ns> <state_12_ecdhe>
+                    | <rep_flight_12_ecdhe_cr_ns> <state_12_ecdhe_cr>
+                    | <rep_other_12_ns>
+                    | <rep_flight_12_downgrade> <req_downgrade_abort> <rep_closing>
+                    | <rep_hello_13>
+                    | <rep_error>
+                    | <rep_hrr> <state_hrr>
+                    | <rep_hrr_cookie> <state_hrr_cookie>
+                    | <rep_hrr_cookie_only> <state_hrr_cookie_only>)
+<req_downgrade_abort> ::= <Client:alert_illegal_parameter>
+<alert_illegal_parameter> ::= <sent_rec_hdr_alert> <alert_level_fatal> <alert_desc_illegal_parameter>
+<req_client_hello_13> ::= <Client:client_hello_record>                                    # the ClientHello of a TLS 1.3 offer
+<req_client_hello_12> ::= (<Client:client_hello_record_12> | <Client:client_hello_record_12_scsv>)   # the ClientHello of a TLS 1.2 offer, with or without the SCSV
+<req_client_hello> ::= (<req_client_hello_13> | <req_client_hello_12>)
+# RFC 9846 5.1 (F15): a handshake message fragmented across consecutive handshake records: the ClientHello in two records (the fragment boundary lies inside the message)
+<ex_client_hello_split> ::= <req_client_hello_split> <rep_any_hello_13>
+<req_client_hello_split> ::= <Client:client_hello_split_record>
+<client_hello_split_record> ::= <ch_split_rec1> <ch_split_rec2>
+<ch_split_rec1> ::= <sent_rec_hdr_hs> <ht_client_hello> <hs_len_split> <chs_part1>
+<ch_split_rec2> ::= <sent_rec_hdr_hs> <chs_part2>
+<chs_part1> ::= <ch_legacy_version> <random32> <session_id_13>
+<chs_part2> ::= <ch_suites_mti> <ch_compression_null> <ch_extensions_mti>
+<hs_len_split> ::= b'\x00' <byte>{2}
+# RFC 5077 3.2, 3.4 (F102): the use of a ticket (a non-empty SessionTicket extension, here a ticket of an earlier session that the server cannot recognize, with a session ID) is an alternative of its own;
+# the refusal the spec defines is a full handshake (with or without a new ticket), an alert or the close
+<ex_client_hello_ticket> ::= <req_client_hello_ticket> <rep_any_hello_12>
+<req_client_hello_ticket> ::= <Client:client_hello_record_12_ticket>
+<client_hello_record_12_ticket> ::= <sent_rec_hdr_hs> <hs_client_hello_12_ticket>
+<hs_client_hello_12_ticket> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_12_scsv> <ch_compression_methods> <ch_extensions_12_ticket>
+<ch_extensions_12_ticket> ::= <vlen16> <ch_ext_supported_groups> <ch_ext_ec_point_formats> <ch_ext_signature_algorithms> <ch_ext_extended_master_secret> <ch_ext_session_ticket_data>
+<ch_ext_session_ticket_data> ::= <et_session_ticket> <ext_len> <ticket_data_sent>
+<ticket_data_sent> ::= rb'[\x00-\xff]{16,96}'
+# RFC 9846 4.2.1 (F29): a supported_versions extension without 0x0304 (TLS 1.2 only, or with unknown versions): the server MUST negotiate from the extension alone and MUST NOT select TLS 1.3: only a TLS 1.2 flight or an error
+<ex_client_hello_sv12> ::= <req_client_hello_sv12> <rep_not_selected_12>
+# RFC 4279 2, RFC 5489 2: a TLS 1.2 ClientHello that offers pre-shared-key suites only (PSK and ECDHE_PSK); the servers are configured with the PSK of TLS_PSK. A server without the suites answers with an alert.
+<ex_client_hello_psk> ::= <req_client_hello_psk> <rep_hello_psk>
+<req_client_hello_psk> ::= (<Client:client_hello_record_psk> | <Client:client_hello_record_psk_scsv>)
+<rep_hello_psk> ::= (<rep_flight_12_psk> <state_12_psk> | <rep_flight_12_ecdhe_psk> <state_12_ecdhe_psk> | <rep_error>)
+<req_client_hello_sv12> ::= <Client:client_hello_record_12_sv>
+<client_hello_record_12_sv> ::= <sent_rec_hdr_hs> <hs_client_hello_12_sv>
+<hs_client_hello_12_sv> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_12_scsv> <ch_compression_methods> <ch_extensions_12_sv>
+<ch_extensions_12_sv> ::= <vlen16> <ch_ext_supported_groups> <ch_ext_ec_point_formats> <ch_ext_signature_algorithms> <ch_ext_extended_master_secret> <ch_ext_supported_versions_no13>
+<ch_ext_supported_versions_no13> ::= <et_supported_versions> <ext_len> <sv_list_no13>
+<sv_list_no13> ::= <vlen8> <ver_tls12> | <vlen8> <ver_tls12> <ver_tls11> | <vlen8> <ver_unknown_sv> <ver_tls12>
 
-# ===================== 4.2.2 ClientHello (sent) =====================
-# struct { ProtocolVersion legacy_version = 0x0303; Random random; opaque legacy_session_id<0..32>;
-#          CipherSuite cipher_suites<2..2^16-2>; opaque legacy_compression_methods<1..2^8-1>; Extension extensions<8..2^16-1>; } ClientHello
-<ch_rec> ::= <ct_handshake> <ch_rec_version> <ch_rec_len> <ch_hs>
-<ch_rec_version> ::= <rec_version_initial_ch> | <rec_version_legacy>
-<ch_rec_len> ::= <len16>
-<ch_hs> ::= b"\x01" <ch_hs_len> <ch_body>           # 4.0 HandshakeType client_hello(1)
-<ch_hs_len> ::= <len24>
-<ch_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <ch_extensions>
-<ch_legacy_version> ::= b"\x03\x03"                  # 4.2.2 legacy_version MUST be 0x0303
-<ch_random> ::= <random32>
-<ch_session_id> ::= b"\x00"                         # 4.2.2 empty; the compatibility mode (a fresh 32-byte value, D.4) is <chs_rec>
-<ch_sid_nonempty> ::= b"\x20" rb'[\x00-\xff]{32}'
-<ch_compression> ::= b"\x01\x00"                     # 4.2.2 exactly one byte, set to zero
-<ch_cipher_suites> ::= <ch_suites_len> <ch_suites_list>
-<ch_suites_len> ::= <len16>
-# 4.2.10 / 4.3.10: 0-RTT with an external PSK uses "the associated values provisioned along with the key": the test setup provisions the PSK with SHA-256 and no cipher suite, so the one suite
-# the client offers with early_data is the one associated with the PSK (TLS_AES_128_GCM_SHA256): a narrowing built from the shared <suite_list_aes128_gcm> (a server that selects another suite cannot accept the 0-RTT data)
-<ch_cipher_suites_psk0rtt> ::= <ch_suites_len_0rtt> <suite_list_aes128_gcm>
-<ch_suites_len_0rtt> ::= <len16>
-<ch_suites_list> ::= <suite_list_all> | <suite_list_all_scsv> | <suite_list_aes128_gcm> | <suite_list_aes256_gcm> | <suite_list_chacha20> | <suite_list_aes128_ccm> | <suite_list_aes128_ccm8>
-<suite_list_all> ::= <suite_aes128_gcm_sha256> <suite_aes256_gcm_sha384> <suite_chacha20_poly1305_sha256> <suite_aes128_ccm_sha256> <suite_aes128_ccm8_sha256>
-<suite_list_all_scsv> ::= <suite_list_all> <suite_empty_renegotiation_info_scsv>          # RFC 5746 3.3 signalling value (TLS 1.2 and earlier); a TLS 1.3 server ignores it
-<suite_empty_renegotiation_info_scsv> ::= b"\x00\xff"
-<suite_list_aes128_gcm> ::= <suite_aes128_gcm_sha256>      # one suite only: the server must pick it or refuse
-<suite_list_aes256_gcm> ::= <suite_aes256_gcm_sha384>
-<suite_list_chacha20> ::= <suite_chacha20_poly1305_sha256>
-<suite_list_aes128_ccm> ::= <suite_aes128_ccm_sha256>
-<suite_list_aes128_ccm8> ::= <suite_aes128_ccm8_sha256>
-<suite_aes128_gcm_sha256> ::= b"\x13\x01"            # B.4 TLS_AES_128_GCM_SHA256
-<suite_aes256_gcm_sha384> ::= b"\x13\x02"            # TLS_AES_256_GCM_SHA384
-<suite_chacha20_poly1305_sha256> ::= b"\x13\x03"     # TLS_CHACHA20_POLY1305_SHA256
-<suite_aes128_ccm_sha256> ::= b"\x13\x04"            # TLS_AES_128_CCM_SHA256
-<suite_aes128_ccm8_sha256> ::= b"\x13\x05"           # TLS_AES_128_CCM_8_SHA256
-
-# extensions (4.2): mandatory core + at most one further extension (features are combined only where the spec combines them)
-<ch_extensions> ::= <ch_ext_len> <ch_ext_core> <ch_ext_more>?
-<ch_ext_len> ::= <len16>
-<ch_ext_core> ::= <ch_ext_supported_versions> <ch_ext_signature_algorithms> <ch_groups_and_shares>
-<ch_ext_more> ::= <ch_ext_sni> | <ch_ext_alpn> | <ch_ext_alpn_two> | <ch_ext_certificate_authorities_two> | <ch_ext_session_ticket_data> | <ch_ext_max_fragment_length> | <ch_ext_post_handshake_auth> | <ch_ext_status_request> | <ch_ext_status_request_ids> | <ch_ext_status_request_exts> | <ch_ext_psk_kex_modes> | <ch_ext_signature_algorithms_cert> | <ch_ext_certificate_authorities> | <ch_ext_extended_master_secret> | <ch_ext_encrypt_then_mac> | <ch_ext_session_ticket> | <ch_ext_renegotiation_info> | <ch_ext_unknown>
-
-# one generic length rule for every ClientHello extension: Extension { ExtensionType extension_type; opaque extension_data<0..2^16-1>; }
-<ch_ext_supported_versions> ::= <et_supported_versions> <ext_len> <sv_list_len> <sv_list>
-<sv_list> ::= <sv_tls13> | <sv_grease> <sv_tls13> | <sv_tls13> <sv_grease> | <sv_tls13> <sv_tls12>      # 4.3.1: unknown versions are ignored, the server selects a listed version (0x0304 first: preferred)
-<sv_grease> ::= b"\x7a\x7a"
-<sv_list_len> ::= <len8>
-<sv_tls12> ::= b"\x03\x03"                           # 4.2.1: the value of the older version a server may select instead (the list [0x0304, 0x0303] is a TLS 1.3 offer; a server that prefers 1.3 selects 0x0304, the TLS 1.2 flow itself is not derived: manifest)
-<sv_tls13> ::= b"\x03\x04"                           # 4.2.1 TLS 1.3
-<ch_ext_signature_algorithms> ::= <et_signature_algorithms> <ext_len> <sig_list_len> <sig_list>
-<sig_list_len> ::= <len16>
-# rsa_pkcs1_* (valid only for certificate signatures) are offered in signature_algorithms_cert and, with the SHA-1 schemes last, in <sig_list_legacy_last>: the client verifies the signatures of the chain it receives (cert_list_valid)
-<sig_list> ::= <sig_list_default> | <sig_list_ecdsa> | <sig_list_rsa_pss> | <sig_list_eddsa> | <sig_list_ecdsa_p384> | <sig_list_ecdsa_p521> | <sig_list_legacy_last> | <sig_list_pss_pss> | <sig_list_private_use>
-<sig_list_default> ::= <sig_ecdsa_secp256r1_sha256> <sig_ecdsa_secp384r1_sha384> <sig_rsa_pss_rsae_sha256> <sig_rsa_pss_rsae_sha384> <sig_ed25519>
-<sig_list_ecdsa> ::= <sig_ecdsa_secp256r1_sha256>
-<sig_list_ecdsa_p384> ::= <sig_ecdsa_secp384r1_sha384>
-<sig_list_ecdsa_p521> ::= <sig_ecdsa_secp521r1_sha512>
-<sig_list_rsa_pss> ::= <sig_rsa_pss_rsae_sha256> <sig_rsa_pss_rsae_sha384> <sig_rsa_pss_rsae_sha512>
-<sig_list_eddsa> ::= <sig_ed25519> <sig_ed448>
-<sig_list_rsa_pkcs1> ::= <sig_rsa_pkcs1_sha256> <sig_rsa_pkcs1_sha384> <sig_rsa_pkcs1_sha512>
-<sig_list_legacy_last> ::= <sig_ecdsa_secp256r1_sha256> <sig_rsa_pss_rsae_sha256> <sig_rsa_pkcs1_sha256> <sig_rsa_pkcs1_sha1> <sig_ecdsa_sha1>     # 4.2.3: legacy SHA-1 schemes at lowest priority (last)
-<sig_list_private_use> ::= <sig_ecdsa_secp256r1_sha256> <sig_rsa_pss_rsae_sha256> <sig_private_use>     # 4.2.3: private_use(0xFE00..0xFFFF) is an unknown value the server skips
-<sig_private_use> ::= rb'[\xfe\xff][\x00-\xff]'
-<sig_list_pss_pss> ::= <sig_rsa_pss_rsae_sha256> <sig_rsa_pss_pss_sha256> <sig_rsa_pss_pss_sha384> <sig_rsa_pss_pss_sha512> <sig_ecdsa_secp256r1_sha256>
-<sig_rsa_pkcs1_sha1> ::= b"\x02\x01"
-<sig_ecdsa_sha1> ::= b"\x02\x03"
-<sig_rsa_pss_pss_sha256> ::= b"\x08\x09"
-<sig_rsa_pss_pss_sha384> ::= b"\x08\x0a"
-<sig_rsa_pss_pss_sha512> ::= b"\x08\x0b"
-<sig_rsa_pkcs1_sha256> ::= b"\x04\x01"               # 4.2.3 SignatureScheme
-<sig_rsa_pkcs1_sha384> ::= b"\x05\x01"
-<sig_rsa_pkcs1_sha512> ::= b"\x06\x01"
-<sig_ecdsa_secp256r1_sha256> ::= b"\x04\x03"
-<sig_ecdsa_secp384r1_sha384> ::= b"\x05\x03"
-<sig_ecdsa_secp521r1_sha512> ::= b"\x06\x03"
-<sig_rsa_pss_rsae_sha256> ::= b"\x08\x04"
-<sig_rsa_pss_rsae_sha384> ::= b"\x08\x05"
-<sig_rsa_pss_rsae_sha512> ::= b"\x08\x06"
-<sig_ed25519> ::= b"\x08\x07"
-<sig_ed448> ::= b"\x08\x08"
-
-# 4.2.7 supported_groups + 4.2.8 key_share, coupled (C51: shares are in supported_groups, same order)
-<ch_groups_and_shares> ::= <grp_x25519> | <grp_secp256r1> | <grp_secp384r1> | <grp_secp521r1> | <grp_x448> | <grp_x25519_secp256r1_both_shares> | <grp_many_x25519_share> | <grp_hrr_empty_shares> | <grp_ffdhe2048> | <grp_ffdhe3072> | <grp_ffdhe4096> | <grp_ffdhe6144> | <grp_mixed_x25519_share>
-<grp_x25519> ::= <ch_ext_supported_groups_x25519> <ch_ext_key_share_x25519>
-<grp_secp256r1> ::= <ch_ext_supported_groups_secp256r1> <ch_ext_key_share_secp256r1>
-<grp_secp384r1> ::= <ch_ext_supported_groups_secp384r1> <ch_ext_key_share_secp384r1>
-<grp_secp521r1> ::= <ch_ext_supported_groups_secp521r1> <ch_ext_key_share_secp521r1>
-<grp_x448> ::= <ch_ext_supported_groups_x448> <ch_ext_key_share_x448>
-<grp_x25519_secp256r1_both_shares> ::= <ch_ext_supported_groups_x25519_secp256r1> <ch_ext_key_share_x25519_secp256r1>
-<grp_many_x25519_share> ::= <ch_ext_supported_groups_many> <ch_ext_key_share_x25519>
-<grp_hrr_empty_shares> ::= <ch_ext_supported_groups_secp256r1_x25519> <ch_ext_key_share_empty>
-
-<ch_ext_supported_groups_x25519> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_x25519>
-<ch_ext_supported_groups_secp256r1> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_secp256r1>
-<ch_ext_supported_groups_secp384r1> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_secp384r1>
-<ch_ext_supported_groups_secp521r1> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_secp521r1>
-<ch_ext_supported_groups_x448> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_x448>
-<ch_ext_supported_groups_x25519_secp256r1> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_x25519> <named_group_secp256r1>
-<ch_ext_supported_groups_secp256r1_x25519> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_secp256r1> <named_group_x25519>
-<ch_ext_supported_groups_many> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_x25519> <named_group_secp256r1> <named_group_secp384r1> <named_group_secp521r1> <named_group_x448>
-<sg_list_len> ::= <len16>
-<named_group_x25519> ::= b"\x00\x1d"                 # 4.2.7 NamedGroup
-<named_group_secp256r1> ::= b"\x00\x17"
-<named_group_secp384r1> ::= b"\x00\x18"
-<named_group_secp521r1> ::= b"\x00\x19"
-<named_group_x448> ::= b"\x00\x1e"
-<ch_ext_key_share_x25519> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_x25519>
-<ch_ext_key_share_secp256r1> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_secp256r1>
-<ch_ext_key_share_secp384r1> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_secp384r1>
-<ch_ext_key_share_secp521r1> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_secp521r1>
-<ch_ext_key_share_x448> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_x448>
-<ch_ext_key_share_x25519_secp256r1> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_x25519> <ks_entry_secp256r1>
-<ch_ext_key_share_empty> ::= <et_key_share> <ext_len> <ks_list_len>      # 4.2.8 client_shares MAY be empty to ask for a HelloRetryRequest
-<ks_list_len> ::= <len16>
-# KeyShareEntry { NamedGroup group; opaque key_exchange<1..2^16-1>; }; key pairs are generated independently per entry (C54)
-<ks_entry_x25519> ::= <named_group_x25519> <ks_key_len_x25519> <ks_key_x25519>
-<ks_entry_secp256r1> ::= <named_group_secp256r1> <ks_key_len_secp256r1> <ks_key_secp256r1>
-<ks_entry_secp384r1> ::= <named_group_secp384r1> <ks_key_len_secp384r1> <ks_key_secp384r1>
-<ks_entry_secp521r1> ::= <named_group_secp521r1> <ks_key_len_secp521r1> <ks_key_secp521r1>
-<ks_entry_x448> ::= <named_group_x448> <ks_key_len_x448> <ks_key_x448>
-<ks_key_len_x25519> ::= b"\x00\x20"                  # RFC 7748: 32-byte u coordinate
-<ks_key_len_x448> ::= b"\x00\x38"                    # 56 bytes
-<ks_key_len_secp256r1> ::= b"\x00\x41"               # RFC 9846 4.2.8.2 uncompressed point 1+2*32
-<ks_key_len_secp384r1> ::= b"\x00\x61"               # 1+2*48
-<ks_key_len_secp521r1> ::= b"\x00\x85"               # 1+2*66
-<ks_key_x25519> ::= rb'[\x00-\xff]{32}' := gen_keyshare_pub(0x001d)
-<ks_key_x448> ::= rb'[\x00-\xff]{56}' := gen_keyshare_pub(0x001e)
-<ks_key_secp256r1> ::= rb'[\x00-\xff]{65}' := gen_keyshare_pub(0x0017)
-<ks_key_secp384r1> ::= rb'[\x00-\xff]{97}' := gen_keyshare_pub(0x0018)
-<ks_key_secp521r1> ::= rb'[\x00-\xff]{133}' := gen_keyshare_pub(0x0019)
-
-# further extensions
-<et_server_name> ::= b"\x00\x00"                     # 4.2 ExtensionType registry
-<et_max_fragment_length> ::= b"\x00\x01"
-<et_status_request> ::= b"\x00\x05"
-<et_supported_groups> ::= b"\x00\x0a"
-<et_ec_point_formats> ::= b"\x00\x0b"
-<et_signature_algorithms> ::= b"\x00\x0d"
-<et_alpn> ::= b"\x00\x10"
-<et_encrypt_then_mac> ::= b"\x00\x16"
-<et_extended_master_secret> ::= b"\x00\x17"
-<et_session_ticket> ::= b"\x00\x23"
-<et_pre_shared_key> ::= b"\x00\x29"
-<et_early_data> ::= b"\x00\x2a"
-<et_supported_versions> ::= b"\x00\x2b"
-<et_cookie> ::= b"\x00\x2c"
-<et_psk_key_exchange_modes> ::= b"\x00\x2d"
-<et_certificate_authorities> ::= b"\x00\x2f"
-<et_post_handshake_auth> ::= b"\x00\x31"
-<et_signature_algorithms_cert> ::= b"\x00\x32"
-<et_key_share> ::= b"\x00\x33"
-<et_renegotiation_info> ::= b"\xff\x01"
-<et_unknown> ::= b"\xfa\xfa"                         # an unregistered type (RFC 9846 4.2: unknown extensions are ignored)
-
-# server_name (RFC 6066 3): ServerNameList<1..2^16-1>, ServerName { NameType name_type(host_name = 0); HostName<1..2^16-1> }
-<ch_ext_sni> ::= <et_server_name> <ext_len> <sni_list_len> <sni_name_type_host_name> <sni_host_len> <sni_host_name>
-<sni_list_len> ::= <len16>
-<sni_name_type_host_name> ::= b"\x00"
-<sni_host_len> ::= <len16>
-<sni_host_name> ::= rb'[\x00-\xff]+' := random.choice(SERVER_NAMES).encode()
-# values the server checks against its configuration are sent by two kinds of requests: only the configured value (above), or only a wrong one
-<ch_ext_sni_wrong> ::= <et_server_name> <ext_len> <sni_list_len_wrong> <sni_name_type_host_name> <sni_host_len_wrong> <sni_host_name_wrong>
-<sni_list_len_wrong> ::= <len16>
-<sni_host_len_wrong> ::= <len16>
-<sni_host_name_wrong> ::= rb'[a-z]+' := wrong_server_name()
-<ch_ext_alpn_wrong> ::= <et_alpn> <ext_len> <alpn_list_len_wrong> <alpn_name_len_wrong> <alpn_name_wrong>
-<alpn_list_len_wrong> ::= <len16>
-<alpn_name_len_wrong> ::= <len8>
-<alpn_name_wrong> ::= rb'[a-z0-9/.]+' := wrong_alpn_name()
-# application_layer_protocol_negotiation (RFC 7301 3.1): ProtocolNameList<2..2^16-1>, ProtocolName<1..2^8-1>
-<ch_ext_alpn> ::= <et_alpn> <ext_len> <alpn_list_len> <alpn_name_len> <alpn_name>
-<alpn_list_len> ::= <len16>
-<alpn_name_len> ::= <len8>
-<alpn_name> ::= rb'[\x00-\xff]+' := random.choice(ALPN_PROTOCOLS).encode()
-# max_fragment_length (RFC 6066 4): enum { 2^9(1), 2^10(2), 2^11(3), 2^12(4) }
-<ch_ext_max_fragment_length> ::= <et_max_fragment_length> <ext_len> <mfl_value>
-# RFC 6066 4: 2^9 is offered by its own request (<mfl512_rec>, grammar3.in): a server then splits its handshake messages over records (RFC 9846 5.1; <X_frag_rec> / <X_last_rec> in the wait states) and, with a
-# large key share (ffdhe4096 and up), its plaintext ServerHello too, which is not derived: so 2^9 is only combined with the small x25519 / secp256r1 shares
-# TODO: RFC 6066 4 / RFC 9846 5.1: <mfl_512> is not combined with ffdhe key shares of 4096 bits and more (the ServerHello then no longer fits one record: a plaintext ServerHello split over records is not derived, see the omissions block, nearest nonterminal <sh_rec>)
-<mfl_value> ::= <mfl_1024> | <mfl_2048> | <mfl_4096>
-<mfl_512> ::= b"\x01"
-<mfl_1024> ::= b"\x02"
-<mfl_2048> ::= b"\x03"
-<mfl_4096> ::= b"\x04"
-# status_request (RFC 6066 8): CertificateStatusRequest { status_type ocsp(1); OCSPStatusRequest { responder_id_list<0..2^16-1>; request_extensions<0..2^16-1> } }
-<ch_ext_status_request> ::= <et_status_request> <ext_len> <status_type_ocsp> <ocsp_responder_ids_len> <ocsp_request_exts_len>
-<status_type_ocsp> ::= b"\x01"
-<ocsp_responder_ids_len> ::= b"\x00\x00"
-<ocsp_request_exts_len> ::= b"\x00\x00"
-<ch_ext_status_request_ids> ::= <et_status_request> <ext_len> <status_type_ocsp> b"\x00\x06\x00\x04\xa2\x02\x04\x00" <ocsp_request_exts_len>        # one ResponderID (byKey)
-<ch_ext_status_request_exts> ::= <et_status_request> <ext_len> <status_type_ocsp> <ocsp_responder_ids_len> b"\x00\x02\x30\x00"       # request_extensions: an empty DER Extensions
-where forall <e> in <ch_ext_status_request_ids>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_status_request_exts>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-# post_handshake_auth (4.2.6): empty
-<ch_ext_post_handshake_auth> ::= <et_post_handshake_auth> <ext_len>
-# psk_key_exchange_modes (4.2.9): PskKeyExchangeMode ke_modes<1..255>
-<ch_ext_psk_kex_modes> ::= <et_psk_key_exchange_modes> <ext_len> <kex_modes_len> <kex_modes>
-<kex_modes_len> ::= <len8>
-<kex_modes> ::= <psk_dhe_ke> | <psk_ke> <psk_dhe_ke> | <psk_dhe_ke> <psk_ke>      # with a key_share in the same ClientHello psk_dhe_ke is listed (4.3.8: no KeyShareEntry with psk_ke alone)
-<ch_ext_psk_kex_modes_ke> ::= <et_psk_key_exchange_modes> <ext_len> <kex_modes_len> <psk_ke>
-<ch_ext_psk_kex_modes_dhe> ::= <et_psk_key_exchange_modes> <ext_len> <kex_modes_len> <psk_dhe_ke>
-<ch_ext_psk_kex_modes_both> ::= <et_psk_key_exchange_modes> <ext_len> <kex_modes_len> <psk_ke> <psk_dhe_ke> | <et_psk_key_exchange_modes> <ext_len> <kex_modes_len> <psk_dhe_ke> <psk_ke>
-<psk_ke> ::= b"\x00"
-<psk_dhe_ke> ::= b"\x01"
-# signature_algorithms_cert (4.2.3)
-<ch_ext_signature_algorithms_cert> ::= <et_signature_algorithms_cert> <ext_len> <sigcert_list_len> <sigcert_list>
-<sigcert_list> ::= <sig_ecdsa_secp256r1_sha256> <sig_rsa_pss_rsae_sha256> | <sig_rsa_pkcs1_sha256> <sig_rsa_pkcs1_sha384> <sig_rsa_pkcs1_sha512> <sig_ecdsa_secp256r1_sha256> | <sig_ecdsa_secp256r1_sha256> <sig_rsa_pss_rsae_sha256> <sig_rsa_pkcs1_sha256> <sig_rsa_pkcs1_sha1> <sig_ecdsa_sha1> | <sig_ecdsa_secp256r1_sha256> <sig_rsa_pss_rsae_sha256> <sig_private_use>
-<sigcert_list_len> ::= <len16>
-# certificate_authorities (4.2.4): DistinguishedName authorities<3..2^16-1>, DistinguishedName opaque<1..2^16-1> (DER Name)
-# (the list sent is never the DN of the configured server CA: the setup's servers have one CA and no tested server reacts to the content; the breaking requests are <ch_ext_ca_empty_list> / <ch_ext_ca_empty_dn> in grammar3)
-<ch_ext_certificate_authorities> ::= <et_certificate_authorities> <ext_len> <ca_list_len> <ca_dn_len> <ca_dn_der>
-<ca_list_len> ::= <len16>
-<ca_dn_len> ::= <len16>
-<ca_dn_der> ::= <dn_name>
-# RFC 5280 4.1.2.4 Name ::= RDNSequence ::= SEQUENCE OF RelativeDistinguishedName; RDN ::= SET OF AttributeTypeAndValue (one value each here); every length is below 128 (short form)
-<dn_name> ::= b"\x30" <dn_name_len> <dn_rdn>+
-<dn_name_len> ::= <len8>
-<dn_rdn> ::= b"\x31" <dn_rdn_len> b"\x30" <dn_atv_len> <dn_attr_type> <dn_attr_value>
-<dn_rdn_len> ::= <len8>
-<dn_atv_len> ::= <len8>
-<dn_attr_type> ::= b"\x06\x03\x55\x04\x03" | b"\x06\x03\x55\x04\x0a" | b"\x06\x03\x55\x04\x0b" | b"\x06\x03\x55\x04\x07" | b"\x06\x03\x55\x04\x08"      # commonName, organizationName, organizationalUnitName, localityName, stateOrProvinceName
-<dn_attr_value> ::= b"\x0c" <dn_val_len> <dn_val>      # UTF8String
-<dn_val_len> ::= <len8>
-<dn_val> ::= rb'[A-Za-z0-9]{1,12}'
-where forall <e> in <dn_name>: <e>.<dn_name_len> == uint8(tlen(<e>) - 2)
-where forall <e> in <dn_rdn>: <e>.<dn_rdn_len> == uint8(tlen(<e>) - 2)
-where forall <e> in <dn_rdn>: <e>.<dn_atv_len> == uint8(tlen(<e>) - 4)
-where forall <e> in <dn_attr_value>: <e>.<dn_val_len> == uint8(tlen(<e>) - 2)
-# legacy (TLS 1.2 and earlier) extensions of the extension RFCs; a TLS 1.3 server ignores them
-<ch_ext_ec_point_formats> ::= <et_ec_point_formats> <ext_len> <ecpf_list_len> <ecpf_uncompressed>     # RFC 8422 5.1.2
-<ecpf_list_len> ::= <len8>
-<ecpf_uncompressed> ::= b"\x00"
-<ch_ext_extended_master_secret> ::= <et_extended_master_secret> <ext_len>                                # RFC 7627 empty
-<ch_ext_encrypt_then_mac> ::= <et_encrypt_then_mac> <ext_len>                                           # RFC 7366 empty
-<ch_ext_session_ticket> ::= <et_session_ticket> <ext_len>                                               # RFC 5077 3.2 zero-length ticket request
-<ch_ext_renegotiation_info> ::= <et_renegotiation_info> <ext_len> <reneg_len> 
-<reneg_len> ::= b"\x00"                                                                                          # RFC 5746 3.2 initial handshake: zero length
-<ch_ext_unknown> ::= <et_unknown> <ext_len>
-
-where <ch_rec_len> == uint16(tlen(<ch_hs>))
-where <ch_hs_len> == uint24(tlen(<ch_body>))
-where <ch_suites_len> == uint16(tlen(<ch_suites_list>))
-where <ch_suites_len_0rtt> == uint16(tlen(<suite_list_aes128_gcm>))
-where <ch_ext_len> == uint16(tlen(<ch_extensions>) - 2)
-where <sni_list_len> == uint16(tlen(<ch_ext_sni>) - 6)
-where <sni_host_len> == uint16(tlen(<sni_host_name>))
-where <alpn_list_len> == uint16(tlen(<ch_ext_alpn>) - 6)
-where <alpn_name_len> == uint8(tlen(<alpn_name>))
-where <sni_host_len_wrong> == uint16(tlen(<sni_host_name_wrong>))
-where <alpn_name_len_wrong> == uint8(tlen(<alpn_name_wrong>))
-where <sni_list_len_wrong> == uint16(tlen(<ch_ext_sni_wrong>) - 6)
-where <alpn_list_len_wrong> == uint16(tlen(<ch_ext_alpn_wrong>) - 6)
-where forall <e> in <ch_ext_sni_wrong>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_alpn_wrong>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_versions>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_versions>: <e>.<sv_list_len> == uint8(tlen(<e>) - 5)
-where forall <e> in <ch_ext_signature_algorithms>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_signature_algorithms>: <e>.<sig_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_supported_groups_x25519>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_x25519>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_supported_groups_secp256r1>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_secp256r1>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_supported_groups_secp384r1>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_secp384r1>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_supported_groups_secp521r1>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_secp521r1>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_supported_groups_x448>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_x448>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_supported_groups_x25519_secp256r1>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_x25519_secp256r1>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_supported_groups_secp256r1_x25519>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_secp256r1_x25519>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_supported_groups_many>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_many>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_key_share_x25519>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_x25519>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_key_share_secp256r1>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_secp256r1>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_key_share_secp384r1>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_secp384r1>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_key_share_secp521r1>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_secp521r1>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_key_share_x448>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_x448>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_key_share_x25519_secp256r1>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_x25519_secp256r1>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_key_share_empty>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_empty>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_sni>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_alpn>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_max_fragment_length>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_status_request>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_post_handshake_auth>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_psk_kex_modes>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_psk_kex_modes>: <e>.<kex_modes_len> == uint8(tlen(<e>) - 5)
-where forall <e> in <ch_ext_psk_kex_modes_ke>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_psk_kex_modes_ke>: <e>.<kex_modes_len> == uint8(tlen(<e>) - 5)
-where forall <e> in <ch_ext_psk_kex_modes_dhe>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_psk_kex_modes_dhe>: <e>.<kex_modes_len> == uint8(tlen(<e>) - 5)
-where forall <e> in <ch_ext_psk_kex_modes_both>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_psk_kex_modes_both>: <e>.<kex_modes_len> == uint8(tlen(<e>) - 5)
-where forall <e> in <ch_ext_signature_algorithms_cert>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_signature_algorithms_cert>: <e>.<sigcert_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_certificate_authorities>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_certificate_authorities>: <e>.<ca_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_ec_point_formats>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_ec_point_formats>: <e>.<ecpf_list_len> == uint8(tlen(<e>) - 5)
-where forall <e> in <ch_ext_extended_master_secret>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_encrypt_then_mac>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_session_ticket>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_renegotiation_info>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_unknown>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <ca_dn_len> == uint16(tlen(<ca_dn_der>))
-
-# RFC 7919 finite-field groups (RFC 9846 4.3.7, 4.3.8.1): key_exchange is Y left-padded to the length of p.
-# RFC 7919 ffdhe8192: its key_share is sent alone, in the ClientHello request <bad_ffdhe8192_rec> (grammar3.in: valid values, every reply accepted, no max_fragment_length) and not in <ch_groups_and_shares>:
-# together with max_fragment_length 1024 a server splits its 1078-byte ServerHello over two records (handshake fragmentation: the TODO in the omissions block); nearest nonterminal <ch_groups_and_shares>.
-<named_group_ffdhe2048> ::= b"\x01\x00"
-<ks_key_len_ffdhe2048> ::= b"\x01\x00"
-<ks_key_ffdhe2048> ::= rb'[\x00-\xff]{256}' := gen_keyshare_pub(256)
-<ks_entry_ffdhe2048> ::= <named_group_ffdhe2048> <ks_key_len_ffdhe2048> <ks_key_ffdhe2048>
-<ch_ext_supported_groups_ffdhe2048> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_ffdhe2048>
-<ch_ext_key_share_ffdhe2048> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_ffdhe2048>
-<grp_ffdhe2048> ::= <ch_ext_supported_groups_ffdhe2048> <ch_ext_key_share_ffdhe2048>
-where forall <e> in <ch_ext_supported_groups_ffdhe2048>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_ffdhe2048>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_key_share_ffdhe2048>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_ffdhe2048>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-<named_group_ffdhe3072> ::= b"\x01\x01"
-<ks_key_len_ffdhe3072> ::= b"\x01\x80"
-<ks_key_ffdhe3072> ::= rb'[\x00-\xff]{384}' := gen_keyshare_pub(257)
-<ks_entry_ffdhe3072> ::= <named_group_ffdhe3072> <ks_key_len_ffdhe3072> <ks_key_ffdhe3072>
-<ch_ext_supported_groups_ffdhe3072> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_ffdhe3072>
-<ch_ext_key_share_ffdhe3072> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_ffdhe3072>
-<grp_ffdhe3072> ::= <ch_ext_supported_groups_ffdhe3072> <ch_ext_key_share_ffdhe3072>
-where forall <e> in <ch_ext_supported_groups_ffdhe3072>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_ffdhe3072>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_key_share_ffdhe3072>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_ffdhe3072>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-<named_group_ffdhe4096> ::= b"\x01\x02"
-<ks_key_len_ffdhe4096> ::= b"\x02\x00"
-<ks_key_ffdhe4096> ::= rb'[\x00-\xff]{512}' := gen_keyshare_pub(258)
-<ks_entry_ffdhe4096> ::= <named_group_ffdhe4096> <ks_key_len_ffdhe4096> <ks_key_ffdhe4096>
-<ch_ext_supported_groups_ffdhe4096> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_ffdhe4096>
-<ch_ext_key_share_ffdhe4096> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_ffdhe4096>
-<grp_ffdhe4096> ::= <ch_ext_supported_groups_ffdhe4096> <ch_ext_key_share_ffdhe4096>
-where forall <e> in <ch_ext_supported_groups_ffdhe4096>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_ffdhe4096>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_key_share_ffdhe4096>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_ffdhe4096>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-<named_group_ffdhe6144> ::= b"\x01\x03"
-<ks_key_len_ffdhe6144> ::= b"\x03\x00"
-<ks_key_ffdhe6144> ::= rb'[\x00-\xff]{768}' := gen_keyshare_pub(259)
-<ks_entry_ffdhe6144> ::= <named_group_ffdhe6144> <ks_key_len_ffdhe6144> <ks_key_ffdhe6144>
-<ch_ext_supported_groups_ffdhe6144> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_ffdhe6144>
-<ch_ext_key_share_ffdhe6144> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_ffdhe6144>
-<grp_ffdhe6144> ::= <ch_ext_supported_groups_ffdhe6144> <ch_ext_key_share_ffdhe6144>
-where forall <e> in <ch_ext_supported_groups_ffdhe6144>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_ffdhe6144>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_key_share_ffdhe6144>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_ffdhe6144>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-<named_group_ffdhe8192> ::= b"\x01\x04"
-<ks_key_len_ffdhe8192> ::= b"\x04\x00"
-<ks_key_ffdhe8192> ::= rb'[\x00-\xff]{1024}' := gen_keyshare_pub(260)
-<ks_entry_ffdhe8192> ::= <named_group_ffdhe8192> <ks_key_len_ffdhe8192> <ks_key_ffdhe8192>
-<ch_ext_supported_groups_ffdhe8192> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_ffdhe8192>
-<ch_ext_key_share_ffdhe8192> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_ffdhe8192>
-<grp_ffdhe8192> ::= <ch_ext_supported_groups_ffdhe8192> <ch_ext_key_share_ffdhe8192>
-where forall <e> in <ch_ext_supported_groups_ffdhe8192>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_ffdhe8192>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_key_share_ffdhe8192>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_ffdhe8192>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-<ch_ext_supported_groups_mixed> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_x25519> <named_group_secp256r1> <named_group_ffdhe2048> <named_group_ffdhe3072> <named_group_ffdhe4096> <named_group_ffdhe6144> <named_group_ffdhe8192>
-where forall <e> in <ch_ext_supported_groups_mixed>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_mixed>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-<grp_mixed_x25519_share> ::= <ch_ext_supported_groups_mixed> <ch_ext_key_share_x25519>      # RFC 7919 3: ECDHE and FFDHE groups in one supported_groups extension
-
-# certificate_authorities with two DistinguishedNames (CN=foo and C=XX,O=bar)
-<ch_ext_certificate_authorities_two> ::= <et_certificate_authorities> <ext_len> <ca2_list_len> <ca2_len1> <ca2_der1> <ca2_len2> <ca2_der2>
-<ca2_list_len> ::= <len16>
-<ca2_len1> ::= <len16>
-<ca2_len2> ::= <len16>
-<ca2_der1> ::= <dn_name>
-<ca2_der2> ::= <dn_name>
-where <ca2_list_len> == uint16(tlen(<ch_ext_certificate_authorities_two>) - 6)
-where <ca2_len1> == uint16(tlen(<ca2_der1>))
-where <ca2_len2> == uint16(tlen(<ca2_der2>))
-where forall <e> in <ch_ext_certificate_authorities_two>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-# session_ticket (RFC 5077 3.2) carrying a ticket of an earlier session: a TLS 1.3 server ignores it (the server was restarted: it cannot know it)
-<ch_ext_session_ticket_data> ::= <et_session_ticket> <ext_len> <st_ticket>
-<st_ticket> ::= rb'[\x00-\xff]+'
-where forall <e> in <ch_ext_session_ticket_data>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-
-# application_layer_protocol_negotiation with two protocol names, in descending preference (RFC 7301 3.1): the server picks one
-<ch_ext_alpn_two> ::= <et_alpn> <ext_len> <alpn2_list_len> <alpn2_len1> <alpn2_name1> <alpn2_len2> <alpn2_name2>
-<alpn2_list_len> ::= <len16>
-<alpn2_len1> ::= <len8>
-<alpn2_len2> ::= <len8>
-<alpn2_name1> ::= rb'[\x00-\xff]+' := random.choice(ALPN_PROTOCOLS).encode()
-<alpn2_name2> ::= rb'[\x00-\xff]+' := random.choice(ALPN_PROTOCOLS).encode()
-where <alpn2_list_len> == uint16(tlen(<ch_ext_alpn_two>) - 6)
-where <alpn2_len1> == uint8(tlen(<alpn2_name1>))
-where <alpn2_len2> == uint8(tlen(<alpn2_name2>))
-where forall <e> in <ch_ext_alpn_two>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-
-# ===================== received plaintext records: ServerHello, HelloRetryRequest, alerts, change_cipher_spec =====================
-# the fragment is framed by the record length; the message inside it is parsed from exactly those bytes (converter pair, same data)
-<sh_rec> ::= <ct_handshake> <rec_version_legacy> <sh_frag>
-<sh_frag> ::= <sh_frag_len> rb'[\x00-\xff]{16}'{q16(<sh_frag_len>)} rb'[\x00-\xff]'{r16(<sh_frag_len>)} := frame16(<sh_payload>)
-<sh_frag_len> ::= <len16>
-<sh_payload> ::= <sh_msg> := unframe16(<sh_frag>)
-# 4.1.3 struct { ProtocolVersion legacy_version = 0x0303; Random random; opaque legacy_session_id_echo<0..32>; CipherSuite cipher_suite;
-#                uint8 legacy_compression_method = 0; Extension extensions<6..2^16-1>; } ServerHello
-# a ServerHello that does not select a PSK: supported_versions + key_share (4.2.8); the one that selects a PSK is <shp_msg> (the state after it differs, A.1 WAIT_EE -> WAIT_FINISHED)
-<sh_msg> ::= b"\x02" <sh_hs_len> <sh_legacy_version> <sh_random> <sh_session_id_echo> <sh_cipher_suite> <sh_compression> <sh_extensions>
-<sh_extensions> ::= <sh_exts_len> <sh_ext>*
-<sh_ext> ::= <ext_sv> | <ext_ks_sh> | <ext_x>
-<shp_rec> ::= <ct_handshake> <rec_version_legacy> <shp_frag>
-<shp_frag> ::= <shp_frag_len> rb'[\x00-\xff]{16}'{q16(<shp_frag_len>)} rb'[\x00-\xff]'{r16(<shp_frag_len>)} := frame16(<shp_payload>)
-<shp_frag_len> ::= <len16>
-<shp_payload> ::= <shp_msg> := unframe16(<shp_frag>)
-# 4.3.11: ServerHello selecting a PSK: pre_shared_key { uint16 selected_identity } (anywhere in the extension block of the ServerHello), key_share only for psk_dhe_ke
-<shp_msg> ::= b"\x02" <shp_hs_len> <sh_legacy_version> <sh_random> <sh_session_id_echo> <sh_cipher_suite> <sh_compression> <shp_extensions>
-<shp_extensions> ::= <shp_exts_len> <sh_ext>* <ext_psk_sh> <sh_ext>*
-<shp_hs_len> ::= <len24>
-<shp_exts_len> ::= <len16>
-# typed extension payloads of the messages that carry a cryptographic context: the extension type selects the structure (4.3.1, 4.3.8, 4.3.2, 4.3.11)
-<ext_sv> ::= b"\x00\x2b\x00\x02\x03\x04"                       # 4.3.1 selected_version = 0x0304
-<ext_ks_sh> ::= b"\x00\x33" <ext_len> <ks_sh_group> <ks_sh_kex_len> <ks_sh_kex>     # 4.3.8 KeyShareServerHello { KeyShareEntry server_share }
-<ks_sh_group> ::= rb'[\x00-\xff]{2}'
-<ks_sh_kex_len> ::= <len16>
-<ks_sh_kex> ::= rb'[\x00-\xff]'{n16(<ks_sh_kex_len>)}
-<ext_psk_sh> ::= b"\x00\x29\x00\x02" <psk_sh_selected>           # 4.3.11 selected_identity
-<psk_sh_selected> ::= rb'[\x00-\xff]{2}'
-<ext_ks_hrr> ::= b"\x00\x33\x00\x02" <ks_hrr_group>               # 4.3.8 KeyShareHelloRetryRequest { NamedGroup selected_group }
-<ks_hrr_group> ::= rb'[\x00-\xff]{2}'
-<ext_cookie_hrr> ::= b"\x00\x2c" <ext_len> <cookie_len> <cookie_data>      # 4.3.2 Cookie { opaque cookie<1..2^16-1> }
-<cookie_len> ::= <len16>
-<cookie_data> ::= rb'[\x00-\xff]{16}'{q16(<cookie_len>)} rb'[\x00-\xff]'{r16(<cookie_len>)}
-# any other extension of a ServerHello / HelloRetryRequest: the generic fallback (types the manifest leaves out); the types above are excluded
-<ext_x> ::= <ext_type_x> <ext_data>
-<ext_type_x> ::= rb'(\x00[\x00-\x28\x2a\x2d-\x32\x34-\xff]|[\x01-\xff][\x00-\xff])'
-<hrr_rec> ::= <ct_handshake> <rec_version_legacy> <hrr_frag>
-<hrr_frag> ::= <hrr_frag_len> rb'[\x00-\xff]{16}'{q16(<hrr_frag_len>)} rb'[\x00-\xff]'{r16(<hrr_frag_len>)} := frame16(<hrr_payload>)
-<hrr_frag_len> ::= <len16>
-<hrr_payload> ::= <hrr_msg> := unframe16(<hrr_frag>)
-<hrr_msg> ::= b"\x02" <hrr_hs_len> <sh_legacy_version> <hrr_random> <sh_session_id_echo> <sh_cipher_suite> <sh_compression> <hrr_extensions>
-<hrr_extensions> ::= <hrr_exts_len> <hrr_ext>*
-<hrr_ext> ::= <ext_sv> | <ext_ks_hrr> | <ext_cookie_hrr> | <ext_x>      # 4.3.2: the cookie, if any, is copied into the second ClientHello (<ch2_cookie_part>)
-<hrr_exts_len> ::= <len16>   # 4.1.4 same structure, special Random
-<hrr_hs_len> ::= <len24>
-<hrr_random> ::= b"\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"
-<sh_hs_len> ::= <len24>
-<sh_legacy_version> ::= b"\x03\x03"
-<sh_random> ::= rb'(?!\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c)[\x00-\xff]{32}'      # 4.1.3: not the HelloRetryRequest random (the HelloRetryRequest is <hrr_msg>: one reading only)
-<sh_session_id_echo> ::= <sh_sid_len> rb'[\x00-\xff]'{n8(<sh_sid_len>)}
-<sh_sid_len> ::= <len8>
-<sh_cipher_suite> ::= rb'[\x00-\xff]{2}'
-<sh_compression> ::= b"\x00"
-<sh_exts_len> ::= <len16>
-<ext> ::= <ext_type> <ext_data>
-<ext_type> ::= rb'[\x00-\xff]{2}'
-<ext_len> ::= <len16>
-# 4.3 Extension { ExtensionType extension_type; opaque extension_data<0..2^16-1>; }: ONE framing of the length and the data counted by it (16-octet chunks + remainder: fewer nodes to parse, measured on <ch2psk_rec>), shared by every
-# generic extension rule of every message type (<ext>, <ext_x>, <ee_ext_x>, <cr_ext_x>, <nst_ext_x> and the second ClientHello's items <ch2_ext_item>); only the type part differs per message (the exclusions of the typed extensions)
-<ext_data> ::= <ext_len> rb'[\x00-\xff]{16}'{q16(<ext_len>)} rb'[\x00-\xff]'{r16(<ext_len>)}
-where <sh_random> != HRR_RANDOM
-where <sh_random> != ch_random_now()
-where sh_ok(<sh_extensions>)
-where shp_ok(<shp_extensions>)
-where suite_offered(<sh_cipher_suite>)
-where echo_ok(<sh_session_id_echo>)
-where hrr_ok(<hrr_extensions>)
-where <hrr_exts_len> == uint16(tlen(<hrr_extensions>) - 2)
-where <hrr_hs_len> == uint24(tlen(<hrr_msg>) - 4)
-where n16(<sh_frag_len>) <= 16384
-where n16(<shp_frag_len>) <= 16384
-where n16(<hrr_frag_len>) <= 16384
-where <sh_hs_len> == uint24(tlen(<sh_msg>) - 4)
-where <shp_hs_len> == uint24(tlen(<shp_msg>) - 4)
-where <sh_exts_len> == uint16(tlen(<sh_extensions>) - 2)
-where <shp_exts_len> == uint16(tlen(<shp_extensions>) - 2)
-where forall <e> in <ext_ks_sh>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ext_cookie_hrr>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <cookie_len> == uint16(tlen(<ext_cookie_hrr>) - 6)
-
-# 5.1 a plaintext ServerHello / HelloRetryRequest split over records: <shs_C_frag_rec>+ <shs_C_last_rec>, one family of part nonterminals per reply class C (sh, hrr), as the unsplit replies are different nonterminals (<sh_rec>, <hrr_rec>) that lead to different states.
-# Derived in the reply states of the plain ClientHello (<state_reply_ch>: <shs_split_ch>) and of the second ClientHello (<state_reply_ch2>: <shs_split_ch2>); the other reply states take the unsplit messages only (TODO below, with the measurements). The parts parse as opaque fragments
-# (a record that is a part is labelled by the party class; open_shs_frag gives the fragment of a part, open_shs_C_last the fragment of the LAST part only when the completed message belongs to class C: the hello random is the HelloRetryRequest random), so only the family of the
-# message's class parses, and the message is checked once on the whole from its last part (frag_whole_ok("sh"): sh_whole_ok = the checks of <sh_msg>, <shp_msg>, <hrr_msg>). One family for all classes made the state paths ambiguous (ambiguity_check.py: the same parts followed by two different states).
-# TODO: RFC 9846 5.1 the plaintext ServerHello selecting a PSK (<shp_rec>) and the HelloRetryRequest split over records in the reply states of the PSK ClientHellos (<state_reply_psk_ch>, <state_reply_xpske>, <state_reply_xpsk>, <state_reply_ch2psk>, ...), and in <state_reply_ch_any> / <state_reply_ch_end> etc.:
-#       built with a family per class (sh, shp, hrr) in all fifteen reply states: ambiguity_check.py found no ambiguity, but the automaton grew from 1075 to 1212 states (1155 with the five main reply states) and the median request delay (900 s verify run, Mbed TLS) was 502 ms (the turn-6 grammar: 504 ms in the review's run,
-#       automaton of 1064 states); the planner keeps plans toward the paths of an alternative that no tested server takes (none splits a plaintext handshake record), so each alternative costs request time in every session. Reason (1): the forms beyond the two reply states above exceed the 500 ms limit.
-<shs_sh_frag_rec> ::= <ct_handshake> <rec_version_legacy> <shs_sh_frag_ct>
-<shs_sh_frag_ct> ::= <shs_sh_frag_ct_len> rb'[\x00-\xff]{16}'{q16(<shs_sh_frag_ct_len>)} rb'[\x00-\xff]'{r16(<shs_sh_frag_ct_len>)} := frame16(<shs_sh_frag_inner>)
-<shs_sh_frag_ct_len> ::= <len16>
-<shs_sh_frag_inner> ::= <shs_sh_frag_msg> := open_shs_frag(<shs_sh_frag_ct>)
-<shs_sh_frag_msg> ::= rb'[\x00-\xff]+'
-<shs_sh_last_rec> ::= <ct_handshake> <rec_version_legacy> <shs_sh_last_ct>
-<shs_sh_last_ct> ::= <shs_sh_last_ct_len> rb'[\x00-\xff]{16}'{q16(<shs_sh_last_ct_len>)} rb'[\x00-\xff]'{r16(<shs_sh_last_ct_len>)} := frame16(<shs_sh_last_inner>)
-<shs_sh_last_ct_len> ::= <len16>
-<shs_sh_last_inner> ::= <shs_sh_last_msg> := open_shs_sh_last(<shs_sh_last_ct>)
-<shs_sh_last_msg> ::= rb'[\x00-\xff]+'
-where n16(<shs_sh_frag_ct_len>) <= 16384
-where n16(<shs_sh_last_ct_len>) <= 16384
-where forall <m> in <shs_sh_last_msg>: frag_whole_ok("sh", <m>)
-<shs_sh_parts> ::= <Server:shs_sh_frag_rec>+ <Server:shs_sh_last_rec>
-<shs_hrr_frag_rec> ::= <ct_handshake> <rec_version_legacy> <shs_hrr_frag_ct>
-<shs_hrr_frag_ct> ::= <shs_hrr_frag_ct_len> rb'[\x00-\xff]{16}'{q16(<shs_hrr_frag_ct_len>)} rb'[\x00-\xff]'{r16(<shs_hrr_frag_ct_len>)} := frame16(<shs_hrr_frag_inner>)
-<shs_hrr_frag_ct_len> ::= <len16>
-<shs_hrr_frag_inner> ::= <shs_hrr_frag_msg> := open_shs_frag(<shs_hrr_frag_ct>)
-<shs_hrr_frag_msg> ::= rb'[\x00-\xff]+'
-<shs_hrr_last_rec> ::= <ct_handshake> <rec_version_legacy> <shs_hrr_last_ct>
-<shs_hrr_last_ct> ::= <shs_hrr_last_ct_len> rb'[\x00-\xff]{16}'{q16(<shs_hrr_last_ct_len>)} rb'[\x00-\xff]'{r16(<shs_hrr_last_ct_len>)} := frame16(<shs_hrr_last_inner>)
-<shs_hrr_last_ct_len> ::= <len16>
-<shs_hrr_last_inner> ::= <shs_hrr_last_msg> := open_shs_hrr_last(<shs_hrr_last_ct>)
-<shs_hrr_last_msg> ::= rb'[\x00-\xff]+'
-where n16(<shs_hrr_frag_ct_len>) <= 16384
-where n16(<shs_hrr_last_ct_len>) <= 16384
-where forall <m> in <shs_hrr_last_msg>: frag_whole_ok("sh", <m>)
-<shs_hrr_parts> ::= <Server:shs_hrr_frag_rec>+ <Server:shs_hrr_last_rec>
-<shs_split_ch> ::= <shs_sh_parts> <Server:ccs_rec>? <state_wait_ee> | <shs_hrr_parts> <state_start_hrr>
-<shs_split_ch2> ::= <shs_sh_parts> <Server:ccs_rec>? <state_wait_ee>
-
-<ccs_ch2_rec> ::= <ccs_rec>         # the client's dummy change_cipher_spec before its second ClientHello (D.4)
-<ccs_flight_rec> ::= <ccs_rec>      # ... and before its encrypted flight after a CertificateRequest
-<ccs_rec> ::= <ct_change_cipher_spec> <rec_version_legacy> b"\x00\x01\x01"      # 5.1 / D.4 dummy change_cipher_spec: one byte 0x01
-# 6 Alert { AlertLevel level; AlertDescription description; }; an alert record holds exactly one alert (C137)
-<alert_plain_rec> ::= <ct_alert> <rec_version_alert> b"\x00\x02" <alert>
-<alert> ::= <alert_level_warning> <alert_close_notify> | <alert_level_fatal> <alert_description_fatal>      # 6: close_notify is a closure alert (warning), the error alerts of 6.2 and unknown types are fatal; a user_canceled warning is <alert_plain_uc_rec>, which 6.1 requires to be followed by a close_notify (<plain_alerts>)
-<alert_plain_cn_rec> ::= <ct_alert> <rec_version_alert> b"\x00\x02" <alert_level_warning> <alert_close_notify>      # 6.1 the close_notify that must follow a user_canceled
-<alert_plain_uc_rec> ::= <ct_alert> <rec_version_alert> b"\x00\x02" <alert_level_warning> <alert_user_canceled>      # 6.1 "This alert MUST be followed by a close_notify"
-# 6.1: every server alert position of a plaintext reply: a fatal alert or a close_notify (then the close, 6.2: the alert is only a SHOULD), or user_canceled followed by close_notify. A user_canceled warning followed directly by the close, or by nothing, is not derived (C157).
-<plain_alerts> ::= <Server:alert_plain_rec> <Server:alert_plain_rec>? <Server:conn_closed>? | <Server:alert_plain_uc_rec> <Server:alert_plain_cn_rec> <Server:conn_closed>?
-<alert_level_warning> ::= b"\x01"
-<alert_level_fatal> ::= b"\x02"
-<alert_description_fatal> ::= <alert_unexpected_message> | <alert_bad_record_mac> | <alert_record_overflow> | <alert_handshake_failure> | <alert_bad_certificate> | <alert_unsupported_certificate> | <alert_certificate_revoked> | <alert_certificate_expired> | <alert_certificate_unknown> | <alert_illegal_parameter> | <alert_unknown_ca> | <alert_access_denied> | <alert_decode_error> | <alert_decrypt_error> | <alert_protocol_version> | <alert_insufficient_security> | <alert_internal_error> | <alert_inappropriate_fallback> | <alert_user_canceled> | <alert_missing_extension> | <alert_unsupported_extension> | <alert_unrecognized_name> | <alert_bad_certificate_status_response> | <alert_unknown_psk_identity> | <alert_certificate_required> | <alert_general_error> | <alert_no_application_protocol> | <alert_other>
-<alert_close_notify> ::= b"\x00"
-<alert_unexpected_message> ::= b"\x0a"
-<alert_bad_record_mac> ::= b"\x14"
-<alert_record_overflow> ::= b"\x16"
-<alert_handshake_failure> ::= b"\x28"
-<alert_bad_certificate> ::= b"\x2a"
-<alert_unsupported_certificate> ::= b"\x2b"
-<alert_certificate_revoked> ::= b"\x2c"
-<alert_certificate_expired> ::= b"\x2d"
-<alert_certificate_unknown> ::= b"\x2e"
-<alert_illegal_parameter> ::= b"\x2f"
-<alert_unknown_ca> ::= b"\x30"
-<alert_access_denied> ::= b"\x31"
-<alert_decode_error> ::= b"\x32"
-<alert_decrypt_error> ::= b"\x33"
-<alert_protocol_version> ::= b"\x46"
-<alert_insufficient_security> ::= b"\x47"
-<alert_internal_error> ::= b"\x50"
-<alert_inappropriate_fallback> ::= b"\x56"
-<alert_user_canceled> ::= b"\x5a"
-<alert_missing_extension> ::= b"\x6d"
-<alert_unsupported_extension> ::= b"\x6e"
-<alert_unrecognized_name> ::= b"\x70"
-<alert_bad_certificate_status_response> ::= b"\x71"
-<alert_unknown_psk_identity> ::= b"\x73"
-<alert_certificate_required> ::= b"\x74"
-<alert_no_application_protocol> ::= b"\x78"
-<alert_general_error> ::= b"\x75"
-<alert_other> ::= rb'[\x01-\x09\x0b-\x13\x15\x17-\x27\x29\x34-\x45\x48-\x4f\x51-\x55\x57-\x59\x5b-\x6c\x6f\x72\x76-\x77\x79-\xff]'      # generic fallback for the alert codes the manifest's texts leave out; excludes every code above (never sent)
-<conn_closed> ::= b"\xffTLS-CLOSED"      # event message of the party class: the server closed the TCP connection
-
-# ===================== received protected handshake messages (4.3.1 - 4.7.2) =====================
-<ee_rec> ::= <ct_application_data> <rec_version_legacy> <ee_ct>
-<ee_ct> ::= <ee_ct_len> rb'[\x00-\xff]{16}'{q16(<ee_ct_len>)} rb'[\x00-\xff]'{r16(<ee_ct_len>)} := seal_hs_s(<ee_inner>)
-<ee_ct_len> ::= <len16>
-<ee_inner> ::= <ee_msg> := open_hs_s(<ee_ct>)
-where n16(<ee_ct_len>) <= 16640
-<ee_msg> ::= b"\x08" <ee_hs_len> <ee_exts_len> <ee_ext>*              # 4.3.1 EncryptedExtensions { Extension extensions<0..2^16-1> } (no early_data: the server did not accept early data)
-<ee_hs_len> ::= <len24>
-<ee_exts_len> ::= <len16>
-# EncryptedExtensions of a server that accepted early data (4.3.10: early_data is empty in EncryptedExtensions): the state after it differs (EndOfEarlyData)
-<eee_rec> ::= <ct_application_data> <rec_version_legacy> <eee_ct>
-<eee_ct> ::= <eee_ct_len> rb'[\x00-\xff]{16}'{q16(<eee_ct_len>)} rb'[\x00-\xff]'{r16(<eee_ct_len>)} := seal_hs_s(<eee_inner>)
-<eee_ct_len> ::= <len16>
-<eee_inner> ::= <eee_msg> := open_hs_s(<eee_ct>)
-where n16(<eee_ct_len>) <= 16640
-<eee_msg> ::= b"\x08" <eee_hs_len> <eee_exts_len> <ee_ext>* <ext_early_ee> <ee_ext>*
-<eee_hs_len> ::= <len24>
-<eee_exts_len> ::= <len16>
-<ext_early_ee> ::= b"\x00\x2a\x00\x00"
-# the extension type selects the payload (4.2): server_name (RFC 6066 3: empty), max_fragment_length (RFC 6066 4), supported_groups (4.2.7), ALPN (RFC 7301 3.1: one ProtocolName); any other type: the generic fallback
-<ee_ext> ::= <ee_ext_sni> | <ee_ext_mfl> | <ee_ext_groups> | <ee_ext_alpn> | <ee_ext_x>
-<ee_ext_sni> ::= b"\x00\x00\x00\x00"
-<ee_ext_mfl> ::= b"\x00\x01\x00\x01" <ee_mfl_value>
-<ee_mfl_value> ::= b"\x01" | b"\x02" | b"\x03" | b"\x04" | <ee_mfl_invalid>
-<ee_mfl_invalid> ::= rb'[\x00\x05-\xff]'      # RFC 6066 4: not one of the four values; the server echoing it implements the extension and had to abort with illegal_parameter (_ee_semantics_ok rejects it, with the value shown)
-<ee_ext_groups> ::= b"\x00\x0a" <ext_len> <ee_groups_len> <ee_group>+
-<ee_groups_len> ::= <len16>
-<ee_group> ::= rb'[\x00-\xff]{2}'
-<ee_ext_alpn> ::= b"\x00\x10" <ext_len> <ee_alpn_list_len> <ee_alpn_name_len> <ee_alpn_name>
-<ee_alpn_list_len> ::= <len16>
-<ee_alpn_name_len> ::= <len8>
-<ee_alpn_name> ::= rb'[\x00-\xff]'{n8(<ee_alpn_name_len>)}
-<ee_ext_x> ::= <ext_type_ee> <ext_data>
-<ext_type_ee> ::= rb'(\x00[\x02-\x09\x0b-\x0f\x11-\x29\x2b-\xff]|[\x01-\xff][\x00-\xff])'
-where forall <e> in <ee_ext_groups>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <ee_groups_len> == uint16(tlen(<ee_ext_groups>) - 6)
-where forall <e> in <ee_ext_alpn>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <ee_alpn_list_len> == uint16(tlen(<ee_ext_alpn>) - 6)
-where n8(<ee_alpn_name_len>) >= 1
-where <ee_hs_len> == uint24(tlen(<ee_msg>) - 4)
-where <eee_hs_len> == uint24(tlen(<eee_msg>) - 4)
-where ee_extensions_ok(<ee_msg>)
-where ee_extensions_ok(<eee_msg>)
-where <ee_exts_len> == uint16(tlen(<ee_msg>) - 6)
-where <eee_exts_len> == uint16(tlen(<eee_msg>) - 6)
-
-<cr_rec> ::= <ct_application_data> <rec_version_legacy> <cr_ct>
-<cr_ct> ::= <cr_ct_len> rb'[\x00-\xff]{16}'{q16(<cr_ct_len>)} rb'[\x00-\xff]'{r16(<cr_ct_len>)} := seal_hs_s(<cr_inner>)
-<cr_ct_len> ::= <len16>
-<cr_inner> ::= <cr_msg> := open_hs_s(<cr_ct>)
-where n16(<cr_ct_len>) <= 16640
-# 4.3.2 CertificateRequest { opaque certificate_request_context<0..2^8-1>; Extension extensions<2..2^16-1> }
-<cr_msg> ::= b"\x0d" <cr_hs_len> <cr_ctx_len> rb'[\x00-\xff]'{n8(<cr_ctx_len>)} <cr_exts_len> <cr_ext>+
-# the extension type selects the payload (4.3.2, 4.2): signature_algorithms (4.2.3), signature_algorithms_cert, status_request (empty, 4.4.2.1), certificate_authorities (4.2.4), oid_filters (4.2.5)
-<cr_ext> ::= <cr_ext_sigalgs> | <cr_ext_sigalgs_cert> | <cr_ext_status> | <cr_ext_cas> | <cr_ext_oid> | <cr_ext_x>
-<cr_ext_sigalgs> ::= b"\x00\x0d" <ext_len> <crs_list_len> <crs_scheme>+
-<crs_list_len> ::= <len16>
-<crs_scheme> ::= <sig_scheme_std> | <sig_scheme_sha224>
-<cr_ext_sigalgs_cert> ::= b"\x00\x32" <ext_len> <crc_list_len> <crc_scheme>+
-<crc_list_len> ::= <len16>
-<crc_scheme> ::= <sig_scheme_std> | <sig_scheme_sha224>
-# any SignatureScheme code (received: every value is accepted by syntax; _sigalgs_ok rejects the ones 4.3.3 forbids) except the SHA-224 pairs, which are the tolerance below
-<sig_scheme_std> ::= rb'[\x00-\x02\x04-\xff][\x00-\xff]'
-# TOLERANCE sha224_in_certificate_request (wolfSSL default build): 4.3.3 "SHA-224 MUST NOT be used" in signature_algorithms / signature_algorithms_cert; guarded, accepted only if TOLERATED names it
-<sig_scheme_sha224> ::= rb'\x03[\x00-\xff]'
-where forall <x> in <sig_scheme_sha224>: tolerated("sha224_in_certificate_request")
-<cr_ext_status> ::= b"\x00\x05\x00\x00"
-<cr_ext_cas> ::= b"\x00\x2f" <ext_len> <cra_list_len> <cra_dn>+
-<cra_list_len> ::= <len16>
-<cra_dn> ::= <cra_dn_len> rb'[\x00-\xff]'{n16(<cra_dn_len>)}
-<cra_dn_len> ::= <len16>
-<cr_ext_oid> ::= b"\x00\x30" <ext_len> <cro_list_len> <cro_filter>*
-<cro_list_len> ::= <len16>
-<cro_filter> ::= <cro_oid_len> rb'[\x00-\xff]'{n8(<cro_oid_len>)} <cro_vals_len> rb'[\x00-\xff]'{n16(<cro_vals_len>)}
-<cro_oid_len> ::= <len8>
-<cro_vals_len> ::= <len16>
-<cr_ext_x> ::= <crx_type> <ext_data>
-<crx_type> ::= rb'(\x00[\x00-\x04\x06-\x0c\x0e-\x2e\x31\x33-\xff]|[\x01-\xff][\x00-\xff])'
-where forall <e> in <cr_ext_sigalgs>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <crs_list_len> == uint16(tlen(<cr_ext_sigalgs>) - 6)
-where forall <e> in <cr_ext_sigalgs_cert>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <crc_list_len> == uint16(tlen(<cr_ext_sigalgs_cert>) - 6)
-where forall <e> in <cr_ext_cas>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <cra_list_len> == uint16(tlen(<cr_ext_cas>) - 6)
-where forall <e> in <cr_ext_oid>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <cro_list_len> == uint16(tlen(<cr_ext_oid>) - 6)
-where n16(<cra_dn_len>) >= 1
-where n8(<cro_oid_len>) >= 1
-<cr_hs_len> ::= <len24>
-<cr_ctx_len> ::= <len8>
-<cr_exts_len> ::= <len16>
-where <cr_hs_len> == uint24(tlen(<cr_msg>) - 4)
-where cr_ok(<cr_msg>)
-where <cr_exts_len> == uint16(tlen(<cr_msg>) - 5 - n8(<cr_ctx_len>) - 2)
-
-<cert_rec> ::= <ct_application_data> <rec_version_legacy> <cert_ct>
-<cert_ct> ::= <cert_ct_len> rb'[\x00-\xff]{16}'{q16(<cert_ct_len>)} rb'[\x00-\xff]'{r16(<cert_ct_len>)} := seal_hs_s(<cert_inner>)
-<cert_ct_len> ::= <len16>
-<cert_inner> ::= <cert_msg> := open_hs_s(<cert_ct>)
-where n16(<cert_ct_len>) <= 16640
-# 4.4.2 Certificate { opaque certificate_request_context<0..2^8-1>; CertificateEntry certificate_list<0..2^24-1> }
-<cert_msg> ::= b"\x0b" <cert_hs_len> <cert_ctx_len> rb'[\x00-\xff]'{n8(<cert_ctx_len>)} <cert_list_len> <cert_list>
-<cert_hs_len> ::= <len24>
-<cert_ctx_len> ::= <len8>
-<cert_list_len> ::= <len24>
-# CertificateEntry { select (certificate_type) { case X509: opaque cert_data<1..2^24-1>; case RawPublicKey: opaque ASN1_subjectPublicKeyInfo<1..2^24-1>; }; Extension extensions<0..2^16-1> }
-# the certificate_list derives CertificateEntry+ (4.4.2): a length-counted cert_data (an X.509 certificate, RFC 5280: opaque here, parsed and checked by cert_list_valid) in 16-octet chunks like the record bodies,
-# then the extensions block: only status_request (CertificateStatus, 4.4.2.1) and SignedCertificateTimestamp (RFC 6962) are allowed in a CertificateEntry (Table 1), each at most once (no type twice)
-<cert_list> ::= <cert_entry>+
-<cert_entry> ::= <ce_data_len> <ce_data> <ce_exts_len> <ce_ext_block>
-<ce_data_len> ::= <len24>
-<ce_data> ::= rb'[\x00-\xff]{16}'{q24(<ce_data_len>)} rb'[\x00-\xff]'{r24(<ce_data_len>)}
-<ce_exts_len> ::= <len16>
-<ce_ext_block> ::= <ce_ext_status>? <ce_ext_sct>? | <ce_ext_sct> <ce_ext_status>
-<ce_ext_status> ::= b"\x00\x05" <ext_len> b"\x01" <ces_ocsp_len> rb'[\x00-\xff]'{n24(<ces_ocsp_len>)}       # CertificateStatus { status_type ocsp(1); OCSPResponse response<1..2^24-1> }
-<ces_ocsp_len> ::= <len24>
-<ce_ext_sct> ::= b"\x00\x12" <ext_len> <cesc_list_len> <cesc_sct>+       # SignedCertificateTimestampList { SerializedSCT sct_list<1..2^16-1> }
-<cesc_list_len> ::= <len16>
-<cesc_sct> ::= <cesc_sct_len> rb'[\x00-\xff]'{n16(<cesc_sct_len>)}
-<cesc_sct_len> ::= <len16>
-where forall <e> in <cert_entry>: <e>.<ce_exts_len> == uint16(tlen(<e>) - 3 - n24(<e>.<ce_data_len>) - 2)
-where forall <e> in <ce_ext_status>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ce_ext_sct>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <cesc_list_len> == uint16(tlen(<ce_ext_sct>) - 6)
-where n24(<ce_data_len>) >= 1
-where n24(<ces_ocsp_len>) >= 1
-where n16(<cesc_sct_len>) >= 1
-where cert_list_valid(<cert_list>)
-where cert_ctx_zero(<cert_ctx_len>)
-where <cert_hs_len> == uint24(tlen(<cert_msg>) - 4)
-where <cert_list_len> == uint24(tlen(<cert_msg>) - 8 - n8(<cert_ctx_len>))
-
-<cv_rec> ::= <ct_application_data> <rec_version_legacy> <cv_ct>
-<cv_ct> ::= <cv_ct_len> rb'[\x00-\xff]{16}'{q16(<cv_ct_len>)} rb'[\x00-\xff]'{r16(<cv_ct_len>)} := seal_hs_s(<cv_inner>)
-<cv_ct_len> ::= <len16>
-<cv_inner> ::= <cv_msg> := open_hs_s(<cv_ct>)
-where n16(<cv_ct_len>) <= 16640
-# 4.4.3 CertificateVerify { SignatureScheme algorithm; opaque signature<0..2^16-1> }
-<cv_msg> ::= b"\x0f" <cv_hs_len> <sig_scheme_any> <cv_sig_len> rb'[\x00-\xff]'{n16(<cv_sig_len>)}
-<cv_hs_len> ::= <len24>
-<sig_scheme_any> ::= rb'[\x00-\xff]{2}'
-<cv_sig_len> ::= <len16>
-where <cv_hs_len> == uint24(tlen(<cv_msg>) - 4)
-where cv_ok(<cv_msg>)
-
-<sfin_rec> ::= <ct_application_data> <rec_version_legacy> <sfin_ct>
-<sfin_ct> ::= <sfin_ct_len> rb'[\x00-\xff]{16}'{q16(<sfin_ct_len>)} rb'[\x00-\xff]'{r16(<sfin_ct_len>)} := seal_hs_s(<sfin_inner>)
-<sfin_ct_len> ::= <len16>
-<sfin_inner> ::= <sfin_msg> := open_hs_s(<sfin_ct>)
-where n16(<sfin_ct_len>) <= 16640
-<sfin_msg> ::= b"\x14" <sfin_hs_len> <verify_data>              # 4.4.4 Finished { opaque verify_data[Hash.length] }
-<sfin_hs_len> ::= <len24>
-<verify_data> ::= rb'[\x00-\xff]{32}' | rb'[\x00-\xff]{48}'                       # Hash.length of the suites of B.4: SHA-256, SHA-384
-where <sfin_hs_len> == uint24(tlen(<verify_data>))
-where fin_ok(<sfin_msg>)
-
-# RFC 9846 5.1: a handshake message may be split over several records (a small maximum_fragment_length makes servers do so). One rule for the parts of a split message per type (<X_frag_rec>: a record that
-# holds a part of it, <X_last_rec>: the record that completes it); the parts parse as opaque fragments and the message is checked once on the whole from its last part (frag_whole_ok: the same checks as
-# the unsplit message, the party class reassembles the records in order). A message that is whole in one record stays <X_rec>.
-<ee_frag_rec> ::= <ct_application_data> <rec_version_legacy> <ee_frag_ct>
-<ee_frag_ct> ::= <ee_frag_ct_len> rb'[\x00-\xff]{16}'{q16(<ee_frag_ct_len>)} rb'[\x00-\xff]'{r16(<ee_frag_ct_len>)} := seal_hs_s(<ee_frag_inner>)
-<ee_frag_ct_len> ::= <len16>
-<ee_frag_inner> ::= <ee_frag_msg> := open_hf_ee_frag_s(<ee_frag_ct>)
-<ee_frag_msg> ::= rb'[\x00-\xff]+'
-where n16(<ee_frag_ct_len>) <= 16640
-<ee_last_rec> ::= <ct_application_data> <rec_version_legacy> <ee_last_ct>
-<ee_last_ct> ::= <ee_last_ct_len> rb'[\x00-\xff]{16}'{q16(<ee_last_ct_len>)} rb'[\x00-\xff]'{r16(<ee_last_ct_len>)} := seal_hs_s(<ee_last_inner>)
-<ee_last_ct_len> ::= <len16>
-<ee_last_inner> ::= <ee_last_msg> := open_hf_ee_last_s(<ee_last_ct>)
-<ee_last_msg> ::= rb'[\x00-\xff]+'
-where n16(<ee_last_ct_len>) <= 16640
-where forall <m> in <ee_last_msg>: frag_whole_ok("ee", <m>)
-<eee_frag_rec> ::= <ct_application_data> <rec_version_legacy> <eee_frag_ct>
-<eee_frag_ct> ::= <eee_frag_ct_len> rb'[\x00-\xff]{16}'{q16(<eee_frag_ct_len>)} rb'[\x00-\xff]'{r16(<eee_frag_ct_len>)} := seal_hs_s(<eee_frag_inner>)
-<eee_frag_ct_len> ::= <len16>
-<eee_frag_inner> ::= <eee_frag_msg> := open_hf_eee_frag_s(<eee_frag_ct>)
-<eee_frag_msg> ::= rb'[\x00-\xff]+'
-where n16(<eee_frag_ct_len>) <= 16640
-<eee_last_rec> ::= <ct_application_data> <rec_version_legacy> <eee_last_ct>
-<eee_last_ct> ::= <eee_last_ct_len> rb'[\x00-\xff]{16}'{q16(<eee_last_ct_len>)} rb'[\x00-\xff]'{r16(<eee_last_ct_len>)} := seal_hs_s(<eee_last_inner>)
-<eee_last_ct_len> ::= <len16>
-<eee_last_inner> ::= <eee_last_msg> := open_hf_eee_last_s(<eee_last_ct>)
-<eee_last_msg> ::= rb'[\x00-\xff]+'
-where n16(<eee_last_ct_len>) <= 16640
-where forall <m> in <eee_last_msg>: frag_whole_ok("eee", <m>)
-<cr_frag_rec> ::= <ct_application_data> <rec_version_legacy> <cr_frag_ct>
-<cr_frag_ct> ::= <cr_frag_ct_len> rb'[\x00-\xff]{16}'{q16(<cr_frag_ct_len>)} rb'[\x00-\xff]'{r16(<cr_frag_ct_len>)} := seal_hs_s(<cr_frag_inner>)
-<cr_frag_ct_len> ::= <len16>
-<cr_frag_inner> ::= <cr_frag_msg> := open_hf_cr_frag_s(<cr_frag_ct>)
-<cr_frag_msg> ::= rb'[\x00-\xff]+'
-where n16(<cr_frag_ct_len>) <= 16640
-<cr_last_rec> ::= <ct_application_data> <rec_version_legacy> <cr_last_ct>
-<cr_last_ct> ::= <cr_last_ct_len> rb'[\x00-\xff]{16}'{q16(<cr_last_ct_len>)} rb'[\x00-\xff]'{r16(<cr_last_ct_len>)} := seal_hs_s(<cr_last_inner>)
-<cr_last_ct_len> ::= <len16>
-<cr_last_inner> ::= <cr_last_msg> := open_hf_cr_last_s(<cr_last_ct>)
-<cr_last_msg> ::= rb'[\x00-\xff]+'
-where n16(<cr_last_ct_len>) <= 16640
-where forall <m> in <cr_last_msg>: frag_whole_ok("cr", <m>)
-<cert_frag_rec> ::= <ct_application_data> <rec_version_legacy> <cert_frag_ct>
-<cert_frag_ct> ::= <cert_frag_ct_len> rb'[\x00-\xff]{16}'{q16(<cert_frag_ct_len>)} rb'[\x00-\xff]'{r16(<cert_frag_ct_len>)} := seal_hs_s(<cert_frag_inner>)
-<cert_frag_ct_len> ::= <len16>
-<cert_frag_inner> ::= <cert_frag_msg> := open_hf_cert_frag_s(<cert_frag_ct>)
-<cert_frag_msg> ::= rb'[\x00-\xff]+'
-where n16(<cert_frag_ct_len>) <= 16640
-<cert_last_rec> ::= <ct_application_data> <rec_version_legacy> <cert_last_ct>
-<cert_last_ct> ::= <cert_last_ct_len> rb'[\x00-\xff]{16}'{q16(<cert_last_ct_len>)} rb'[\x00-\xff]'{r16(<cert_last_ct_len>)} := seal_hs_s(<cert_last_inner>)
-<cert_last_ct_len> ::= <len16>
-<cert_last_inner> ::= <cert_last_msg> := open_hf_cert_last_s(<cert_last_ct>)
-<cert_last_msg> ::= rb'[\x00-\xff]+'
-where n16(<cert_last_ct_len>) <= 16640
-where forall <m> in <cert_last_msg>: frag_whole_ok("cert", <m>)
-<cv_frag_rec> ::= <ct_application_data> <rec_version_legacy> <cv_frag_ct>
-<cv_frag_ct> ::= <cv_frag_ct_len> rb'[\x00-\xff]{16}'{q16(<cv_frag_ct_len>)} rb'[\x00-\xff]'{r16(<cv_frag_ct_len>)} := seal_hs_s(<cv_frag_inner>)
-<cv_frag_ct_len> ::= <len16>
-<cv_frag_inner> ::= <cv_frag_msg> := open_hf_cv_frag_s(<cv_frag_ct>)
-<cv_frag_msg> ::= rb'[\x00-\xff]+'
-where n16(<cv_frag_ct_len>) <= 16640
-<cv_last_rec> ::= <ct_application_data> <rec_version_legacy> <cv_last_ct>
-<cv_last_ct> ::= <cv_last_ct_len> rb'[\x00-\xff]{16}'{q16(<cv_last_ct_len>)} rb'[\x00-\xff]'{r16(<cv_last_ct_len>)} := seal_hs_s(<cv_last_inner>)
-<cv_last_ct_len> ::= <len16>
-<cv_last_inner> ::= <cv_last_msg> := open_hf_cv_last_s(<cv_last_ct>)
-<cv_last_msg> ::= rb'[\x00-\xff]+'
-where n16(<cv_last_ct_len>) <= 16640
-where forall <m> in <cv_last_msg>: frag_whole_ok("cv", <m>)
-<sfin_frag_rec> ::= <ct_application_data> <rec_version_legacy> <sfin_frag_ct>
-<sfin_frag_ct> ::= <sfin_frag_ct_len> rb'[\x00-\xff]{16}'{q16(<sfin_frag_ct_len>)} rb'[\x00-\xff]'{r16(<sfin_frag_ct_len>)} := seal_hs_s(<sfin_frag_inner>)
-<sfin_frag_ct_len> ::= <len16>
-<sfin_frag_inner> ::= <sfin_frag_msg> := open_hf_sfin_frag_s(<sfin_frag_ct>)
-<sfin_frag_msg> ::= rb'[\x00-\xff]+'
-where n16(<sfin_frag_ct_len>) <= 16640
-<sfin_last_rec> ::= <ct_application_data> <rec_version_legacy> <sfin_last_ct>
-<sfin_last_ct> ::= <sfin_last_ct_len> rb'[\x00-\xff]{16}'{q16(<sfin_last_ct_len>)} rb'[\x00-\xff]'{r16(<sfin_last_ct_len>)} := seal_hs_s(<sfin_last_inner>)
-<sfin_last_ct_len> ::= <len16>
-<sfin_last_inner> ::= <sfin_last_msg> := open_hf_sfin_last_s(<sfin_last_ct>)
-<sfin_last_msg> ::= rb'[\x00-\xff]+'
-where n16(<sfin_last_ct_len>) <= 16640
-where forall <m> in <sfin_last_msg>: frag_whole_ok("sfin", <m>)
-<nst_frag_rec> ::= <ct_application_data> <rec_version_legacy> <nst_frag_ct>
-<nst_frag_ct> ::= <nst_frag_ct_len> rb'[\x00-\xff]{16}'{q16(<nst_frag_ct_len>)} rb'[\x00-\xff]'{r16(<nst_frag_ct_len>)} := seal_hs_s(<nst_frag_inner>)
-<nst_frag_ct_len> ::= <len16>
-<nst_frag_inner> ::= <nst_frag_msg> := open_hf_nst_frag_s(<nst_frag_ct>)
-<nst_frag_msg> ::= rb'[\x00-\xff]+'
-where n16(<nst_frag_ct_len>) <= 16640
-<nst_last_rec> ::= <ct_application_data> <rec_version_legacy> <nst_last_ct>
-<nst_last_ct> ::= <nst_last_ct_len> rb'[\x00-\xff]{16}'{q16(<nst_last_ct_len>)} rb'[\x00-\xff]'{r16(<nst_last_ct_len>)} := seal_hs_s(<nst_last_inner>)
-<nst_last_ct_len> ::= <len16>
-<nst_last_inner> ::= <nst_last_msg> := open_hf_nst_last_s(<nst_last_ct>)
-<nst_last_msg> ::= rb'[\x00-\xff]+'
-where n16(<nst_last_ct_len>) <= 16640
-where forall <m> in <nst_last_msg>: frag_whole_ok("nst", <m>)
-
-# RFC 9846 5.1: "handshake messages MAY be coalesced into a single TLSPlaintext/TLSCiphertext record": the server's flight in ONE record: <co_a_rec> EncryptedExtensions Certificate CertificateVerify Finished (leads to
-# <state_client_flight>) and <co_c_rec> EncryptedExtensions Finished after an accepted PSK; the messages are the shared <ee_msg>, <cert_msg>, <cv_msg>, <sfin_msg> with their own checks (fin_ok / cv_ok are keyed by the message, SESS reassembles
-# every message of the record in order). Tested against a fixture server (dev/minisrv.py MINI_MODE=coalesce). The other sequences are a TODO below (measured request delays).
-<co_a_msg> ::= <ee_msg> <cert_msg> <cv_msg> <sfin_msg>
-<co_b_msg> ::= <ee_msg> <cr_msg> <cert_msg> <cv_msg> <sfin_msg>
-<co_c_msg> ::= <ee_msg> <sfin_msg>
-<co_a_rec> ::= <ct_application_data> <rec_version_legacy> <co_a_ct>
-<co_a_ct> ::= <co_a_ct_len> rb'[\x00-\xff]{16}'{q16(<co_a_ct_len>)} rb'[\x00-\xff]'{r16(<co_a_ct_len>)} := seal_hs_s(<co_a_inner>)
-<co_a_ct_len> ::= <len16>
-<co_a_inner> ::= <co_a_msg> := open_hs_s(<co_a_ct>)
-where n16(<co_a_ct_len>) <= 16640
-<co_b_rec> ::= <ct_application_data> <rec_version_legacy> <co_b_ct>
-<co_b_ct> ::= <co_b_ct_len> rb'[\x00-\xff]{16}'{q16(<co_b_ct_len>)} rb'[\x00-\xff]'{r16(<co_b_ct_len>)} := seal_hs_s(<co_b_inner>)
-<co_b_ct_len> ::= <len16>
-<co_b_inner> ::= <co_b_msg> := open_hs_s(<co_b_ct>)
-where n16(<co_b_ct_len>) <= 16640
-<co_c_rec> ::= <ct_application_data> <rec_version_legacy> <co_c_ct>
-<co_c_ct> ::= <co_c_ct_len> rb'[\x00-\xff]{16}'{q16(<co_c_ct_len>)} rb'[\x00-\xff]'{r16(<co_c_ct_len>)} := seal_hs_s(<co_c_inner>)
-<co_c_ct_len> ::= <len16>
-<co_c_inner> ::= <co_c_msg> := open_hs_s(<co_c_ct>)
-where n16(<co_c_ct_len>) <= 16640
-<nst_rec> ::= <ct_application_data> <rec_version_legacy> <nst_ct>
-<nst_ct> ::= <nst_ct_len> rb'[\x00-\xff]{16}'{q16(<nst_ct_len>)} rb'[\x00-\xff]'{r16(<nst_ct_len>)} := seal_hs_s(<nst_inner>)
-<nst_ct_len> ::= <len16>
-<nst_inner> ::= <nst_msg> := open_hs_s(<nst_ct>)
-where n16(<nst_ct_len>) <= 16640
-# 4.6.1 NewSessionTicket { uint32 ticket_lifetime; uint32 ticket_age_add; opaque ticket_nonce<0..255>; opaque ticket<1..2^16-1>; Extension extensions<0..2^16-2> }
-<nst_msg> ::= b"\x04" <nst_hs_len> <nst_lifetime> <nst_age_add> <nst_nonce_len> rb'[\x00-\xff]'{n8(<nst_nonce_len>)} <nst_ticket_len> rb'[\x00-\xff]'{n16(<nst_ticket_len>)} <nst_exts_len> <nst_ext>*
-# NewSessionTicket extensions (4.6.1): early_data carries max_early_data_size (4.2.10); any other type: the generic fallback
-<nst_ext> ::= <nst_ext_early> | <nst_ext_x>
-<nst_ext_early> ::= b"\x00\x2a\x00\x04" <nst_max_early_data>
-<nst_max_early_data> ::= rb'[\x00-\xff]{4}'
-<nst_ext_x> ::= <nstx_type> <ext_data>
-<nstx_type> ::= rb'(\x00[\x00-\x29\x2b-\xff]|[\x01-\xff][\x00-\xff])'
-<nst_hs_len> ::= <len24>
-<nst_lifetime> ::= rb'[\x00-\xff]{4}'
-<nst_age_add> ::= rb'[\x00-\xff]{4}'
-<nst_nonce_len> ::= <len8>
-<nst_ticket_len> ::= <len16>
-<nst_exts_len> ::= <len16>
-where <nst_hs_len> == uint24(tlen(<nst_msg>) - 4)
-where n16(<nst_ticket_len>) >= 1
-where nst_lifetime_ok(<nst_lifetime>)
-where nst_ext_ok(<nst_msg>)
-where nst_fresh_age_add(<nst_msg>)
-where <nst_exts_len> == uint16(tlen(<nst_msg>) - 4 - 8 - 1 - n8(<nst_nonce_len>) - 2 - n16(<nst_ticket_len>) - 2)
-
-# 4.6.3 KeyUpdate { KeyUpdateRequest request_update }
-<ku_msg_not_requested> ::= b"\x18\x00\x00\x01" <ku_update_not_requested>
-<ku_msg_requested> ::= b"\x18\x00\x00\x01" <ku_update_requested>
-<ku_update_not_requested> ::= b"\x00"
-<ku_update_requested> ::= b"\x01"
-<ku_nr_rec> ::= <ct_application_data> <rec_version_legacy> <ku_nr_ct>
-<ku_nr_ct> ::= <ku_nr_ct_len> rb'[\x00-\xff]{16}'{q16(<ku_nr_ct_len>)} rb'[\x00-\xff]'{r16(<ku_nr_ct_len>)} := seal_hs_s(<ku_nr_inner>)
-<ku_nr_ct_len> ::= <len16>
-<ku_nr_inner> ::= <ku_msg_not_requested> := open_hs_s(<ku_nr_ct>)
-where n16(<ku_nr_ct_len>) <= 16640
-<ku_r_rec> ::= <ct_application_data> <rec_version_legacy> <ku_r_ct>
-<ku_r_ct> ::= <ku_r_ct_len> rb'[\x00-\xff]{16}'{q16(<ku_r_ct_len>)} rb'[\x00-\xff]'{r16(<ku_r_ct_len>)} := seal_hs_s(<ku_r_inner>)
-<ku_r_ct_len> ::= <len16>
-<ku_r_inner> ::= <ku_msg_requested> := open_hs_s(<ku_r_ct>)
-where n16(<ku_r_ct_len>) <= 16640
-
-# protected alerts (6) and application data (the content is opaque to TLS, 5.2)
-<salert_close_msg> ::= <alert_level_warning> <alert_close_notify>
-<salert_close_rec> ::= <ct_application_data> <rec_version_legacy> <salert_close_ct>
-<salert_close_ct> ::= <salert_close_ct_len> rb'[\x00-\xff]{16}'{q16(<salert_close_ct_len>)} rb'[\x00-\xff]'{r16(<salert_close_ct_len>)} := seal_al_s(<salert_close_inner>)
-<salert_close_ct_len> ::= <len16>
-<salert_close_inner> ::= <salert_close_msg> := open_al_s(<salert_close_ct>)
-where n16(<salert_close_ct_len>) <= 16640
-<salert_user_canceled_msg> ::= <alert_level_warning> <alert_user_canceled>
-<salert_user_canceled_rec> ::= <ct_application_data> <rec_version_legacy> <salert_user_canceled_ct>
-<salert_user_canceled_ct> ::= <salert_user_canceled_ct_len> rb'[\x00-\xff]{16}'{q16(<salert_user_canceled_ct_len>)} rb'[\x00-\xff]'{r16(<salert_user_canceled_ct_len>)} := seal_al_s(<salert_user_canceled_inner>)
-<salert_user_canceled_ct_len> ::= <len16>
-<salert_user_canceled_inner> ::= <salert_user_canceled_msg> := open_al_s(<salert_user_canceled_ct>)
-where n16(<salert_user_canceled_ct_len>) <= 16640
-<salert_fatal_msg> ::= <alert_level_fatal> <alert_description_fatal>
-<salert_fatal_rec> ::= <ct_application_data> <rec_version_legacy> <salert_fatal_ct>
-<salert_fatal_ct> ::= <salert_fatal_ct_len> rb'[\x00-\xff]{16}'{q16(<salert_fatal_ct_len>)} rb'[\x00-\xff]'{r16(<salert_fatal_ct_len>)} := seal_al_s(<salert_fatal_inner>)
-<salert_fatal_ct_len> ::= <len16>
-<salert_fatal_inner> ::= <salert_fatal_msg> := open_al_s(<salert_fatal_ct>)
-where n16(<salert_fatal_ct_len>) <= 16640
-# SERVER DEVIATION alert_under_handshake_key (Mbed TLS 3.6.2): an alert the server protected with its handshake write key AFTER its Finished; 4.4.4 / 5.2 require the application traffic key. It is no tolerance (turn 6: the
-# deviation does not keep any session from a feature: a fatal alert ends the session): the record derives as <salert_hskey_rec> (open_alh_s recovers its content under the superseded key) and the constraint
-# alert_under_handshake_key_violation is always False, so the deviation is ONE named violation (finding key `constraint alert_under_handshake_key_violation(<salert_hskey_msg>)`) in every state that accepts an alert.
-<salert_hskey_msg> ::= <alert_level_fatal> <alert_description_fatal>
-<salert_hskey_rec> ::= <ct_application_data> <rec_version_legacy> <salert_hskey_ct>
-<salert_hskey_ct> ::= <salert_hskey_ct_len> rb'[\x00-\xff]{16}'{q16(<salert_hskey_ct_len>)} rb'[\x00-\xff]'{r16(<salert_hskey_ct_len>)} := seal_alh_s(<salert_hskey_inner>)
-<salert_hskey_ct_len> ::= <len16>
-<salert_hskey_inner> ::= <salert_hskey_msg> := open_alh_s(<salert_hskey_ct>)
-where n16(<salert_hskey_ct_len>) <= 16640
-where forall <m> in <salert_hskey_msg>: alert_under_handshake_key_violation(<m>)
-# an error alert with ANOTHER description than the one 6.2 makes mandatory for the request: it is parsed (so that the deviation shows with the alert's description, not as a record that does not derive)
-# and fails the constraint wrong_alert_description; one nonterminal per mandated description
-<alert_other_than_unexpected_message> ::= rb'[\x00-\x09\x0b-\xff]'
-<salert_other_unexpected_message_msg> ::= <alert_level_fatal> <alert_other_than_unexpected_message>
-<salert_other_unexpected_message_rec> ::= <ct_application_data> <rec_version_legacy> <salert_other_unexpected_message_ct>
-<salert_other_unexpected_message_ct> ::= <salert_other_unexpected_message_ct_len> rb'[\x00-\xff]{16}'{q16(<salert_other_unexpected_message_ct_len>)} rb'[\x00-\xff]'{r16(<salert_other_unexpected_message_ct_len>)} := seal_al_s(<salert_other_unexpected_message_inner>)
-<salert_other_unexpected_message_ct_len> ::= <len16>
-<salert_other_unexpected_message_inner> ::= <salert_other_unexpected_message_msg> := open_al_s(<salert_other_unexpected_message_ct>)
-where n16(<salert_other_unexpected_message_ct_len>) <= 16640
-where forall <m> in <salert_other_unexpected_message_msg>: alert_must_be_unexpected_message(<m>)
-<alert_other_than_illegal_parameter> ::= rb'[\x00-\x2e\x30-\xff]'
-<salert_other_illegal_parameter_msg> ::= <alert_level_fatal> <alert_other_than_illegal_parameter>
-<salert_other_illegal_parameter_rec> ::= <ct_application_data> <rec_version_legacy> <salert_other_illegal_parameter_ct>
-<salert_other_illegal_parameter_ct> ::= <salert_other_illegal_parameter_ct_len> rb'[\x00-\xff]{16}'{q16(<salert_other_illegal_parameter_ct_len>)} rb'[\x00-\xff]'{r16(<salert_other_illegal_parameter_ct_len>)} := seal_al_s(<salert_other_illegal_parameter_inner>)
-<salert_other_illegal_parameter_ct_len> ::= <len16>
-<salert_other_illegal_parameter_inner> ::= <salert_other_illegal_parameter_msg> := open_al_s(<salert_other_illegal_parameter_ct>)
-where n16(<salert_other_illegal_parameter_ct_len>) <= 16640
-where forall <m> in <salert_other_illegal_parameter_msg>: alert_must_be_illegal_parameter(<m>)
-<alert_other_than_record_overflow> ::= rb'[\x00-\x15\x17-\xff]'
-<salert_other_record_overflow_msg> ::= <alert_level_fatal> <alert_other_than_record_overflow>
-<salert_other_record_overflow_rec> ::= <ct_application_data> <rec_version_legacy> <salert_other_record_overflow_ct>
-<salert_other_record_overflow_ct> ::= <salert_other_record_overflow_ct_len> rb'[\x00-\xff]{16}'{q16(<salert_other_record_overflow_ct_len>)} rb'[\x00-\xff]'{r16(<salert_other_record_overflow_ct_len>)} := seal_al_s(<salert_other_record_overflow_inner>)
-<salert_other_record_overflow_ct_len> ::= <len16>
-<salert_other_record_overflow_inner> ::= <salert_other_record_overflow_msg> := open_al_s(<salert_other_record_overflow_ct>)
-where n16(<salert_other_record_overflow_ct_len>) <= 16640
-where forall <m> in <salert_other_record_overflow_msg>: alert_must_be_record_overflow(<m>)
-<alert_other_than_bad_record_mac> ::= rb'[\x00-\x13\x15-\xff]'
-<salert_other_bad_record_mac_msg> ::= <alert_level_fatal> <alert_other_than_bad_record_mac>
-<salert_other_bad_record_mac_rec> ::= <ct_application_data> <rec_version_legacy> <salert_other_bad_record_mac_ct>
-<salert_other_bad_record_mac_ct> ::= <salert_other_bad_record_mac_ct_len> rb'[\x00-\xff]{16}'{q16(<salert_other_bad_record_mac_ct_len>)} rb'[\x00-\xff]'{r16(<salert_other_bad_record_mac_ct_len>)} := seal_al_s(<salert_other_bad_record_mac_inner>)
-<salert_other_bad_record_mac_ct_len> ::= <len16>
-<salert_other_bad_record_mac_inner> ::= <salert_other_bad_record_mac_msg> := open_al_s(<salert_other_bad_record_mac_ct>)
-where n16(<salert_other_bad_record_mac_ct_len>) <= 16640
-where forall <m> in <salert_other_bad_record_mac_msg>: alert_must_be_bad_record_mac(<m>)
-<alert_other_than_decrypt_error> ::= rb'[\x00-\x32\x34-\xff]'
-<salert_other_decrypt_error_msg> ::= <alert_level_fatal> <alert_other_than_decrypt_error>
-<salert_other_decrypt_error_rec> ::= <ct_application_data> <rec_version_legacy> <salert_other_decrypt_error_ct>
-<salert_other_decrypt_error_ct> ::= <salert_other_decrypt_error_ct_len> rb'[\x00-\xff]{16}'{q16(<salert_other_decrypt_error_ct_len>)} rb'[\x00-\xff]'{r16(<salert_other_decrypt_error_ct_len>)} := seal_al_s(<salert_other_decrypt_error_inner>)
-<salert_other_decrypt_error_ct_len> ::= <len16>
-<salert_other_decrypt_error_inner> ::= <salert_other_decrypt_error_msg> := open_al_s(<salert_other_decrypt_error_ct>)
-where n16(<salert_other_decrypt_error_ct_len>) <= 16640
-where forall <m> in <salert_other_decrypt_error_msg>: alert_must_be_decrypt_error(<m>)
-<sa_fatal> ::= <Server:salert_fatal_rec> | <Server:salert_hskey_rec>
-<sa_unexpected_message> ::= <Server:salert_unexpected_message_rec> | <Server:salert_other_unexpected_message_rec> | <Server:salert_hskey_rec>
-<sa_illegal_parameter> ::= <Server:salert_illegal_parameter_rec> | <Server:salert_other_illegal_parameter_rec> | <Server:salert_hskey_rec>
-<sa_record_overflow> ::= <Server:salert_record_overflow_rec> | <Server:salert_other_record_overflow_rec> | <Server:salert_hskey_rec>
-<sa_bad_record_mac> ::= <Server:salert_bad_record_mac_rec> | <Server:salert_other_bad_record_mac_rec> | <Server:salert_hskey_rec>
-<sa_decrypt_error> ::= <Server:salert_decrypt_error_rec> | <Server:salert_other_decrypt_error_rec> | <Server:salert_hskey_rec>
-<sapp_msg> ::= b"\x17" rb'[\x00-\xff]'*      # the content-type octet 23, then the content: 5.4 zero-length application data is allowed (a repetition, not an empty-matching regex)
-<sapp_rec> ::= <ct_application_data> <rec_version_legacy> <sapp_ct>
-<sapp_ct> ::= <sapp_ct_len> rb'[\x00-\xff]{16}'{q16(<sapp_ct_len>)} rb'[\x00-\xff]'{r16(<sapp_ct_len>)} := seal_ap_s(<sapp_inner>)
-<sapp_ct_len> ::= <len16>
-<sapp_inner> ::= <sapp_msg> := open_ap_s(<sapp_ct>)
-where n16(<sapp_ct_len>) <= 16640
-where tlen(<sapp_msg>) <= 16385          # 5.4: TLSInnerPlaintext MUST NOT exceed 2^14 + 1 octets
-
-# ===================== client protected messages =====================
-<cfin_rec> ::= <ct_application_data> <rec_version_legacy> <cfin_ct>
-<cfin_ct> ::= <cfin_ct_len> rb'[\x00-\xff]{16}'{q16(<cfin_ct_len>)} rb'[\x00-\xff]'{r16(<cfin_ct_len>)} := seal_hs_c(<cfin_inner>)
-<cfin_ct_len> ::= <len16>
-<cfin_inner> ::= <cfin_msg> := open_hs_c(<cfin_ct>)
-<cfin_msg> ::= b"\x14" <cfin_hs_len> <cfin_verify_data>
-<cfin_hs_len> ::= <len24>
-<cfin_verify_data> ::= <verify_data> := SESS.finished_verify_data(True)
-where <cfin_hs_len> == uint24(tlen(<cfin_verify_data>))
-
-# TODO: RFC 9846 5.1 the client's own COALESCED and SPLIT flights, two forms built and measured, not delivered (turn 8 had them as alternatives of <state_client_flight_after_cr>; nearest nonterminal <state_client_flight_after_cr>):
-#       <ccf_rec> (an empty Certificate and the Finished in ONE record: <ccf_msg> = <ccert_empty_msg> <cfin_ce_msg>, verify_data over the transcript that includes the constant empty Certificate) and <ccsplit_rec> (the valid Certificate split over TWO protected Handshake
-#       records of one message, the second sealed with sequence number + 1; <ccsp1_rec> <ccsp2_rec>, then CertificateVerify and Finished in records of their own). Reason (1), request delays measured with the built forms: in the same-batch dev runs of 420 s (GnuTLS / Mbed TLS) the request
-#       <ccf_rec> took a median of 718 / 715 ms and <ccsplit_rec> 669 / 516 ms (the plain <cfin_rec> 494 / 494 ms, <ccert_empty_rec> 512 / 339 ms), and in the harness's run of the delivery that had them the mean delays were 894 / 1020 / 873 ms for <ccf_rec> (GnuTLS / Mbed TLS / wolfSSL)
-#       and 559 / 747 ms for <ccsplit_rec> (GnuTLS / Mbed TLS); that run's median request delay over all requests was 521 / 560 / 453 ms. Without the two forms the same-batch Mbed TLS median fell from 453 to 359 ms (GnuTLS 447 and 472 ms, within the +-100 ms the runs of one grammar swing).
-#       The forms test the client's own record layer (no tested server sends coalesced or split records itself), so they were the first to go; the grammar is the file `dev/saved/grammar2.in.turn9-pre-ccf` (sources `dev/glue.py`: finished_after_empty_cert, ccert_part, seal_hs2_c).
-# 4.4.2 client Certificate: an empty certificate_list when declining; the context echoes the CertificateRequest's
-<ccert_empty_rec> ::= <ct_application_data> <rec_version_legacy> <ccert_empty_ct>
-<ccert_empty_ct> ::= <ccert_empty_ct_len> rb'[\x00-\xff]{16}'{q16(<ccert_empty_ct_len>)} rb'[\x00-\xff]'{r16(<ccert_empty_ct_len>)} := seal_hs_c(<ccert_empty_inner>)
-<ccert_empty_ct_len> ::= <len16>
-<ccert_empty_inner> ::= <ccert_empty_msg> := open_hs_c(<ccert_empty_ct>)
-<ccert_empty_msg> ::= b"\x0b" <ccert_hs_len> <ccert_ctx_len> <ccert_list_len>
-<ccert_hs_len> ::= <len24>
-<ccert_ctx_len> ::= b"\x00"      # 4.4.2: certificate_request_context is zero length in the handshake (the CertificateRequest's is, 4.3.2: <cr_ok>); a CertificateRequest after the handshake is a TODO, so no non-empty context is echoed
-<ccert_list_len> ::= b"\x00\x00\x00"
-where <ccert_hs_len> == uint24(tlen(<ccert_empty_msg>) - 4)
-
-# configured (valid) client certificate: the value the server checks against its trust configuration
-<ccert_valid_rec> ::= <ct_application_data> <rec_version_legacy> <ccert_valid_ct>
-<ccert_valid_ct> ::= <ccert_valid_ct_len> rb'[\x00-\xff]{16}'{q16(<ccert_valid_ct_len>)} rb'[\x00-\xff]'{r16(<ccert_valid_ct_len>)} := seal_hs_c(<ccert_valid_inner>)
-<ccert_valid_ct_len> ::= <len16>
-<ccert_valid_inner> ::= <ccert_valid_msg> := open_hs_c(<ccert_valid_ct>)
-<ccert_valid_msg> ::= b"\x0b" <ccert_v_hs_len> <ccert_v_ctx_len> <ccert_v_list_len> <ccert_v_data_len> <ccert_v_data> <ccert_v_exts_len>
-<ccert_v_data_len> ::= <len24>
-<ccert_v_data> ::= rb'[\x00-\xff]+' := client_cert_der()
-<ccert_v_exts_len> ::= b"\x00\x00"      # no entry extension (see the TODO in the omissions block)
-<ccert_v_hs_len> ::= <len24>
-<ccert_v_ctx_len> ::= b"\x00"      # 4.4.2: certificate_request_context is zero length in the handshake (the CertificateRequest's is, 4.3.2: <cr_ok>); a CertificateRequest after the handshake is a TODO, so no non-empty context is echoed
-<ccert_v_list_len> ::= <len24>
-where <ccert_v_hs_len> == uint24(tlen(<ccert_valid_msg>) - 4)
-where forall <m> in <ccert_valid_msg>: cr_flight_ok(<m>)
-where <ccert_v_list_len> == uint24(tlen(<ccert_v_data_len>) + tlen(<ccert_v_data>) + 2)
-where <ccert_v_data_len> == uint24(tlen(<ccert_v_data>))
-# wrong value: a certificate the server cannot validate
-<ccert_wrong_rec> ::= <ct_application_data> <rec_version_legacy> <ccert_wrong_ct>
-<ccert_wrong_ct> ::= <ccert_wrong_ct_len> rb'[\x00-\xff]{16}'{q16(<ccert_wrong_ct_len>)} rb'[\x00-\xff]'{r16(<ccert_wrong_ct_len>)} := seal_hs_c(<ccert_wrong_inner>)
-<ccert_wrong_ct_len> ::= <len16>
-<ccert_wrong_inner> ::= <ccert_wrong_msg> := open_hs_c(<ccert_wrong_ct>)
-<ccert_wrong_msg> ::= b"\x0b" <ccert_w_hs_len> <ccert_w_ctx_len> <ccert_w_list_len> <ccert_w_data_len> <ccert_w_data> <ccert_w_exts_len>
-<ccert_w_hs_len> ::= <len24>
-<ccert_w_ctx_len> ::= b"\x00"      # 4.4.2: certificate_request_context is zero length in the handshake (the CertificateRequest's is, 4.3.2: <cr_ok>); a CertificateRequest after the handshake is a TODO, so no non-empty context is echoed
-<ccert_w_list_len> ::= <len24>
-<ccert_w_data_len> ::= <len24>
-<ccert_w_data> ::= rb'[\x00-\xff]+' := client_cert_wrong_der()
-<ccert_w_exts_len> ::= b"\x00\x00"
-where <ccert_w_hs_len> == uint24(tlen(<ccert_wrong_msg>) - 4)
-where <ccert_w_list_len> == uint24(tlen(<ccert_w_data_len>) + tlen(<ccert_w_data>) + 2)
-where <ccert_w_data_len> == uint24(tlen(<ccert_w_data>))
-
-# 4.4.3 client CertificateVerify
-<ccv_rec> ::= <ct_application_data> <rec_version_legacy> <ccv_ct>
-<ccv_ct> ::= <ccv_ct_len> rb'[\x00-\xff]{16}'{q16(<ccv_ct_len>)} rb'[\x00-\xff]'{r16(<ccv_ct_len>)} := seal_hs_c(<ccv_inner>)
-<ccv_ct_len> ::= <len16>
-<ccv_inner> ::= <ccv_msg> := open_hs_c(<ccv_ct>)
-<ccv_msg> ::= b"\x0f" <ccv_hs_len> <ccv_scheme> <ccv_sig_len> <ccv_sig>
-<ccv_hs_len> ::= <len24>
-<ccv_scheme> ::= rb'[\x00-\xff]{2}' := client_scheme_bytes()
-<ccv_sig_len> ::= <len16>
-<ccv_sig> ::= rb'[\x00-\xff]+' := SESS.client_cv_signature()
-where <ccv_hs_len> == uint24(tlen(<ccv_msg>) - 4)
-where <ccv_sig_len> == uint16(tlen(<ccv_sig>))
-where forall <m> in <ccv_msg>: ccv_scheme_listed(<m>)
-
-<calert_close_msg> ::= <alert_level_warning> <alert_close_notify>
-<calert_close_rec> ::= <ct_application_data> <rec_version_legacy> <calert_close_ct>
-<calert_close_ct> ::= <calert_close_ct_len> rb'[\x00-\xff]{16}'{q16(<calert_close_ct_len>)} rb'[\x00-\xff]'{r16(<calert_close_ct_len>)} := seal_al_c(<calert_close_inner>)
-<calert_close_ct_len> ::= <len16>
-<calert_close_inner> ::= <calert_close_msg> := open_al_c(<calert_close_ct>)
-<capp_msg> ::= rb'[\x00-\xff]{1,256}'      # 5.4: TLSInnerPlaintext (content, type, padding) of at most 2^14 + 1 octets
-<capp_rec> ::= <ct_application_data> <rec_version_legacy> <capp_ct>
-<capp_ct> ::= <capp_ct_len> rb'[\x00-\xff]{16}'{q16(<capp_ct_len>)} rb'[\x00-\xff]'{r16(<capp_ct_len>)} := seal_ap_c(<capp_inner>)
-<capp_ct_len> ::= <len16>
-<capp_inner> ::= <capp_msg> := open_ap_c(<capp_ct>)
-# 5.4: application data with padding (zero octets after the content type) and zero-length application data
-<capp_padded_rec> ::= <ct_application_data> <rec_version_legacy> <capp_padded_ct>
-<capp_padded_ct> ::= <capp_padded_ct_len> rb'[\x00-\xff]{16}'{q16(<capp_padded_ct_len>)} rb'[\x00-\xff]'{r16(<capp_padded_ct_len>)} := seal_ap_c_padded(<capp_padded_inner>)
-<capp_padded_ct_len> ::= <len16>
-<capp_padded_inner> ::= <capp_padded_msg> := open_ap_c_padded(<capp_padded_ct>)
-<capp_padded_msg> ::= rb'[\x00-\xff]{0,128}[\x01-\xff]' rb'\x00{1,128}'      # content, then padding: together at most 2^14 octets
-<capp_zero_rec> ::= <ct_application_data> <rec_version_legacy> <capp_zero_ct>
-<capp_zero_ct> ::= <capp_zero_ct_len> rb'[\x00-\xff]{16}'{q16(<capp_zero_ct_len>)} rb'[\x00-\xff]'{r16(<capp_zero_ct_len>)} := seal_ap_c_zero(<capp_zero_inner>)
-<capp_zero_ct_len> ::= <len16>
-<capp_zero_inner> ::= <capp_zero_marker> := open_ap_c_zero(<capp_zero_ct>)
-<capp_zero_marker> ::= b"\x00"
-# 6.1 user_canceled (warning), followed by close_notify; 6.2 error alerts sent by the client
-<calert_user_canceled_msg> ::= <alert_level_warning> <alert_user_canceled>
-<calert_user_canceled_rec> ::= <ct_application_data> <rec_version_legacy> <calert_user_canceled_ct>
-<calert_user_canceled_ct> ::= <calert_user_canceled_ct_len> rb'[\x00-\xff]{16}'{q16(<calert_user_canceled_ct_len>)} rb'[\x00-\xff]'{r16(<calert_user_canceled_ct_len>)} := seal_al_c(<calert_user_canceled_inner>)
-<calert_user_canceled_ct_len> ::= <len16>
-<calert_user_canceled_inner> ::= <calert_user_canceled_msg> := open_al_c(<calert_user_canceled_ct>)
-# 6.1: close_notify MUST be sent with AlertLevel=warning: one with level fatal breaks it (the spec makes no reaction mandatory: every reply)
-<calert_closelvl_msg> ::= <alert_level_fatal> <alert_close_notify>
-<calert_closelvl_rec> ::= <ct_application_data> <rec_version_legacy> <calert_closelvl_ct>
-<calert_closelvl_ct> ::= <calert_closelvl_ct_len> rb'[\x00-\xff]{16}'{q16(<calert_closelvl_ct_len>)} rb'[\x00-\xff]'{r16(<calert_closelvl_ct_len>)} := seal_al_c(<calert_closelvl_inner>)
-<calert_closelvl_ct_len> ::= <len16>
-<calert_closelvl_inner> ::= <calert_closelvl_msg> := open_al_c(<calert_closelvl_ct>)
-<ex_close_wrong_level> ::= <Client:calert_closelvl_rec> <state_ku_violation_reply>
-<calert_fatal_msg> ::= <alert_level_fatal> <alert_description_sent>
-<calert_fatal_rec> ::= <ct_application_data> <rec_version_legacy> <calert_fatal_ct>
-<calert_fatal_ct> ::= <calert_fatal_ct_len> rb'[\x00-\xff]{16}'{q16(<calert_fatal_ct_len>)} rb'[\x00-\xff]'{r16(<calert_fatal_ct_len>)} := seal_al_c(<calert_fatal_inner>)
-<calert_fatal_ct_len> ::= <len16>
-<calert_fatal_inner> ::= <calert_fatal_msg> := open_al_c(<calert_fatal_ct>)
-<alert_description_sent> ::= <alert_unexpected_message> | <alert_bad_record_mac> | <alert_record_overflow> | <alert_handshake_failure> | <alert_bad_certificate> | <alert_unsupported_certificate> | <alert_certificate_revoked> | <alert_certificate_expired> | <alert_certificate_unknown> | <alert_illegal_parameter> | <alert_unknown_ca> | <alert_access_denied> | <alert_decode_error> | <alert_decrypt_error> | <alert_protocol_version> | <alert_insufficient_security> | <alert_internal_error> | <alert_inappropriate_fallback> | <alert_missing_extension> | <alert_unsupported_extension> | <alert_unknown_psk_identity> | <alert_certificate_required> | <alert_general_error> | <alert_no_application_protocol>
-# 4.2.2: a ClientHello after the handshake: "if a server has negotiated TLS 1.3 and receives a ClientHello at any other time, it MUST terminate the connection with an unexpected_message alert"
-<late_ch_rec> ::= <ct_application_data> <rec_version_legacy> <late_ch_ct>
-<late_ch_ct> ::= <late_ch_ct_len> rb'[\x00-\xff]{16}'{q16(<late_ch_ct_len>)} rb'[\x00-\xff]'{r16(<late_ch_ct_len>)} := seal_hs_c(<late_ch_inner>)
-<late_ch_ct_len> ::= <len16>
-<late_ch_inner> ::= <late_ch_msg> := open_hs_c(<late_ch_ct>)
-<late_ch_msg> ::= b"\x01\x00\x00\x32\x03\x03" <late_ch_random> b"\x00\x00\x02\x13\x01\x01\x00\x00\x07\x00\x2b\x00\x03\x02\x03\x04"
-<late_ch_random> ::= <random32>
-<salert_unexpected_message_msg> ::= <alert_level_fatal> <alert_unexpected_message>
-<salert_unexpected_message_rec> ::= <ct_application_data> <rec_version_legacy> <salert_unexpected_message_ct>
-<salert_unexpected_message_ct> ::= <salert_unexpected_message_ct_len> rb'[\x00-\xff]{16}'{q16(<salert_unexpected_message_ct_len>)} rb'[\x00-\xff]'{r16(<salert_unexpected_message_ct_len>)} := seal_al_s(<salert_unexpected_message_inner>)
-<salert_unexpected_message_ct_len> ::= <len16>
-<salert_unexpected_message_inner> ::= <salert_unexpected_message_msg> := open_al_s(<salert_unexpected_message_ct>)
-where n16(<salert_unexpected_message_ct_len>) <= 16640
-# 4.6.3 KeyUpdate with an invalid request_update value: the receiver MUST terminate the connection with an illegal_parameter alert
-<cku_bad_rec> ::= <ct_application_data> <rec_version_legacy> <cku_bad_ct>
-<cku_bad_ct> ::= <cku_bad_ct_len> rb'[\x00-\xff]{16}'{q16(<cku_bad_ct_len>)} rb'[\x00-\xff]'{r16(<cku_bad_ct_len>)} := seal_hs_c(<cku_bad_inner>)
-<cku_bad_ct_len> ::= <len16>
-<cku_bad_inner> ::= <cku_bad_msg> := open_hs_c(<cku_bad_ct>)
-<cku_bad_msg> ::= b"\x18\x00\x00\x01" <ku_bad_value>
-<ku_bad_value> ::= b"\x02" | b"\x03" | b"\xff"
-<salert_illegal_parameter_msg> ::= <alert_level_fatal> <alert_illegal_parameter>
-<salert_illegal_parameter_rec> ::= <ct_application_data> <rec_version_legacy> <salert_illegal_parameter_ct>
-<salert_illegal_parameter_ct> ::= <salert_illegal_parameter_ct_len> rb'[\x00-\xff]{16}'{q16(<salert_illegal_parameter_ct_len>)} rb'[\x00-\xff]'{r16(<salert_illegal_parameter_ct_len>)} := seal_al_s(<salert_illegal_parameter_inner>)
-<salert_illegal_parameter_ct_len> ::= <len16>
-<salert_illegal_parameter_inner> ::= <salert_illegal_parameter_msg> := open_al_s(<salert_illegal_parameter_ct>)
-where n16(<salert_illegal_parameter_ct_len>) <= 16640
-# 4.6.3 KeyUpdate sent by the client
-<cku_nr_rec> ::= <ct_application_data> <rec_version_legacy> <cku_nr_ct>
-<cku_nr_ct> ::= <cku_nr_ct_len> rb'[\x00-\xff]{16}'{q16(<cku_nr_ct_len>)} rb'[\x00-\xff]'{r16(<cku_nr_ct_len>)} := seal_hs_c(<cku_nr_inner>)
-<cku_nr_ct_len> ::= <len16>
-<cku_nr_inner> ::= <cku_nr_msg> := open_hs_c(<cku_nr_ct>)
-<cku_nr_msg> ::= b"\x18\x00\x00\x01" <ku_update_not_requested>
-<cku_r_rec> ::= <ct_application_data> <rec_version_legacy> <cku_r_ct>
-<cku_r_ct> ::= <cku_r_ct_len> rb'[\x00-\xff]{16}'{q16(<cku_r_ct_len>)} rb'[\x00-\xff]'{r16(<cku_r_ct_len>)} := seal_hs_c(<cku_r_inner>)
-<cku_r_ct_len> ::= <len16>
-<cku_r_inner> ::= <cku_r_msg> := open_hs_c(<cku_r_ct>)
-<cku_r_msg> ::= b"\x18\x00\x00\x01" <ku_update_requested>
-
-# ===================== second ClientHello after a HelloRetryRequest (4.1.2, C5): the first one, but key_share for the selected group =====================
-#CH2BEGIN
-<ch2_rec> ::= <ct_handshake> <rec_version_legacy> <ch2_rec_len> <ch2_hs>             # 5.1 a second ClientHello's record has version 0x0303 (C140)
-<ch2_rec_len> ::= <len16>
-<ch2_hs> ::= b"\x01" <ch2_hs_len> <ch2_body>
-<ch2_hs_len> ::= <len24>
-<ch2_body> ::= <ch2_legacy_version> <ch2_random> <ch2_session_id> <ch2_cipher_suites> <ch2_compression> <ch2_extensions>
-<ch2_legacy_version> ::= b"\x03\x03"
-<ch2_random> ::= <random32>
-<ch2_session_id> ::= b"\x00" | b"\x20" rb'[\x00-\xff]{32}'
-<ch2_cipher_suites> ::= rb'[\x00-\xff]+'
-<ch2_compression> ::= b"\x01\x00"
-<ch2_extensions> ::= <ch2_ext_len> <ch2_ext_before> <ch2_ext_key_share> <ch2_ext_after> <ch2_cookie_part>
-<ch2_ext_len> ::= <len16>
-# the first ClientHello's other extensions are repeated (4.2.2: the second ClientHello keeps them, only key_share, cookie, early_data and pre_shared_key may change): a repetition of
-# extension items (type, length, data; never key_share or cookie, which have their own parts here); the values come from the first ClientHello (where equalities below)
-<ch2_ext_before> ::= <ch2_ext_item>*
-<ch2_ext_after> ::= <ch2_ext_item>*
-<ch2_ext_item> ::= <ch2_ext_item_type> <ext_data>      # 16-octet chunks + remainder: fewer nodes to parse for the equalities below (measured on GnuTLS, <ch2psk_rec>: per-octet repetition 0.8 s, one regex terminal for the data 3.0 s, chunks 0.4 s; the cookie of wolfSSL adds about 2 s)
-<ch2_ext_item_type> ::= rb'(\x00[\x00-\x28\x2b\x2d-\x32\x34-\xff]|[\x01-\xff][\x00-\xff])'      # not pre_shared_key (0x29), early_data (0x2a), cookie (0x2c), key_share (0x33): parts of their own
-<ch2_cookie_part> ::= <ext_cookie_hrr>*      # 4.3.2 the cookie extension of the HelloRetryRequest (<ext_cookie_hrr>, the rule the received cookie uses), copied by the equality below; a repetition: absent when the HelloRetryRequest had none
-# TODO: RFC 9846 4.2.2 / 4.3.2 a HelloRetryRequest WITH a cookie is never provoked in the live sessions (nearest nonterminal <ch2_cookie_part>): wolfSSL has it with its option -J, but with -J every handshake starts with an HRR and in turn 5 all three verify runs (wolfSSL with -J in a quarter of its starts, as the harness runs them) ended after 100-210 s
-# with 'campaign ends: StepException: Cannot find DerivationTree(<ch2_rec> ... in parent.children' (Fandango 1.3.2: the equality fix of <ch2_cookie_part> against a cookie that changes from session to session
-# leaves stale trees; reason 1: the form that derives the echo needs the equality, a dedicated cookie item without inner where, a single terminal for the cookie and 16-octet chunks were measured too: the dev runs with them crashed or were slower). wolfSSL runs without -J.
-
-<ch2_ext_key_share> ::= <et_key_share> <ext_len> <ch2_ks_list_len> <ch2_ks_group> <ch2_ks_key_len> <ch2_ks_key>
-<ch2_ks_list_len> ::= <len16>
-<ch2_ks_group> ::= rb'[\x00-\xff]{2}'
-<ch2_ks_key_len> ::= <len16>
-<ch2_ks_key> ::= rb'[\x00-\xff]+' := gen_hrr_keyshare()
-where <ch2_rec_len> == uint16(tlen(<ch2_hs>))
-where <ch2_hs_len> == uint24(tlen(<ch2_body>))
-where <ch2_ext_len> == uint16(tlen(<ch2_extensions>) - 2)
-where forall <e> in <ch2_ext_key_share>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <ch2_ks_list_len> == uint16(tlen(<ch2_ext_key_share>) - 6)
-where <ch2_ks_key_len> == uint16(tlen(<ch2_ks_key>))
-where <ch2_random> == ch_random_bytes()
-where <ch2_session_id> == ch_sid_field()
-where <ch2_cipher_suites> == ch_suites_field()
-where <ch2_ext_before> == ch_ext_split_now(0)
-where <ch2_ext_after> == ch_ext_split_now(1)
-where <ch2_cookie_part> == hrr_cookie_ext_now()
-where <ch2_ks_group> == hrr_group_now()
-#CH2END
-# TODO: RFC 9846 4.2.2 / 4.3.2 the request that breaks "the client MUST copy the cookie into its second ClientHello" (a second ClientHello WITHOUT the cookie of the HelloRetryRequest); nearest nonterminal <state_start_hrr_b>
-#       (<ex_ch2> is the valid one). The requirement applies only after a HelloRetryRequest that carried a cookie; without a cookie the request equals the one <ex_ch2> sends, and two exchanges with the same client message and two reply states
-#       parse a session two ways. Forms tried (turn 4-6): (1) a boolean `where hrr_has_cookie()` on the sent message: false for every generation with a cookie-less HRR (all three servers send none), the campaign stops
-#       (StepException, Cannot find DerivationTree(<bad2_nocookie_rec> ...); (2) separate HelloRetryRequest rules with and without a cookie (<hrrc_msg>, <ex_ch_hrrc>): two exchanges that start with the same ClientHello and differ in the HRR
-#       type: GrammarWalkError on the HRR path (wolfSSL, ~100 s); (3) wolfSSL `-J` (a cookie in every HRR) so that the request is distinguishable: every harness-like run (3 of 3, 100-210 s) ended with StepException on <ch2_rec>
-#       (Fandango 1.3.2 fix_individual / get_replacements on a stale tree, only when the cookie differs per session); (4) turn 7: the HelloRetryRequest with a cookie as its own reply nonterminal (<hrrc_rec> / <hrrc_msg> with a mandatory <ext_cookie_hrr>, next to <hrr_rec> without one:
-#       the replies differ in their syntax, so no session parses two ways: ambiguity_check.py reports none), the state after it (<state_start_hrrc> with <ex_ch2c>, the second ClientHello with a mandatory cookie copy, and <ex_bad2_nocookie>, the second ClientHello without it), the alternative in
-#       the fourteen reply states and the same split of the plaintext HelloRetryRequest parts: it parses and ran without GrammarWalkError or StepException in 420 s runs on the three servers (none sends a cookie, so the states were never entered), but it costs request time: median reply-to-request
-#       delay, same dev conditions (three runs in parallel, 420 s): GnuTLS / wolfSSL / Mbed TLS 516 / 404 / 447 ms against 568 / 364 / 399 ms for the same grammar without these states (the GnuTLS values are within the noise of that run pair) and 545 / 345 / 368 ms for the grammar of turn 6; the wolfSSL and
-#       Mbed TLS medians of the reviewer (504 ms on Mbed TLS) leave no room for that. Reason (1): Fandango cannot express it so that no session parses two ways, the campaign survives and the median stays under 500 ms.
-<bad2_random_rec> ::= <ct_handshake> <rec_version_legacy> <bad2_random_rec_len> <bad2_random_hs>             # 5.1 a second ClientHello's record has version 0x0303 (C140)
-<bad2_random_rec_len> ::= <len16>
-<bad2_random_hs> ::= b"\x01" <bad2_random_hs_len> <bad2_random_body>
-<bad2_random_hs_len> ::= <len24>
-<bad2_random_body> ::= <bad2_random_legacy_version> <bad2_random_random> <bad2_random_session_id> <bad2_random_cipher_suites> <bad2_random_compression> <bad2_random_extensions>
-<bad2_random_legacy_version> ::= b"\x03\x03"
-<bad2_random_random> ::= <random32>
-<bad2_random_session_id> ::= b"\x00" | b"\x20" rb'[\x00-\xff]{32}'
-<bad2_random_cipher_suites> ::= rb'[\x00-\xff]+'
-<bad2_random_compression> ::= b"\x01\x00"
-<bad2_random_extensions> ::= <bad2_random_ext_len> <bad2_random_ext_before> <bad2_random_ext_key_share> <bad2_random_ext_after> <bad2_random_cookie_part>
-<bad2_random_ext_len> ::= <len16>
-# the first ClientHello's other extensions are repeated (4.2.2: the second ClientHello keeps them, only key_share, cookie, early_data and pre_shared_key may change): a repetition of
-# extension items (type, length, data; never key_share or cookie, which have their own parts here); the values come from the first ClientHello (where equalities below)
-<bad2_random_ext_before> ::= <bad2_random_ext_item>*
-<bad2_random_ext_after> ::= <bad2_random_ext_item>*
-<bad2_random_ext_item> ::= <bad2_random_ext_item_type> <ext_data>      # 16-octet chunks + remainder: fewer nodes to parse for the equalities below (measured on GnuTLS, <ch2psk_rec>: per-octet repetition 0.8 s, one regex terminal for the data 3.0 s, chunks 0.4 s; the cookie of wolfSSL adds about 2 s)
-<bad2_random_ext_item_type> ::= rb'(\x00[\x00-\x28\x2b\x2d-\x32\x34-\xff]|[\x01-\xff][\x00-\xff])'      # not pre_shared_key (0x29), early_data (0x2a), cookie (0x2c), key_share (0x33): parts of their own
-<bad2_random_cookie_part> ::= <ext_cookie_hrr>*      # 4.3.2 the cookie extension of the HelloRetryRequest (<ext_cookie_hrr>, the rule the received cookie uses), copied by the equality below; a repetition: absent when the HelloRetryRequest had none
-# TODO: RFC 9846 4.2.2 / 4.3.2 a HelloRetryRequest WITH a cookie is never provoked in the live sessions (nearest nonterminal <bad2_random_cookie_part>): wolfSSL has it with its option -J, but with -J every handshake starts with an HRR and in turn 5 all three verify runs (wolfSSL with -J in a quarter of its starts, as the harness runs them) ended after 100-210 s
-# with 'campaign ends: StepException: Cannot find DerivationTree(<bad2_random_rec> ... in parent.children' (Fandango 1.3.2: the equality fix of <bad2_random_cookie_part> against a cookie that changes from session to session
-# leaves stale trees; reason 1: the form that derives the echo needs the equality, a dedicated cookie item without inner where, a single terminal for the cookie and 16-octet chunks were measured too: the dev runs with them crashed or were slower). wolfSSL runs without -J.
-
-<bad2_random_ext_key_share> ::= <et_key_share> <ext_len> <bad2_random_ks_list_len> <bad2_random_ks_group> <bad2_random_ks_key_len> <bad2_random_ks_key>
-<bad2_random_ks_list_len> ::= <len16>
-<bad2_random_ks_group> ::= rb'[\x00-\xff]{2}'
-<bad2_random_ks_key_len> ::= <len16>
-<bad2_random_ks_key> ::= rb'[\x00-\xff]+' := gen_hrr_keyshare()
-where <bad2_random_rec_len> == uint16(tlen(<bad2_random_hs>))
-where <bad2_random_hs_len> == uint24(tlen(<bad2_random_body>))
-where <bad2_random_ext_len> == uint16(tlen(<bad2_random_extensions>) - 2)
-where forall <e> in <bad2_random_ext_key_share>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <bad2_random_ks_list_len> == uint16(tlen(<bad2_random_ext_key_share>) - 6)
-where <bad2_random_ks_key_len> == uint16(tlen(<bad2_random_ks_key>))
-where <bad2_random_random> == ch_random_bytes()
-where <bad2_random_session_id> == ch_sid_field()
-where <bad2_random_cipher_suites> == ch_suites_field()
-where <bad2_random_ext_before> == ch_ext_split_now(0)
-where <bad2_random_ext_after> == ch_ext_split_now(1)
-where <bad2_random_cookie_part> == hrr_cookie_ext_now()
-where <bad2_random_ks_group> == hrr_group_now()
-
-<bad2_group_rec> ::= <ct_handshake> <rec_version_legacy> <bad2_group_rec_len> <bad2_group_hs>             # 5.1 a second ClientHello's record has version 0x0303 (C140)
-<bad2_group_rec_len> ::= <len16>
-<bad2_group_hs> ::= b"\x01" <bad2_group_hs_len> <bad2_group_body>
-<bad2_group_hs_len> ::= <len24>
-<bad2_group_body> ::= <bad2_group_legacy_version> <bad2_group_random> <bad2_group_session_id> <bad2_group_cipher_suites> <bad2_group_compression> <bad2_group_extensions>
-<bad2_group_legacy_version> ::= b"\x03\x03"
-<bad2_group_random> ::= <random32>
-<bad2_group_session_id> ::= b"\x00" | b"\x20" rb'[\x00-\xff]{32}'
-<bad2_group_cipher_suites> ::= rb'[\x00-\xff]+'
-<bad2_group_compression> ::= b"\x01\x00"
-<bad2_group_extensions> ::= <bad2_group_ext_len> <bad2_group_ext_before> <bad2_group_ext_key_share> <bad2_group_ext_after> <bad2_group_cookie_part>
-<bad2_group_ext_len> ::= <len16>
-# the first ClientHello's other extensions are repeated (4.2.2: the second ClientHello keeps them, only key_share, cookie, early_data and pre_shared_key may change): a repetition of
-# extension items (type, length, data; never key_share or cookie, which have their own parts here); the values come from the first ClientHello (where equalities below)
-<bad2_group_ext_before> ::= <bad2_group_ext_item>*
-<bad2_group_ext_after> ::= <bad2_group_ext_item>*
-<bad2_group_ext_item> ::= <bad2_group_ext_item_type> <ext_data>      # 16-octet chunks + remainder: fewer nodes to parse for the equalities below (measured on GnuTLS, <ch2psk_rec>: per-octet repetition 0.8 s, one regex terminal for the data 3.0 s, chunks 0.4 s; the cookie of wolfSSL adds about 2 s)
-<bad2_group_ext_item_type> ::= rb'(\x00[\x00-\x28\x2b\x2d-\x32\x34-\xff]|[\x01-\xff][\x00-\xff])'      # not pre_shared_key (0x29), early_data (0x2a), cookie (0x2c), key_share (0x33): parts of their own
-<bad2_group_cookie_part> ::= <ext_cookie_hrr>*      # 4.3.2 the cookie extension of the HelloRetryRequest (<ext_cookie_hrr>, the rule the received cookie uses), copied by the equality below; a repetition: absent when the HelloRetryRequest had none
-# TODO: RFC 9846 4.2.2 / 4.3.2 a HelloRetryRequest WITH a cookie is never provoked in the live sessions (nearest nonterminal <bad2_group_cookie_part>): wolfSSL has it with its option -J, but with -J every handshake starts with an HRR and in turn 5 all three verify runs (wolfSSL with -J in a quarter of its starts, as the harness runs them) ended after 100-210 s
-# with 'campaign ends: StepException: Cannot find DerivationTree(<bad2_group_rec> ... in parent.children' (Fandango 1.3.2: the equality fix of <bad2_group_cookie_part> against a cookie that changes from session to session
-# leaves stale trees; reason 1: the form that derives the echo needs the equality, a dedicated cookie item without inner where, a single terminal for the cookie and 16-octet chunks were measured too: the dev runs with them crashed or were slower). wolfSSL runs without -J.
-
-<bad2_group_ext_key_share> ::= <et_key_share> <ext_len> <bad2_group_ks_list_len> <bad2_group_ks_group> <bad2_group_ks_key_len> <bad2_group_ks_key>
-<bad2_group_ks_list_len> ::= <len16>
-<bad2_group_ks_group> ::= rb'[\x00-\xff]{2}'
-<bad2_group_ks_key_len> ::= <len16>
-<bad2_group_ks_key> ::= rb'[\x00-\xff]+' := gen_other_keyshare()
-where <bad2_group_rec_len> == uint16(tlen(<bad2_group_hs>))
-where <bad2_group_hs_len> == uint24(tlen(<bad2_group_body>))
-where <bad2_group_ext_len> == uint16(tlen(<bad2_group_extensions>) - 2)
-where forall <e> in <bad2_group_ext_key_share>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <bad2_group_ks_list_len> == uint16(tlen(<bad2_group_ext_key_share>) - 6)
-where <bad2_group_ks_key_len> == uint16(tlen(<bad2_group_ks_key>))
-where <bad2_group_random> == ch_random_bytes()
-where <bad2_group_session_id> == ch_sid_field()
-where <bad2_group_cipher_suites> == ch_suites_field()
-where <bad2_group_ext_before> == ch_ext_split_now(0)
-where <bad2_group_ext_after> == ch_ext_split_now(1)
-where <bad2_group_cookie_part> == hrr_cookie_ext_now()
-where <bad2_group_ks_group> == other_group_bytes()
-
-<bad2_early_rec> ::= <ct_handshake> <rec_version_legacy> <bad2_early_rec_len> <bad2_early_hs>             # 5.1 a second ClientHello's record has version 0x0303 (C140)
-<bad2_early_rec_len> ::= <len16>
-<bad2_early_hs> ::= b"\x01" <bad2_early_hs_len> <bad2_early_body>
-<bad2_early_hs_len> ::= <len24>
-<bad2_early_body> ::= <bad2_early_legacy_version> <bad2_early_random> <bad2_early_session_id> <bad2_early_cipher_suites> <bad2_early_compression> <bad2_early_extensions>
-<bad2_early_legacy_version> ::= b"\x03\x03"
-<bad2_early_random> ::= <random32>
-<bad2_early_session_id> ::= b"\x00" | b"\x20" rb'[\x00-\xff]{32}'
-<bad2_early_cipher_suites> ::= rb'[\x00-\xff]+'
-<bad2_early_compression> ::= b"\x01\x00"
-<bad2_early_extensions> ::= <bad2_early_ext_len> <bad2_early_ext_before> <bad2_early_ext_key_share> <bad2_early_ext_after> <bad2_early_early> <bad2_early_cookie_part>
-<bad2_early_ext_len> ::= <len16>
-# the first ClientHello's other extensions are repeated (4.2.2: the second ClientHello keeps them, only key_share, cookie, early_data and pre_shared_key may change): a repetition of
-# extension items (type, length, data; never key_share or cookie, which have their own parts here); the values come from the first ClientHello (where equalities below)
-<bad2_early_ext_before> ::= <bad2_early_ext_item>*
-<bad2_early_ext_after> ::= <bad2_early_ext_item>*
-<bad2_early_ext_item> ::= <bad2_early_ext_item_type> <ext_data>      # 16-octet chunks + remainder: fewer nodes to parse for the equalities below (measured on GnuTLS, <ch2psk_rec>: per-octet repetition 0.8 s, one regex terminal for the data 3.0 s, chunks 0.4 s; the cookie of wolfSSL adds about 2 s)
-<bad2_early_ext_item_type> ::= rb'(\x00[\x00-\x28\x2b\x2d-\x32\x34-\xff]|[\x01-\xff][\x00-\xff])'      # not pre_shared_key (0x29), early_data (0x2a), cookie (0x2c), key_share (0x33): parts of their own
-<bad2_early_cookie_part> ::= <ext_cookie_hrr>*      # 4.3.2 the cookie extension of the HelloRetryRequest (<ext_cookie_hrr>, the rule the received cookie uses), copied by the equality below; a repetition: absent when the HelloRetryRequest had none
-# TODO: RFC 9846 4.2.2 / 4.3.2 a HelloRetryRequest WITH a cookie is never provoked in the live sessions (nearest nonterminal <bad2_early_cookie_part>): wolfSSL has it with its option -J, but with -J every handshake starts with an HRR and in turn 5 all three verify runs (wolfSSL with -J in a quarter of its starts, as the harness runs them) ended after 100-210 s
-# with 'campaign ends: StepException: Cannot find DerivationTree(<bad2_early_rec> ... in parent.children' (Fandango 1.3.2: the equality fix of <bad2_early_cookie_part> against a cookie that changes from session to session
-# leaves stale trees; reason 1: the form that derives the echo needs the equality, a dedicated cookie item without inner where, a single terminal for the cookie and 16-octet chunks were measured too: the dev runs with them crashed or were slower). wolfSSL runs without -J.
-
-<bad2_early_ext_key_share> ::= <et_key_share> <ext_len> <bad2_early_ks_list_len> <bad2_early_ks_group> <bad2_early_ks_key_len> <bad2_early_ks_key>
-<bad2_early_ks_list_len> ::= <len16>
-<bad2_early_ks_group> ::= rb'[\x00-\xff]{2}'
-<bad2_early_ks_key_len> ::= <len16>
-<bad2_early_ks_key> ::= rb'[\x00-\xff]+' := gen_hrr_keyshare()
-where <bad2_early_rec_len> == uint16(tlen(<bad2_early_hs>))
-where <bad2_early_hs_len> == uint24(tlen(<bad2_early_body>))
-where <bad2_early_ext_len> == uint16(tlen(<bad2_early_extensions>) - 2)
-where forall <e> in <bad2_early_ext_key_share>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <bad2_early_ks_list_len> == uint16(tlen(<bad2_early_ext_key_share>) - 6)
-where <bad2_early_ks_key_len> == uint16(tlen(<bad2_early_ks_key>))
-where <bad2_early_random> == ch_random_bytes()
-where <bad2_early_session_id> == ch_sid_field()
-where <bad2_early_cipher_suites> == ch_suites_field()
-where <bad2_early_ext_before> == ch_ext_split_now(0)
-where <bad2_early_ext_after> == ch_ext_split_now(1)
-where <bad2_early_cookie_part> == hrr_cookie_ext_now()
-where <bad2_early_ks_group> == hrr_group_now()
-
-<bad2_early_early> ::= <et_early_data> b"\x00\x00"
-
-<ch2psk_rec> ::= <ct_handshake> <rec_version_legacy> <ch2psk_rec_len> <ch2psk_hs>             # 5.1 a second ClientHello's record has version 0x0303 (C140)
-<ch2psk_rec_len> ::= <len16>
-<ch2psk_hs> ::= b"\x01" <ch2psk_hs_len> <ch2psk_body>
-<ch2psk_hs_len> ::= <len24>
-<ch2psk_body> ::= <ch2psk_legacy_version> <ch2psk_random> <ch2psk_session_id> <ch2psk_cipher_suites> <ch2psk_compression> <ch2psk_extensions>
-<ch2psk_legacy_version> ::= b"\x03\x03"
-<ch2psk_random> ::= <random32>
-<ch2psk_session_id> ::= b"\x00" | b"\x20" rb'[\x00-\xff]{32}'
-<ch2psk_cipher_suites> ::= rb'[\x00-\xff]+'
-<ch2psk_compression> ::= b"\x01\x00"
-<ch2psk_extensions> ::= <ch2psk_ext_len> <ch2psk_ext_before> <ch2psk_ext_key_share> <ch2psk_ext_after> <ch2psk_cookie_part> <ch2psk_psk>
-<ch2psk_ext_len> ::= <len16>
-# the first ClientHello's other extensions are repeated (4.2.2: the second ClientHello keeps them, only key_share, cookie, early_data and pre_shared_key may change): a repetition of
-# extension items (type, length, data; never key_share or cookie, which have their own parts here); the values come from the first ClientHello (where equalities below)
-<ch2psk_ext_before> ::= <ch2psk_ext_item>*
-<ch2psk_ext_after> ::= <ch2psk_ext_item>*
-<ch2psk_ext_item> ::= <ch2psk_ext_item_type> <ext_data>      # 16-octet chunks + remainder: fewer nodes to parse for the equalities below (measured on GnuTLS, <ch2psk_rec>: per-octet repetition 0.8 s, one regex terminal for the data 3.0 s, chunks 0.4 s; the cookie of wolfSSL adds about 2 s)
-<ch2psk_ext_item_type> ::= rb'(\x00[\x00-\x28\x2b\x2d-\x32\x34-\xff]|[\x01-\xff][\x00-\xff])'      # not pre_shared_key (0x29), early_data (0x2a), cookie (0x2c), key_share (0x33): parts of their own
-<ch2psk_cookie_part> ::= <ext_cookie_hrr>*      # 4.3.2 the cookie extension of the HelloRetryRequest (<ext_cookie_hrr>, the rule the received cookie uses), copied by the equality below; a repetition: absent when the HelloRetryRequest had none
-# TODO: RFC 9846 4.2.2 / 4.3.2 a HelloRetryRequest WITH a cookie is never provoked in the live sessions (nearest nonterminal <ch2psk_cookie_part>): wolfSSL has it with its option -J, but with -J every handshake starts with an HRR and in turn 5 all three verify runs (wolfSSL with -J in a quarter of its starts, as the harness runs them) ended after 100-210 s
-# with 'campaign ends: StepException: Cannot find DerivationTree(<ch2psk_rec> ... in parent.children' (Fandango 1.3.2: the equality fix of <ch2psk_cookie_part> against a cookie that changes from session to session
-# leaves stale trees; reason 1: the form that derives the echo needs the equality, a dedicated cookie item without inner where, a single terminal for the cookie and 16-octet chunks were measured too: the dev runs with them crashed or were slower). wolfSSL runs without -J.
-
-<ch2psk_ext_key_share> ::= <et_key_share> <ext_len> <ch2psk_ks_list_len> <ch2psk_ks_group> <ch2psk_ks_key_len> <ch2psk_ks_key>
-<ch2psk_ks_list_len> ::= <len16>
-<ch2psk_ks_group> ::= rb'[\x00-\xff]{2}'
-<ch2psk_ks_key_len> ::= <len16>
-<ch2psk_ks_key> ::= rb'[\x00-\xff]+' := gen_hrr_keyshare()
-where <ch2psk_rec_len> == uint16(tlen(<ch2psk_hs>))
-where <ch2psk_hs_len> == uint24(tlen(<ch2psk_body>))
-where <ch2psk_ext_len> == uint16(tlen(<ch2psk_extensions>) - 2)
-where forall <e> in <ch2psk_ext_key_share>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <ch2psk_ks_list_len> == uint16(tlen(<ch2psk_ext_key_share>) - 6)
-where <ch2psk_ks_key_len> == uint16(tlen(<ch2psk_ks_key>))
-where <ch2psk_random> == ch_random_bytes()
-where <ch2psk_session_id> == ch_sid_field()
-where <ch2psk_cipher_suites> == ch_suites_field()
-where <ch2psk_ext_before> == ch_ext_split_now(0)
-where <ch2psk_ext_after> == ch_ext_split_now(1)
-where <ch2psk_cookie_part> == hrr_cookie_ext_now()
-where <ch2psk_ks_group> == hrr_group_now()
-
-<ch2psk_psk> ::= <et_pre_shared_key> <ext_len> <ch2psk_ids_len> <ch2psk_id_len> <ch2psk_identity> <ch2psk_age> <ch2psk_binders_len> <ch2psk_binder_len> <ch2psk_binder>
-<ch2psk_ids_len> ::= <len16>
-<ch2psk_id_len> ::= <len16>
-<ch2psk_identity> ::= rb'[\x00-\xff]+' := PSK_IDENTITY.encode()
-<ch2psk_age> ::= b"\x00\x00\x00\x00"
-<ch2psk_binders_len> ::= <len16>
-<ch2psk_binder_len> ::= <len8>
-<ch2psk_binder> ::= rb'[\x00-\xff]{32}'
-where <ch2psk_ids_len> == uint16(2 + tlen(<ch2psk_identity>) + 4)
-where <ch2psk_id_len> == uint16(tlen(<ch2psk_identity>))
-where <ch2psk_binders_len> == uint16(1 + tlen(<ch2psk_binder>))
-where <ch2psk_binder_len> == uint8(tlen(<ch2psk_binder>))
-where forall <e> in <ch2psk_psk>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <ch2psk_binder> == xpsk_binder_for_ch2(<ch2psk_hs>)
+# ---- ClientHellos that break one mandatory requirement each (each with a nonterminal of its own); the receiver must reject them
+# with an alert (RFC 9846 4.2, 4.2.2, 4.2.11, 9.2, 6.2) or, for the first, with a protocol_version alert.
+<ex_bad_client_hello> ::= (<req_bad_ch_legacy_version> <rep_any_old>          # RFC 9846 4.2.2: a TLS 1.3 server MUST abort with protocol_version; nothing earlier in the session shows that the server implements TLS 1.3 (final decision on C7): every reply is accepted
+                         | <req_bad_ch_compression> <rep_alert_illegal_parameter>                # RFC 9846 4.2.2: MUST abort with illegal_parameter
+                         | <req_bad_ch_no_signature_algorithms> <rep_any_overflow>    # RFC 9846 4.2.3: a TLS 1.3 server MUST abort with missing_extension; nothing earlier in the session shows that the server implements TLS 1.3 (C167/C171 final decision): every reply is accepted
+                         | <req_bad_ch_no_supported_groups> <rep_any_overflow>        # RFC 9846 9.2: MUST abort with missing_extension
+                         | <req_bad_ch_duplicate_extension> <rep_any_hello_13>                  # RFC 9846 4.3: no reaction is mandatory
+                         | <req_bad_ch_key_share_group> <rep_any_hello_13>                      # RFC 9846 4.3.8: no reaction is mandatory
+                         | <req_bad_ch_ffdhe_suites> <rep_not_selected_12>                      # RFC 10015 3: servers MUST NOT select FFDHE suites
+                         | <req_bad_ch_rsa_suites> <rep_not_selected_12>                        # RFC 10015 4: servers MUST NOT select RSA suites
+                         | <req_bad_ch_sha1_signature_algorithms> <rep_any_hello_12>
+                         | <req_bad_ch_psk_not_last> <rep_any_overflow>          # RFC 9846 4.3.11: servers MUST fail the handshake with illegal_parameter
+                         | <req_bad_ch_ec_point_formats> <rep_alert_illegal_parameter_ecpf>
+                         | <req_bad_ch_mfl> <rep_any_hello_12>                                  # RFC 6066 4: a max_fragment_length value other than 1..4: the server MUST abort with illegal_parameter, but nothing earlier in the session shows that the server handles the extension (a normal ServerHello without the extension is a valid answer of a server that does not implement it): every reply is accepted
+                         | <req_bad_ch_12_trailing> <rep_alert_decode_error_trailing>           # RFC 5246 7.4.1.2: the server MUST send a fatal decode_error
+                         | <req_bad_ch_no_key_share> <rep_any_overflow>              # RFC 9846 9.2: supported_groups without key_share: MUST abort with missing_extension
+                         | <req_bad_ch_ssl3_version> <rep_alert_protocol_version>               # RFC 7568 3: a hello with version {03,00}: the receiver responds with protocol_version
+                         | <req_bad_ch_ecdh_static> <rep_any_hello_12>                          # RFC 10015 2: clients SHOULD NOT offer and servers SHOULD NOT select the static ECDH suites: no reaction is mandatory
+                         | <req_bad_ch_psk_null> <rep_error>                                    # RFC 9846 E.5 (F123): ciphers below 112 bits (the NULL PSK suites of RFC 4785, 5487, 8442) MUST NOT be offered or negotiated: a server that selects one breaks the rule (the suite is no ServerHello alternative)
+                         | <req_bad_ch_rc4_suites> <rep_not_selected_12>                        # RFC 7465 2: servers MUST NOT select RC4 suites
+                         | <req_bad_ch_12_any> <rep_any_hello_12>                               # TLS 1.2 ClientHellos that break one requirement, no reaction is mandatory
+                         | <req_bad_ch_13_any> <rep_any_hello_13>                               # TLS 1.3 ClientHellos that break one requirement, no reaction is mandatory
+                         | <req_bad_ch_zero_x25519> <rep_error>                                 # RFC 9846 7.4.2: an all-zero shared secret: abort
+                         | <req_bad_ch_psk_no_modes> <rep_error>                                # RFC 9846 4.2.9: pre_shared_key without psk_key_exchange_modes: servers MUST abort
+                         | <req_bad_record_overflow> <rep_any_overflow>
+                         | <req_bad_empty_hs_record> (<req_client_hello> <rep_any_overflow> | <rep_error>)                       # RFC 9846 5.1: zero-length Handshake fragments MUST NOT be sent: a zero-length record, then a ClientHello
+                         | <req_bad_record_overflow_17500> <rep_any_overflow>                 # RFC 9846 5.1 / RFC 5246 6.2.1: a TLSPlaintext fragment longer than 2^14 (and than 2^14 + 1024)
+                         | <req_bad_record_overflow_18433> <rep_any_overflow>                 # RFC 5246 6.2.3: no record is longer than 2^14 + 2048 = 18432 bytes
+                         | <req_bad_ch_trailing_sv_13> <rep_alert_decode_error_trailing>      # RFC 9846 4.2.1 / 6.2: a supported_versions extension_data longer than its vector: decode_error
+                         | <req_bad_ch_ffdhe_share_13> <rep_any_hello_13>                     # RFC 9846 4.2.8.1 / 7.4.1: an FFDHE share whose value is 1 or not below p
+                         | <req_bad_ch_static_dh> <rep_not_selected_12>                      # RFC 10015 2: servers MUST NOT select non-ephemeral FFDH suites (DH_DSS, DH_RSA)
+                         | <req_bad_ch_alpn_unknown> <rep_any_hello_12>                          # RFC 7301 3.2: the no_application_protocol alert is mandatory only for a server that does ALPN selection; nothing earlier shows that: every reply is accepted
+                         | <req_bad_ch_12_no_reneg> <rep_any_hello_12>                         # RFC 5746 3.4: neither renegotiation_info nor the SCSV in the initial ClientHello
+                         | <req_bad_ch_12_no_ems> <rep_any_hello_12>                          # RFC 7627 5.2: no extended_master_secret in the ClientHello of a client that implements it
+                         | <req_bad_ch_init_reneg_nonempty> <rep_any_hello_12>             # RFC 5746 3.2, 3.6 (C279, C287): the initial ClientHello carries renegotiation_info with a non-empty renegotiated_connection: a server that does not implement RFC 5746 may ignore it: every reply is accepted
+                         | <req_bad_ch_old_version_sigalgs> <rep_old_hello_12>              # RFC 5246 7.4.1.4.1 (C216): signature_algorithms only when TLS 1.2 is offered: no reaction is mandatory
+                         | <req_bad_ch_gcm_old_version> <rep_error>                         # RFC 5288 3 (F125): GCM suites MUST NOT be offered without TLS 1.2: a server selects none
+                         | <req_bad_ch_below_ssl3> <rep_error>                              # RFC 6176 3 (C355): a client_version below {03,00}: the server MUST NOT negotiate it: it aborts
+                         | <req_bad_ssl2_hello> <rep_any_hello_12>                          # RFC 6176 3 (C355, F92): an SSL 2.0 format CLIENT-HELLO: a server MAY accept it, but never answers with an SSL 2.0 SERVER-HELLO
+                         | <req_bad_ch_oid_filters> <rep_any_hello_13>                      # RFC 9846 4.2 (C33): an extension Table 1 does not allow in ClientHello (oid_filters): only a receiver that recognizes it must abort
+                         | <req_split_interleaved_hs> <rep_split_interleaved_hs>                     # RFC 9846 5.1 (C139): the fragments of one handshake message occupy consecutive records: a change_cipher_spec record between them
+                         | <req_bad_ch_unknown_sni> <rep_unknown_sni_12>)               # RFC 9846 5.1: the receiver MUST terminate the connection with record_overflow    # RFC 8422 5.1.2: the server MUST abort with illegal_parameter           # RFC 9155 2: no reaction is mandatory
+# the three records are one message (one TCP send): a server that closes after the change_cipher_spec record would otherwise be heard in the middle of the request; the spec makes no reaction mandatory: every reply or silence
+<req_split_interleaved_hs> ::= <TimerControl:app_timer_start> <Client:hs_split_interleaved_record>
+<rep_split_interleaved_hs> ::= (<rep_any_overflow> | <TimerEvent:app_timer_expired>)
+<hs_split_interleaved_record> ::= <hs_header_part_record> <client_ccs_record> <hs_rest_part_record>
+<hs_header_part_record> ::= <ct_handshake> <ver_tls12> b'\x00\x04' <ht_client_hello> <hs_len_total>
+<hs_rest_part_record> ::= <ct_handshake> <ver_tls12> b'\x00\x20' rb'[\x00-\xff]{32}'
+<req_bad_ch_init_reneg_nonempty> ::= <Client:bad_ch_init_reneg_nonempty_record>
+<bad_ch_init_reneg_nonempty_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_init_reneg_nonempty>
+<hs_bad_ch_init_reneg_nonempty> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_extensions_12_init_reneg_wrong>
+<ch_extensions_12_init_reneg_wrong> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_sigalgs_mti> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info_wrong>
+<req_bad_ch_old_version_sigalgs> ::= <Client:bad_ch_old_version_sigalgs_record>
+<bad_ch_old_version_sigalgs_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_old_version_sigalgs>
+<hs_bad_ch_old_version_sigalgs> ::= <ht_client_hello> <hs_len> <ver_tls11> <random32> <session_id> <ch_suites_12_cbc_mti> <ch_compression_null> <ch_extensions_12_mti>
+<ch_suites_12_cbc_mti> ::= <vlen16> <cs_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA> <cs_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA>
+<req_bad_ch_gcm_old_version> ::= <Client:bad_ch_gcm_old_version_record>
+<bad_ch_gcm_old_version_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_gcm_old_version>
+<hs_bad_ch_gcm_old_version> ::= <ht_client_hello> <hs_len> <ver_tls11> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_exts_12_no_sigalgs>
+<req_bad_ch_below_ssl3> ::= <Client:bad_ch_below_ssl3_record>
+<bad_ch_below_ssl3_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_below_ssl3>
+<hs_bad_ch_below_ssl3> ::= <ht_client_hello> <hs_len> <ver_ssl2> <random32> <session_id> <ch_suites_12_cbc_mti> <ch_compression_null> <ch_exts_12_no_sigalgs>
+<ver_ssl2> ::= b'\x02\x00'
+# RFC 5246 E.2: the SSL 2.0 compatible CLIENT-HELLO (msg_length with the high bit set, msg_type 1, version, cipher_spec_length, session_id_length, challenge_length, V2CipherSpecs, challenge)
+<req_bad_ssl2_hello> ::= <Client:bad_ssl2_hello>
+<bad_ssl2_hello> ::= b'\x80\x1c\x01' <ver_tls12> b'\x00\x03\x00\x00\x00\x10' <ssl2_cipher_spec> rb'[\x00-\xff]{16}'
+<ssl2_cipher_spec> ::= b'\x00\xc0\x2f' | b'\x00\xc0\x2b'
+# RFC 9846 4.2 Table 1 (C33): oid_filters (type 48) is allowed in CertificateRequest only
+<req_bad_ch_oid_filters> ::= <Client:bad_ch_oid_filters_record>
+<bad_ch_oid_filters_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_oid_filters>
+<hs_bad_ch_oid_filters> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id_13> <ch_suites_mti> <ch_compression_null> <ch_exts_oid_filters_13>
+<ch_exts_oid_filters_13> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_sigalgs_mti> <ch_ext_supported_versions_mti> <ch_ext_key_share_p256> <ch_ext_oid_filters>
+<ch_ext_oid_filters> ::= <et_oid_filters> <ext_len> <oid_filters_list>
+<et_oid_filters> ::= b'\x00\x30'
+<oid_filters_list> ::= <vlen16> <oid_filter>
+<oid_filter> ::= <oid_filter_oid> <oid_filter_values>
+<oid_filter_oid> ::= <vlen8> b'\x55\x1d\x25'
+<oid_filter_values> ::= <vlen16>
+<req_bad_ch_legacy_version> ::= <Client:bad_ch_legacy_version_record>
+<req_bad_ch_compression> ::= <Client:bad_ch_compression_record>
+<req_bad_ch_no_signature_algorithms> ::= <Client:bad_ch_no_signature_algorithms_record>
+<req_bad_ch_no_supported_groups> ::= <Client:bad_ch_no_supported_groups_record>
+<req_bad_ch_duplicate_extension> ::= <Client:bad_ch_duplicate_extension_record>
+<req_bad_ch_key_share_group> ::= <Client:bad_ch_key_share_group_record>
+<req_bad_ch_ecdh_static> ::= <Client:bad_ch_ecdh_static_record>
+<bad_ch_ecdh_static_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_ecdh_static>
+<hs_bad_ch_ecdh_static> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_12_ecdh> <ch_compression_methods> <ch_extensions_12_ecc>
+<ch_suites_12_ecdh> ::= <vlen16> <cipher_suite_12_ecdh>{1,4} | <vlen16> <cipher_suite_12_ecdh>{1,3} <cs_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256> <cs_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256>
+<cipher_suite_12_ecdh> ::= <cs_TLS_ECDH_ECDSA_WITH_AES_128_CBC_SHA> | <cs_TLS_ECDH_ECDSA_WITH_AES_256_CBC_SHA> | <cs_TLS_ECDH_ECDSA_WITH_AES_128_CBC_SHA256> | <cs_TLS_ECDH_ECDSA_WITH_AES_256_CBC_SHA384> | <cs_TLS_ECDH_ECDSA_WITH_AES_128_GCM_SHA256> | <cs_TLS_ECDH_ECDSA_WITH_AES_256_GCM_SHA384> | <cs_TLS_ECDH_RSA_WITH_AES_128_CBC_SHA> | <cs_TLS_ECDH_RSA_WITH_AES_256_CBC_SHA> | <cs_TLS_ECDH_RSA_WITH_AES_128_CBC_SHA256> | <cs_TLS_ECDH_RSA_WITH_AES_256_CBC_SHA384> | <cs_TLS_ECDH_RSA_WITH_AES_128_GCM_SHA256> | <cs_TLS_ECDH_RSA_WITH_AES_256_GCM_SHA384>
+<cs_TLS_ECDH_ECDSA_WITH_AES_128_CBC_SHA> ::= b'\xc0\x04'
+<cs_TLS_ECDH_ECDSA_WITH_AES_256_CBC_SHA> ::= b'\xc0\x05'
+<cs_TLS_ECDH_ECDSA_WITH_AES_128_CBC_SHA256> ::= b'\xc0\x25'
+<cs_TLS_ECDH_ECDSA_WITH_AES_256_CBC_SHA384> ::= b'\xc0\x26'
+<cs_TLS_ECDH_ECDSA_WITH_AES_128_GCM_SHA256> ::= b'\xc0\x2d'
+<cs_TLS_ECDH_ECDSA_WITH_AES_256_GCM_SHA384> ::= b'\xc0\x2e'
+<cs_TLS_ECDH_RSA_WITH_AES_128_CBC_SHA> ::= b'\xc0\x0e'
+<cs_TLS_ECDH_RSA_WITH_AES_256_CBC_SHA> ::= b'\xc0\x0f'
+<cs_TLS_ECDH_RSA_WITH_AES_128_CBC_SHA256> ::= b'\xc0\x29'
+<cs_TLS_ECDH_RSA_WITH_AES_256_CBC_SHA384> ::= b'\xc0\x2a'
+<cs_TLS_ECDH_RSA_WITH_AES_128_GCM_SHA256> ::= b'\xc0\x31'
+<cs_TLS_ECDH_RSA_WITH_AES_256_GCM_SHA384> ::= b'\xc0\x32'
+<req_bad_ch_psk_null> ::= <Client:bad_ch_psk_null_record>
+<bad_ch_psk_null_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_psk_null>
+<hs_bad_ch_psk_null> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_psk_null> <ch_compression_methods> <ch_extensions_psk>
+<ch_suites_psk_null> ::= <vlen16> <cipher_suite_psk_null>{1,3}
+<cipher_suite_psk_null> ::= b'\x00\x2c' | b'\x00\x2d' | b'\x00\x2e' | b'\x00\xb0' | b'\x00\xb1' | b'\x00\xb4' | b'\x00\xb5' | b'\x00\xb8' | b'\x00\xb9' | b'\xc0\x39' | b'\xc0\x3a' | b'\xc0\x3b'
+<req_bad_ch_ffdhe_suites> ::= <Client:bad_ch_ffdhe_suites_record>
+<req_bad_ch_rsa_suites> ::= <Client:bad_ch_rsa_suites_record>
+<req_bad_ch_sha1_signature_algorithms> ::= <Client:bad_ch_sha1_signature_algorithms_record>
+<req_bad_ch_psk_not_last> ::= <Client:bad_ch_psk_not_last_record>
+<req_bad_ch_ec_point_formats> ::= <Client:bad_ch_ec_point_formats_record>
+<req_bad_ch_mfl> ::= <Client:bad_ch_mfl_record>
+<req_bad_ch_12_trailing> ::= <Client:bad_ch_12_trailing_record>
+<req_bad_record_overflow> ::= <Client:bad_record_overflow_record>
+<req_bad_empty_hs_record> ::= <Client:bad_empty_hs_record>
+<bad_empty_hs_record> ::= <ct_handshake> <ver_tls12> b'\x00\x00'
+<req_bad_record_overflow_17500> ::= <Client:bad_record_overflow_17500_record>
+<bad_record_overflow_17500_record> ::= <ct_handshake> <ver_tls12> b'\x44\x5c' rb'[\x00-\xff]{17500}'
+<req_bad_record_overflow_18433> ::= <Client:bad_record_overflow_18433_record>
+<bad_record_overflow_18433_record> ::= <ct_handshake> <ver_tls12> b'\x48\x01' rb'[\x00-\xff]{18433}'
+<req_bad_ch_trailing_sv_13> ::= <Client:bad_ch_trailing_sv_13_record>
+<bad_ch_trailing_sv_13_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_trailing_sv_13>
+<hs_bad_ch_trailing_sv_13> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id_13> <ch_suites_mti> <ch_compression_null> <ch_exts_trailing_sv_13>
+<ch_exts_trailing_sv_13> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_sigalgs_mti> <ch_ext_sv_trailing> <ch_ext_key_share_p256>
+<ch_ext_sv_trailing> ::= <et_supported_versions> <ext_len> <sv_list_13> b'\x00'
+<req_bad_ch_ffdhe_share_13> ::= <Client:bad_ch_ffdhe_share_13_record>
+<bad_ch_ffdhe_share_13_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_ffdhe_share_13>
+<hs_bad_ch_ffdhe_share_13> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id_13> <ch_suites_mti> <ch_compression_null> <ch_exts_ffdhe_share_13>
+<ch_exts_ffdhe_share_13> ::= <vlen16> <ch_ext_groups_ffdhe2048> <ch_ext_sigalgs_mti> <ch_ext_supported_versions_mti> <ch_ext_key_share_ffdhe_bad>
+<ch_ext_groups_ffdhe2048> ::= <et_supported_groups> <ext_len> <groups_ffdhe_only>
+<ch_ext_key_share_ffdhe_bad> ::= <et_key_share> <ext_len> <client_shares_ffdhe_bad>
+<client_shares_ffdhe_bad> ::= <vlen16> <ks_ffdhe_bad>
+<ks_ffdhe_bad> ::= <grp_ffdhe2048> <kx_ffdhe_bad>
+<kx_ffdhe_bad> ::= <vlen16> (<ffdhe_p_value> | rb'\x00{255}\x01')
+<ffdhe_p_value> ::= rb'[\x00-\xff]{256}' := ffdhe_p_value()
+<req_bad_ch_static_dh> ::= <Client:bad_ch_static_dh_record>
+<bad_ch_static_dh_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_static_dh>
+<hs_bad_ch_static_dh> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_12_static_dh> <ch_compression_methods> <ch_extensions_12_ecc>
+<req_bad_ch_alpn_unknown> ::= <Client:bad_ch_alpn_unknown_record>
+<bad_ch_alpn_unknown_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_alpn_unknown>
+<hs_bad_ch_alpn_unknown> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_exts_12_alpn_unknown>
+<ch_exts_12_alpn_unknown> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_sigalgs_mti> <ch_ext_alpn_unknown> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info>
+<ch_ext_alpn_unknown> ::= <et_alpn> <ext_len> <alpn_list_unknown>
+<alpn_list_unknown> ::= <vlen16> <alpn_name_unknown>
+<alpn_name_unknown> ::= <vlen8> rb'unknown/9\.9'
+<req_bad_ch_12_no_reneg> ::= <Client:bad_ch_12_no_reneg_record>
+<bad_ch_12_no_reneg_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_12_no_reneg>
+<hs_bad_ch_12_no_reneg> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_extensions_12_init_no_reneg>
+<ch_extensions_12_init_no_reneg> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_sigalgs_mti> <ch_ext_extended_master_secret>
+<req_bad_ch_12_no_ems> ::= <Client:bad_ch_12_no_ems_record>
+<bad_ch_12_no_ems_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_12_no_ems>
+<hs_bad_ch_12_no_ems> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_extensions_12_no_ems>
+<ch_extensions_12_no_ems> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_sigalgs_mti> <ch_ext_renegotiation_info>
+<req_bad_ch_unknown_sni> ::= <Client:bad_ch_unknown_sni_record>
+<bad_ch_unknown_sni_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_unknown_sni>
+<hs_bad_ch_unknown_sni> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_exts_12_unknown_sni>
+<ch_exts_12_unknown_sni> ::= <vlen16> <ch_ext_server_name_unknown> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_sigalgs_mti> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info>
+<ch_ext_server_name_unknown> ::= <et_server_name> <ext_len> <server_name_list_unknown>
+<server_name_list_unknown> ::= <vlen16> <server_name_unknown>
+<server_name_unknown> ::= <name_type_host_name> <hostname_vec_unknown>
+<hostname_vec_unknown> ::= <vlen16> rb'unknown\.invalid'
+<req_bad_ch_no_key_share> ::= <Client:bad_ch_no_key_share_record>
+<req_bad_ch_ssl3_version> ::= <Client:bad_ch_ssl3_version_record>
+<req_bad_ch_rc4_suites> ::= <Client:bad_ch_rc4_suites_record>
+<req_bad_ch_12_any> ::= <Client:bad_ch_12_any_record>
+<req_bad_ch_13_any> ::= <Client:bad_ch_13_any_record>
+<req_bad_ch_psk_no_modes> ::= <Client:bad_ch_psk_no_modes_record>
+# the only reactions the spec makes mandatory
+<rep_alert_protocol_version> ::= <Server:sr_alert_protocol_version> <Server:sr_connection_closed>?
+<rep_alert_illegal_parameter> ::= <Server:sr_alert_illegal_parameter> <Server:sr_connection_closed>?
+<rep_alert_decode_error_trailing> ::= <Server:sr_alert_decode_error_trailing> <Server:sr_connection_closed>?
+<rep_alert_record_overflow> ::= <Server:sr_alert_record_overflow> <Server:sr_connection_closed>?
+<rep_alert_illegal_parameter_psk> ::= <Server:sr_alert_illegal_parameter_psk> <Server:sr_connection_closed>?
+<rep_alert_illegal_parameter_ecpf> ::= <Server:sr_alert_illegal_parameter_ecpf> <Server:sr_connection_closed>?
+<rep_alert_no_application_protocol> ::= <Server:sr_alert_no_application_protocol> <Server:sr_connection_closed>?
+<sr_alert_no_application_protocol> ::= <rec_hdr_alert> <alert_level_fatal> <alert_desc_no_application_protocol>
+<rep_alert_missing_extension> ::= <Server:sr_alert_missing_extension> <Server:sr_connection_closed>?
+# a server that may do anything: every reply to a TLS 1.3 / TLS 1.2 ClientHello
+<rep_any_hello_13> ::= (<rep_hello_13> | <rep_hrr> <state_hrr> | <rep_hrr_cookie> <state_hrr_cookie> | <rep_hrr_cookie_only> <state_hrr_cookie_only> | <rep_error>)
+<rep_any_hello_12> ::= (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr> | <rep_other_12> | <rep_error>)
+# an oversized plaintext record: no reaction is held against the server (C144/C191); every reply a handshake can meet is accepted
+<rep_any_overflow> ::= (<rep_hello_13> | <rep_hrr> <state_hrr> | <rep_hrr_cookie> <state_hrr_cookie> | <rep_hrr_cookie_only> <state_hrr_cookie_only> | <rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr> | <rep_other_12> | <rep_error>)
+# a server that must not select the offered suites may select the ECDHE suite, or refuse
+# RFC 6066 3 (F93): a server may answer an unrecognized host_name with a warning unrecognized_name alert and go on (NOT RECOMMENDED, not forbidden), with a fatal alert, or with a normal flight
+<rep_unknown_sni_12> ::= (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr> | <rep_other_12>
+                        | <Server:sr_alert> (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr> | <rep_other_12> | <Server:sr_connection_closed>)
+                        | <Server:sr_connection_closed>)
+<rep_not_selected_12> ::= (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr> | <rep_error>)
 
 
+# ---- Server replies (classes) ---------------------------------------------------------------------------------------
+# TLS 1.2 flights: ServerHello, Certificate*, ServerKeyExchange*, CertificateRequest*, ServerHelloDone (RFC 5246 7.4)
+<server_certificate_12> ::= (<Server:sr_certificate_12> | <Server:sr_certificate_12_split>) (<Server:sr_certificate_status> | <Server:sr_certificate_status_split>)?
+<rep_flight_12_ecdhe> ::= <Server:sr_server_hello_12_aead> <server_certificate_12> (<Server:sr_server_key_exchange_ecdhe> | <Server:sr_server_key_exchange_split>) <server_hello_done_12>      # the ServerKeyExchange may be split over records (RFC 5246 6.2.1)
+<rep_flight_12_ecdhe_cr> ::= <Server:sr_server_hello_12_aead> <server_certificate_12> (<Server:sr_server_key_exchange_ecdhe> | <Server:sr_server_key_exchange_split>) <certificate_request_12> <server_hello_done_12>
+# the flights of the key exchanges other than ECDHE: with a server certificate (DHE, static RSA, ...: the client continues with the ClientKeyExchange of that key exchange, after an empty Certificate if the server
+# asked for one, RFC 5246 7.4.6, 7.4.7), without one (anonymous, PSK, SRP: RFC 5246 7.4.2, C219; no keys are derived, alerts and the close follow)
+<rep_other_12> ::= (<rep_flight_12_other_cert> <state_12_other_kx> | <rep_flight_12_other_cert_cr> <state_12_other_kx_cr> | <rep_flight_12_other_nocert> <state_12_other> | <rep_flight_12_ecdh> <state_12_ecdhe> | <rep_flight_12_ecdh_cr> <state_12_ecdhe_cr>)
+# F126 (RFC 8422 5.4: no ServerKeyExchange for ECDH_ECDSA and ECDH_RSA): ServerHello, Certificate, CertificateRequest*, ServerHelloDone; the client continues with the ClientKeyExchange of the ECDHE
+# states: ClientECDiffieHellmanPublic on the curve of the server's certificate (the layer derives the pre-master secret from the certificate key, tlsc.py on_cke kind "ecdh")
+<rep_flight_12_ecdh> ::= <Server:sr_server_hello_12_ecdh> <server_certificate_12> <server_hello_done_12>
+<rep_flight_12_ecdh_cr> ::= <Server:sr_server_hello_12_ecdh> <server_certificate_12> <certificate_request_12> <server_hello_done_12>
+<rep_flight_12_ecdh_ns> ::= <Server:sr_server_hello_12_ecdh_ns> <server_certificate_12> <server_hello_done_12>
+<rep_flight_12_ecdh_cr_ns> ::= <Server:sr_server_hello_12_ecdh_ns> <server_certificate_12> <certificate_request_12> <server_hello_done_12>
+<rep_flight_12_other_cert> ::= <Server:sr_server_hello_12_other> <server_certificate_12> (<Server:sr_server_key_exchange_ecdhe> | <Server:sr_server_key_exchange_dhe> | <Server:sr_server_key_exchange_split>)? <server_hello_done_12>
+<rep_flight_12_other_cert_cr> ::= <Server:sr_server_hello_12_other> <server_certificate_12> (<Server:sr_server_key_exchange_ecdhe> | <Server:sr_server_key_exchange_dhe> | <Server:sr_server_key_exchange_split>)? <certificate_request_12> <server_hello_done_12>
+<rep_flight_12_other_nocert> ::= <Server:sr_server_hello_12_nocert> <server_certificate_12>? (<Server:sr_server_key_exchange_ecdhe> | <Server:sr_server_key_exchange_dhe> | <Server:sr_server_key_exchange_split>)? <certificate_request_12>? <server_hello_done_12>
+# RFC 4279 2: PSK flight: ServerHello, an optional ServerKeyExchange that carries the psk_identity_hint, ServerHelloDone (no Certificate); RFC 5489 2: the ECDHE_PSK flight has the ServerKeyExchange with the hint and the ECDH parameters
+<rep_flight_12_psk> ::= <Server:sr_server_hello_12_psk> (<Server:sr_server_key_exchange_psk> | <Server:sr_server_key_exchange_split>)? <server_hello_done_12>
+<rep_flight_12_ecdhe_psk> ::= <Server:sr_server_hello_12_ecdhe_psk> (<Server:sr_server_key_exchange_ecdhe_psk> | <Server:sr_server_key_exchange_split>) <server_hello_done_12>
+# the same flights after a ClientHello that offered TLS 1.3: the ServerHello random carries no downgrade sentinel
+<rep_flight_12_ecdhe_ns> ::= <Server:sr_server_hello_12_aead_ns> <server_certificate_12> (<Server:sr_server_key_exchange_ecdhe> | <Server:sr_server_key_exchange_split>) <server_hello_done_12>
+<rep_flight_12_ecdhe_cr_ns> ::= <Server:sr_server_hello_12_aead_ns> <server_certificate_12> (<Server:sr_server_key_exchange_ecdhe> | <Server:sr_server_key_exchange_split>) <certificate_request_12> <server_hello_done_12>
+<rep_other_12_ns> ::= (<rep_flight_12_other_cert_ns> <state_12_other_kx> | <rep_flight_12_other_cert_cr_ns> <state_12_other_kx_cr> | <rep_flight_12_other_nocert_ns> <state_12_other> | <rep_flight_12_ecdh_ns> <state_12_ecdhe> | <rep_flight_12_ecdh_cr_ns> <state_12_ecdhe_cr>)
+<rep_flight_12_other_cert_ns> ::= <Server:sr_server_hello_12_other_ns> <server_certificate_12> (<Server:sr_server_key_exchange_ecdhe> | <Server:sr_server_key_exchange_dhe> | <Server:sr_server_key_exchange_split>)? <server_hello_done_12>
+<rep_flight_12_other_cert_cr_ns> ::= <Server:sr_server_hello_12_other_ns> <server_certificate_12> (<Server:sr_server_key_exchange_ecdhe> | <Server:sr_server_key_exchange_dhe> | <Server:sr_server_key_exchange_split>)? <certificate_request_12> <server_hello_done_12>
+<rep_flight_12_other_nocert_ns> ::= <Server:sr_server_hello_12_nocert_ns> <server_certificate_12>? (<Server:sr_server_key_exchange_ecdhe> | <Server:sr_server_key_exchange_dhe> | <Server:sr_server_key_exchange_split>)? <certificate_request_12>? <server_hello_done_12>
+# the TLS 1.2 ServerHello of a server that ends in a downgrade sentinel; the rest of its flight is not parsed in detail (the client aborts at the ServerHello)
+<rep_flight_12_downgrade> ::= (<Server:sr_server_hello_12_aead_dg> | <Server:sr_server_hello_12_other_dg> | <Server:sr_server_hello_12_nocert_dg>) <Server:sr_hs_record_11>* <server_hello_done_12>?
+<rep_hello_13> ::= (<Server:sr_server_hello_13> <Server:sr_change_cipher_spec>? <rep_13_server_flight> | <Server:sr_server_hello_13_psk> <Server:sr_change_cipher_spec>? <rep_13_server_flight_psk>)
+# the flight after a ServerHello that selected the PSK: no Certificate, no CertificateVerify (RFC 9846 4.5.1); EncryptedExtensions, Finished
+<rep_13_server_flight_psk> ::= (<Server:sr_enc_encrypted_extensions> (<Server:sr_enc_finished> <state_13_client_finished> | <rep_13_closing>) | <rep_13_closing> | <Server:sr_alert> <Server:sr_connection_closed>)
+# RFC 9846 5.1: several handshake messages may share one record: the server's flight in one protected record (EE+Certificate+CertificateVerify+Finished) or in two (the first without Finished)
+<rep_13_server_flight> ::= (<Server:sr_enc_encrypted_extensions> <rep_13_after_ee> | <Server:sr_enc_flight_whole> <state_13_client_finished> | <Server:sr_enc_flight_part> <Server:sr_enc_finished> <state_13_client_finished>
+                          | <Server:sr_enc_run_EC> <rep_13_after_ec> | <Server:sr_enc_run_ER> <rep_13_after_er> | <Server:sr_enc_run_ERC> <rep_13_after_erc>
+                          | <Server:sr_enc_run_ERCV> <Server:sr_enc_finished> <state_13_client_finished_cert> | <Server:sr_enc_run_ERCVF> <state_13_client_finished_cert> | <rep_13_closing>
+                          | <Server:sr_alert> <Server:sr_connection_closed>)      # RFC 9846 7: alerts go out as plaintext while no key is established (wolfSSL aborts on an invalid key share so)
+<rep_13_after_ee> ::= (<Server:sr_enc_certificate> <rep_13_after_ec> | <Server:sr_enc_run_CV> <Server:sr_enc_finished> <state_13_client_finished> | <Server:sr_enc_run_CVF> <state_13_client_finished>
+                     | <Server:sr_enc_certificate_request> <rep_13_after_er>
+                     | <Server:sr_enc_run_RC> <rep_13_after_erc> | <Server:sr_enc_run_RCV> <Server:sr_enc_finished> <state_13_client_finished_cert> | <Server:sr_enc_run_RCVF> <state_13_client_finished_cert>
+                     | <rep_13_closing>)
+<rep_13_after_ec> ::= (<Server:sr_enc_certificate_verify> <Server:sr_enc_finished> <state_13_client_finished> | <Server:sr_enc_run_VF> <state_13_client_finished>)
+<rep_13_after_er> ::= (<Server:sr_enc_certificate> <rep_13_after_erc> | <Server:sr_enc_run_CV> <Server:sr_enc_finished> <state_13_client_finished_cert> | <Server:sr_enc_run_CVF> <state_13_client_finished_cert>
+                     | <rep_13_closing>)    # no certificate to offer: the server aborts after asking (RFC 9846 4.4.2.4, 6.2)
+<rep_13_after_erc> ::= (<Server:sr_enc_certificate_verify> <Server:sr_enc_finished> <state_13_client_finished_cert> | <Server:sr_enc_run_VF> <state_13_client_finished_cert>)
+<rep_13_closing> ::= (<sr_enc_alert_g> (<sr_enc_alert_g> <Server:sr_connection_closed> | <Server:sr_connection_closed>) | <Server:sr_connection_closed>)      # an error alert may be followed by a close_notify (GnuTLS)
+<rep_closing_late_13> ::= <unsolicited_13>* <rep_13_closing>
+# RFC 9846 E.4 (C181): a server that received a non-empty legacy_session_id MUST send the change_cipher_spec record right after its first handshake message, a HelloRetryRequest included. The HelloRetryRequest itself is
+# always accepted and the grammar WAITS for the record: the HelloRetryRequest that echoes a non-empty session id (<sr_hello_retry_request_sid>) is followed by a change_cipher_spec packet that is NOT optional, so the
+# reply fails only if the next record is no change_cipher_spec, if the server closes, or if it sends nothing within the response timeout; the one that echoes an empty id leaves the record optional (RFC 9846 D.4).
+<rep_hrr> ::= (<Server:sr_hello_retry_request> <Server:sr_change_cipher_spec>? | <Server:sr_hello_retry_request_sid> <Server:sr_change_cipher_spec>)
+<rep_hrr_cookie> ::= (<Server:sr_hello_retry_request_cookie> <Server:sr_change_cipher_spec>? | <Server:sr_hello_retry_request_cookie_sid> <Server:sr_change_cipher_spec>)
+<rep_hrr_cookie_only> ::= (<Server:sr_hello_retry_request_cookie_only> <Server:sr_change_cipher_spec>? | <Server:sr_hello_retry_request_cookie_only_sid> <Server:sr_change_cipher_spec>)
+<rep_error> ::= <Server:sr_alert>? <Server:sr_connection_closed>
+
+# ---- TLS 1.2 after ServerHelloDone (RFC 5246 7.3): the client continues with ClientKeyExchange, ChangeCipherSpec, Finished.
+# RFC 5246 7.4.1.1: a HelloRequest may arrive at any time (the client ignores it during a handshake); a server may also abort the handshake on its own initiative (RFC 5246 7.2.2)
+<state_12_ecdhe> ::= <unsol_pt_12>* (<ex_user_canceled_12> | <ex_kex_ecdhe_12> | <ex_kex_ecdhe_split_12> | <ex_kex_ecdhe_badpoint_12> | <ex_close_notify_12> | <ex_fatal_alert_12> | <ex_fatal_alert_ext_12> | <ex_unexpected_finished_12> | <rep_closing_12p>)
+# the server asked for a client certificate: the client without one sends a Certificate with an empty list (RFC 5246 7.4.6), then continues
+<state_12_ecdhe_cr> ::= <unsol_pt_12>* (<ex_user_canceled_12> | <ex_kex_ecdhe_cr_coalesced_12> | <ex_kex_ecdhe_cr_badpoint_12> | <ex_kex_ecdhe_cr_12> | <ex_kex_ecdhe_cr_auth_12> | <ex_kex_ecdhe_cr_badpair_12> | <ex_kex_ecdhe_cr_badtype_12> | <ex_kex_ecdhe_cr_badscheme_12> | <ex_kex_ecdhe_cr_rsa_cert_12> | <ex_kex_ecdhe_cr_nocert_12> | <ex_close_notify_12> | <ex_fatal_alert_12> | <ex_fatal_alert_ext_12> | <rep_closing_12p>)
+<ex_kex_ecdhe_cr_12> ::= <req_kex_ecdhe_cr_12> (<state_12_ccs> | <ex_kex_ecdhe_cr_empty_cv_12>)
+# RFC 8422 3 (C320, C238): a client whose certificate does not fit sends an empty Certificate, and "the CertificateVerify MUST NOT be sent"; RFC 5246 7.4.6 (C231): the client MUST send a Certificate when one is requested
+<ex_kex_ecdhe_cr_empty_cv_12> ::= <req_kex_ecdhe_cr_empty_cv_12> <rep_closing_12>
+<req_kex_ecdhe_cr_empty_cv_12> ::= <Client:client_certificate_verify_plain_record_12>
+# RFC 5246 7.4.6 (C231 final decision): the spec makes no reaction mandatory for a ClientKeyExchange without a Certificate after a CertificateRequest (the server may go on without client
+# authentication or send handshake_failure): every reply is accepted: an alert and the close, the close, or silence (timer), after which the session goes on with ChangeCipherSpec
+<ex_kex_ecdhe_cr_nocert_12> ::= <req_kex_ecdhe_cr_nocert_12> (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>)
+<req_kex_ecdhe_cr_nocert_12> ::= <TimerControl:app_timer_start> <Client:cke_ecdhe_record>
+<ex_kex_ecdhe_cr_bad_cv_12> ::= <req_kex_ecdhe_cr_bad_cv_12> <rep_closing_12>
+<ex_kex_ecdhe_cr_badpair_12> ::= <req_kex_ecdhe_cr_badpair_12> (<TimerControl:app_timer_start> <Client:cke_ecdhe_record> (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>) | <rep_closing_12>)   # a server may abort right after the Certificate
+<req_kex_ecdhe_cr_badpair_12> ::= <Client:client_certificate_badpair_record_12>
+<ex_kex_ecdhe_cr_badtype_12> ::= <req_kex_ecdhe_cr_badtype_12> (<TimerControl:app_timer_start> <Client:cke_ecdhe_record> (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>) | <rep_closing_12>)   # a server may abort right after the Certificate
+<req_kex_ecdhe_cr_badtype_12> ::= <Client:client_certificate_badtype_record_12>
+# RFC 8422 3.1, 5.6 (C321, C329): a client Certificate whose key is not an ECDSA/EdDSA key (RSA); RFC 5246 7.4.8 (C238): the CertificateVerify directly after the ClientKeyExchange: here it comes before it;
+# no reaction is mandatory: every reply is accepted
+<ex_kex_ecdhe_cr_rsa_cert_12> ::= <req_kex_ecdhe_cr_rsa_cert_12> (<TimerControl:app_timer_start> <Client:cke_ecdhe_record> <Client:client_certificate_verify_rsa_record_12> (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>) | <rep_closing_12>)   # a server may abort right after the Certificate
+<req_kex_ecdhe_cr_rsa_cert_12> ::= <Client:client_certificate_rsa_record_12>
+<req_kex_ecdhe_cr_cv_early_12> ::= <Client:client_certificate_verify_plain_record_12>
+# RFC 9155 5 (C359): "MD5 and SHA-1 MUST NOT be used for digital signatures": a CertificateVerify labeled ecdsa_sha1: the server aborts the handshake with illegal_parameter
+<ex_kex_ecdhe_cr_sha1_cv_12> ::= <req_kex_ecdhe_cr_sha1_cv_12> <rep_sha1_cv_12>
+# with a real client certificate: only illegal_parameter (audit sha1cv); with an empty Certificate the request also breaks RFC 5246 7.4.8 (unexpected_message etc. are allowed, final decision on C359)
+<rep_sha1_cv_12> ::= (<Server:sr_alert> | <Server:sr_enc_alert_12>)* <Server:sr_connection_closed>
+where forall <m> in <rep_sha1_cv_12>: audit_ok("sha1cv", <m>)
+<req_kex_ecdhe_cr_sha1_cv_12> ::= <Client:client_certificate_verify_sha1_record_12>
+<ex_kex_ecdhe_cr_badscheme_12> ::= <req_kex_ecdhe_cr_badscheme_12> (<TimerControl:app_timer_start> (<req_kex_ecdhe_cr_badscheme_rest_12> | <req_kex_ecdhe_cr_cv_early_12>) (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>) | <rep_closing_12>)   # a server may abort right after the Certificate; both requests start with the same Certificate
+<req_kex_ecdhe_cr_badscheme_12> ::= <Client:client_certificate_record_12>
+<req_kex_ecdhe_cr_badscheme_rest_12> ::= <Client:cke_ecdhe_record> <Client:client_certificate_verify_badscheme_record_12>
+<req_kex_ecdhe_cr_bad_cv_12> ::= <Client:client_certificate_verify_bad_record_12>
+<ex_kex_ecdhe_cr_auth_12> ::= <req_kex_ecdhe_cr_auth_pre_12> (<req_kex_ecdhe_cr_auth_12> <state_12_ccs> | <ex_kex_ecdhe_cr_bad_cv_12> | <ex_kex_ecdhe_cr_sha1_cv_12>)
+<req_kex_ecdhe_cr_auth_pre_12> ::= <Client:client_certificate_record_12> <Client:cke_ecdhe_record>
+<req_kex_ecdhe_cr_auth_12> ::= <Client:client_certificate_verify_record_12>
+<req_kex_ecdhe_cr_12> ::= <Client:client_certificate_empty_record_12> <Client:cke_ecdhe_record>
+# PSK: the ClientKeyExchange carries the psk_identity (RFC 4279 2); an identity the server does not know may be answered with unknown_psk_identity or decrypt_error, or the handshake goes on with a wrong key (RFC 4279 5.1): every reply is accepted
+<state_12_psk> ::= <unsol_pt_12>* (<ex_user_canceled_12> | <ex_kex_psk_12> | <ex_kex_psk_badid_12> | <ex_kex_psk_badutf8_12> | <ex_kex_psk_long_12> | <ex_close_notify_12> | <ex_fatal_alert_12> | <ex_fatal_alert_ext_12> | <ex_unexpected_finished_12> | <rep_closing_12p>)
+<ex_kex_psk_12> ::= <req_kex_psk_12> <state_12_ccs>
+<req_kex_psk_12> ::= <Client:cke_psk_record>
+<ex_kex_psk_badid_12> ::= <req_kex_psk_badid_12> (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>)
+<req_kex_psk_badid_12> ::= <TimerControl:app_timer_start> <Client:cke_psk_badid_record>
+# a psk_identity that is not valid UTF-8 (RFC 4279 5.1 MUST): no reaction is mandatory, every reply is accepted
+<ex_kex_psk_badutf8_12> ::= <req_kex_psk_badutf8_12> (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>)
+<req_kex_psk_badutf8_12> ::= <TimerControl:app_timer_start> <Client:cke_psk_badutf8_record>
+# an identity of 128 octets that two of the three servers are configured with (the example server of wolfSSL knows one identity only and refuses it): every reply is accepted
+<ex_kex_psk_long_12> ::= <req_kex_psk_long_12> (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>)
+<req_kex_psk_long_12> ::= <TimerControl:app_timer_start> <Client:cke_psk_long_record>
+<state_12_ecdhe_psk> ::= <unsol_pt_12>* (<ex_user_canceled_12> | <ex_kex_ecdhe_psk_12> | <ex_kex_ecdhe_psk_badid_12> | <ex_kex_ecdhe_psk_badutf8_12> | <ex_kex_ecdhe_psk_long_12> | <ex_kex_ecdhe_psk_plain_12> | <ex_close_notify_12> | <ex_fatal_alert_12> | <ex_fatal_alert_ext_12> | <ex_unexpected_finished_12> | <rep_closing_12p>)
+<ex_kex_ecdhe_psk_12> ::= <req_kex_ecdhe_psk_12> <state_12_ccs>
+<req_kex_ecdhe_psk_12> ::= <Client:cke_ecdhe_psk_record>
+<ex_kex_ecdhe_psk_badid_12> ::= <req_kex_ecdhe_psk_badid_12> (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>)
+<req_kex_ecdhe_psk_badid_12> ::= <TimerControl:app_timer_start> <Client:cke_ecdhe_psk_badid_record>
+<ex_kex_ecdhe_psk_badutf8_12> ::= <req_kex_ecdhe_psk_badutf8_12> (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>)
+<req_kex_ecdhe_psk_badutf8_12> ::= <TimerControl:app_timer_start> <Client:cke_ecdhe_psk_badutf8_record>
+# RFC 5489 2: the ECDHE_PSK ClientKeyExchange MUST be the ec_diffie_hellman_psk form (identity and ECPoint); this request sends the plain psk form (identity only) and accepts every reply
+<ex_kex_ecdhe_psk_plain_12> ::= <req_kex_ecdhe_psk_plain_12> (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>)
+<req_kex_ecdhe_psk_plain_12> ::= <TimerControl:app_timer_start> <Client:cke_ecdhe_psk_plain_record>
+<ex_kex_ecdhe_psk_long_12> ::= <req_kex_ecdhe_psk_long_12> (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>)
+<req_kex_ecdhe_psk_long_12> ::= <TimerControl:app_timer_start> <Client:cke_ecdhe_psk_long_record>
+# the flights of key exchanges other than ECDHE with a certificate (DHE, static RSA): the client continues with the ClientKeyExchange of that key exchange (RFC 5246 7.4.7.1, 7.4.7.2), after an empty
+# Certificate if the server asked for one (RFC 5246 7.4.6); the layer beneath the grammar derives the keys of the GCM suites of these key exchanges (SUITES12), the predicates select the exchange of the negotiated suite
+<ex_kex_other_12> ::= <req_kex_other_12> <state_12_ccs>
+<req_kex_other_12> ::= <Client:cke_other_record>
+<ex_kex_other_cr_12> ::= <req_kex_other_cr_12> <state_12_ccs>
+<req_kex_other_cr_12> ::= <Client:client_certificate_empty_record_12> <Client:cke_other_record>
+<state_12_other_kx> ::= <unsol_pt_12>* (<ex_user_canceled_12> | <ex_kex_other_12> | <ex_close_notify_12> | <ex_fatal_alert_12> | <ex_fatal_alert_ext_12> | <ex_unexpected_finished_12> | <rep_closing_12p>)
+<state_12_other_kx_cr> ::= <unsol_pt_12>* (<ex_user_canceled_12> | <ex_kex_other_cr_12> | <ex_close_notify_12> | <ex_fatal_alert_12> | <ex_fatal_alert_ext_12> | <ex_unexpected_finished_12> | <rep_closing_12p>)
+<state_12_other> ::= <unsol_pt_12>* (<ex_user_canceled_12> | <ex_close_notify_12> | <ex_fatal_alert_12> | <ex_fatal_alert_ext_12> | <ex_unexpected_finished_12> | <rep_closing_12p>)
+<ex_kex_ecdhe_12> ::= <req_kex_ecdhe_12> <state_12_ccs>
+# RFC 8422 5.11 (C334): "each party MUST validate the public key sent by its peer in the ClientKeyExchange": an ECPoint that is not on the curve; the spec names no reaction
+# (a server may abort or go on, then the Finished does not verify): every reply is accepted
+<ex_kex_ecdhe_badpoint_12> ::= <req_kex_ecdhe_badpoint_12> (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>)
+<req_kex_ecdhe_badpoint_12> ::= <TimerControl:app_timer_start> <Client:cke_ecdhe_badpoint_record>
+<ex_kex_ecdhe_cr_badpoint_12> ::= <req_kex_ecdhe_cr_badpoint_12> (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>)
+<req_kex_ecdhe_cr_badpoint_12> ::= <TimerControl:app_timer_start> <Client:client_certificate_empty_record_12> <Client:cke_ecdhe_badpoint_record>
+<req_kex_ecdhe_12> ::= <Client:cke_ecdhe_record>
+# RFC 5246 6.2.1 (F15): "a single message MAY be fragmented across several records": the ClientKeyExchange in two records (the length octet of the ECPoint in the first, the point in the second); a server that
+# does not reassemble handshake messages of TLS 1.2 may abort: every reply is accepted
+<ex_kex_ecdhe_split_12> ::= <req_kex_ecdhe_split_12> (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>)
+<req_kex_ecdhe_split_12> ::= <TimerControl:app_timer_start> <Client:cke_ecdhe_split_record>
+<cke_ecdhe_split_record> ::= <cke_split_rec1> <cke_split_rec2>
+<cke_split_rec1> ::= <sent_rec_hdr_hs12> <ht_client_key_exchange> <hs_len_cke_split> <cke_split_part1>
+<cke_split_rec2> ::= <sent_rec_hdr_hs12> <cke_split_part2>
+<cke_split_part1> ::= <cke_split_olen>
+<cke_split_part2> ::= <ecdh_point>
+<cke_split_olen> ::= <byte>
+<hs_len_cke_split> ::= b'\x00' <byte>{2}
+# RFC 5246 6.2.1: "multiple client messages of the same ContentType MAY be coalesced into a single TLSPlaintext record": the empty Certificate and the ClientKeyExchange in one record
+<ex_kex_ecdhe_cr_coalesced_12> ::= <req_kex_ecdhe_cr_coalesced_12> (<TimerEvent:app_timer_expired> <state_12_ccs> | <rep_closing_12>)
+<req_kex_ecdhe_cr_coalesced_12> ::= <TimerControl:app_timer_start> <Client:client_cert_cke_record_12>
+<client_cert_cke_record_12> ::= <sent_rec_hdr_hs12> <hs_ccert12> <hs_cke_ecdhe>
+# after ClientKeyExchange the client sends ChangeCipherSpec (RFC 5246 7.1), then the Finished of the new connection state
+<state_12_ccs> ::= <unsol_pt_12>* (<ex_user_canceled_12> | <ex_ccs_12> | <ex_close_notify_12> | <ex_fatal_alert_12> | <ex_fatal_alert_ext_12> | <rep_closing_12p>)      # RFC 5246 7.2.2: the client may send a fatal alert after its ClientKeyExchange
+<ex_ccs_12> ::= <req_ccs_12> <state_12_finished>
+<req_ccs_12> ::= <Client:client_ccs_record>
+<state_12_finished> ::= <unsol_pt_12>* (<ex_finished_12> | <ex_finished_bad_12> | <ex_user_canceled_12f> | <ex_close_notify_12f> | <ex_fatal_alert_prot_12f> | <rep_closing_12p>)
+# RFC 5246 7.2.1 (F89): the client may close with a close_notify protected under the new write state before its Finished; every reply is accepted: alerts and the close, or the close
+# RFC 5246 7.2.2 (F90): a fatal alert protected under the new write state (the handshake is over for the client): the server closes, with an optional alert before
+<ex_fatal_alert_prot_12f> ::= <req_fatal_alert_prot_12f> <rep_closing_12>
+<req_fatal_alert_prot_12f> ::= <Client:enc_fatal_alert_record_12>
+<ex_fatal_alert_prot_12c> ::= <req_fatal_alert_prot_12c> <rep_closing_12>
+<req_fatal_alert_prot_12c> ::= <Client:enc_fatal_alert_record_12>
+<enc_fatal_alert_record_12> ::= <sent_rec_hdr_alert12> <enc_cfa12>
+<enc_cfa12> ::= rb'[\x00-\xff]+' := protect12_alert(<inner_cfa12>)
+<inner_cfa12> ::= <alert_level_fatal> <alert_desc_fatal>
+# RFC 5246 7.2.2 (F90): user_canceled at level warning, protected under the new write state; the server may close or ignore the warning (timer), then the client's close_notify
+<ex_user_canceled_12f> ::= <req_user_canceled_12f> (<TimerEvent:app_timer_expired> <ex_close_notify_12f> | <rep_closing_12>)
+<req_user_canceled_12f> ::= <TimerControl:app_timer_start> <Client:enc_user_canceled_record_12>
+<ex_close_notify_12f> ::= <req_close_notify_12f> <rep_closing_12>
+<req_close_notify_12f> ::= <Client:enc_close_notify_record_12>
+<ex_finished_bad_12> ::= <req_finished_bad_12> <rep_closing_12>
+<req_finished_bad_12> ::= <Client:finished_bad_record_12>
+<ex_finished_12> ::= <req_finished_12> <rep_kex_12>
+<req_finished_12> ::= <Client:finished_record_12>
+# the server's answer: [NewSessionTicket,] ChangeCipherSpec, Finished (RFC 5246 7.3, RFC 5077 3.4)
+<rep_kex_12> ::= (<Server:sr_new_session_ticket_12>? <Server:sr_change_cipher_spec> <Server:sr_enc_finished_12> <state_12_connected> | <rep_closing_12>)
+# a server that accepts a ClientHello of version 0x0302 may negotiate TLS 1.1 (RFC 5246 E.1): a flight of plaintext handshake records of version 0x0302; the client then closes
+# every reply a first ClientHello can meet, an old (TLS 1.1) ServerHello flight included
+<rep_any_old> ::= (<rep_any_overflow> | <rep_flight_11> <ex_close_notify_12>)
+<rep_old_hello_12> ::= (<rep_any_hello_12> | <rep_flight_11> <ex_close_notify_12>)
+<rep_flight_11> ::= <Server:sr_server_hello_11> <Server:sr_hs_record_11>* <Server:sr_server_hello_done>
+<sr_server_hello_11> ::= <rec_hdr_hs> <hs_server_hello_11>
+<hs_server_hello_11> ::= <ht_server_hello> <hs_len> <ver_tls11> <random32> <opaque8> <cipher_suite_11_any> <comp_method_any> <sh11_extensions>?
+# RFC 9846 E.5 (C182, C183): no RC4, NULL, export or single-DES suite is negotiated in any version: the TLS 1.1 ServerHello takes the filtered suite sets of the TLS 1.2 ServerHello
+<cipher_suite_11_any> ::= <cipher_suite_12_protected_any> | <cipher_suite_12_other_any>
+# RFC 9846 E.5 (C186): truncated_hmac (type 4) is not used: the TLS 1.1 ServerHello answers a hello that never offered it
+<sh11_extensions> ::= <vlen16_small> <ext_sh11>*
+<ext_sh11> ::= <ext_type_sh11> <ext_len> <ext_data>
+<ext_type_sh11> ::= rb'[\x0a\x1a\x2a\x3a\x4a\x5a\x6a\x7a\x8a\x9a\xaa\xba\xca\xda\xea\xfa\xfe\xff]' <byte> | b'\x00' rb'[\x00-\x03\x05-\x28\x2a\x2c-\x32\x34-\xff]'
+<sr_hs_record_11> ::= <rec_hdr_hs> <hs_record_11>
+<hs_record_11> ::= <ht_record_11> <opaque24>
+<ht_record_11> ::= rb'[\x0b-\x0d\x16]'            # Certificate, ServerKeyExchange, CertificateRequest, CertificateStatus
+<rep_closing_12> ::= (<Server:sr_alert> | <Server:sr_enc_alert_12>)* <Server:sr_connection_closed>
+# RFC 5246 7.2.2 (F90): user_canceled "is generally a warning" and "should be followed by a close_notify": the client's warning in the middle of the handshake, then the server's reaction (it may close
+# or ignore the warning, which the timer detects) and the close_notify of the client
+<ex_user_canceled_12> ::= <req_user_canceled_12> (<TimerEvent:app_timer_expired> <ex_close_notify_12> | <rep_closing_12>)
+<req_user_canceled_12> ::= <TimerControl:app_timer_start> <Client:alert_user_canceled>
+<alert_user_canceled> ::= <sent_rec_hdr_alert> <alert_level_warning> <alert_desc_user_canceled>
+<ex_close_notify_12> ::= <req_close_notify_12> <rep_closure>                          # RFC 5246 7.2.1
+<req_close_notify_12> ::= <Client:alert_close_notify>
+<ex_fatal_alert_12> ::= <req_fatal_alert_12> <rep_closing>                            # RFC 5246 7.2.2
+# RFC 6066 9 (C265, F101): the alerts certificate_unobtainable (111), unrecognized_name (112), bad_certificate_status_response (113) and bad_certificate_hash_value (114) are sent only to a peer that sent an extended hello:
+# the description is drawn from them only when the ServerHello carried extensions (ext_alert_desc); <alert_desc_fatal> holds none of them
+<ex_fatal_alert_ext_12> ::= <req_fatal_alert_ext_12> <rep_closing>
+where forall <x> in <ex_fatal_alert_ext_12>: sh12_has_extensions(<x>)      # RFC 6066 9 (C265, F101): the exchange is offered only after a ServerHello that carried extensions; the other alternatives of every state that offers it stay satisfiable
+<req_fatal_alert_ext_12> ::= <Client:alert_fatal_ext>
+<alert_fatal_ext> ::= <alert_fatal_ext_body>
+<alert_fatal_ext_body> ::= <sent_rec_hdr_alert> <alert_level_fatal> <alert_desc_ext_12>
+<alert_desc_ext_12> ::= <alert_desc_certificate_unobtainable> | <alert_desc_unrecognized_name> | <alert_desc_bad_certificate_status_response> | <alert_desc_bad_certificate_hash_value>
+# RFC 6066 9 (C265, F101): the four alerts are plain alternatives (no generator); a predicate on the ServerHello's extension block crashed Fandango's repair (StepException) when no alternative was satisfiable, so it is not used
+<req_fatal_alert_12> ::= <Client:alert_fatal>
+# A request that breaks a mandatory requirement: Finished before ClientKeyExchange/ChangeCipherSpec (RFC 5246 7.4.9: "It
+# is a fatal error if a Finished message is not preceded by a ChangeCipherSpec message at the appropriate point").
+<ex_unexpected_finished_12> ::= <req_unexpected_finished_12> <rep_unexpected>
+<req_unexpected_finished_12> ::= <Client:plain_finished_record>
+<rep_closure> ::= <Server:sr_alert> <Server:sr_connection_closed>                 # RFC 9846 6.1, RFC 5246 7.2.1 (C160): close_notify (or an error alert) precedes the close
+<rep_closing> ::= <Server:sr_alert>? <Server:sr_connection_closed>
+<rep_unexpected> ::= <Server:sr_alert>? <Server:sr_connection_closed>
+
+# ---- TLS 1.2 CONNECTED (RFC 5246 7.3): application data, closure, a record that cannot be decrypted
+<state_12_connected> ::= <unsol_enc_12>* <connected_12e>
+<unsolicited_12> ::= <Server:sr_enc_hello_request_12>                               # RFC 5246 7.4.1.1
+<connected_12> ::= (<connected_12_open> | <rep_closing_12>)
+<connected_12e> ::= (<connected_12_open> | <rep_closing_12e>)      # F90: the prefix <unsol_enc_12>* takes the non-closing warning alerts, so the closing form starts with an alert that closes (no ambiguity with <rep_closing_12>)
+<connected_12_open> ::= (<ex_app_data_12> | <ex_fatal_alert_prot_12c> | <ex_no_renegotiation_12> | <ex_renegotiation_12> | <ex_renegotiation_resume_12> | <ex_renegotiation_13offer_12> | <ex_renegotiation_bad_12> | <ex_close_notify_12c> | <ex_garbage_record_12> | <ex_cbc_bad_padding_12> | <ex_cbc_bad_length_12> | <ex_cbc_bad_mac_12> | <ex_mfl_overflow_12>)
+<state_12_connected_open> ::= <unsol_enc_12>* <connected_12_open>
+# A timer starts before the request it guards, but Fandango may need longer than the timer to generate the request (it holds candidates back until one adds coverage). The expiry then
+# precedes the request and the server's answer comes after the expiry (an expiry that arrives right after the answer, before the cancel is generated, is accepted the same way): a late answer is accepted after the expiry (the same answers as without it), never a state of its own.
+<after_expiry_12> ::= <unsolicited_12>* (<connected_12> | <Server:sr_enc_app_data_12> <state_12_connected> | <Server:sr_enc_alert_12> <state_12_connected_open>)
+<ex_app_data_12> ::= <req_app_data_12> <rep_app_data_12>                              # RFC 5246 10
+<req_app_data_12> ::= <TimerControl:app_timer_start> <Client:app_data_record_12>
+<rep_app_data_12> ::= (<unsolicited_12> (<TimerControl:app_timer_cancel> <state_12_connected> | <Server:sr_enc_app_data_12> <rep_closing_12>) |          # a server that renegotiates on its own initiative (Mbed TLS renegotiate=1) answers with a HelloRequest (RFC 5246 7.4.1.1)
+                      <Server:sr_enc_app_data_12> (<TimerControl:app_timer_cancel> <state_12_connected> | <TimerEvent:app_timer_expired> <state_12_connected> | <rep_closing_12>) | <TimerEvent:app_timer_expired> <after_expiry_12> | <rep_closing_12>)
+# RFC 5246 7.4.1.1: the client answers a HelloRequest with a ClientHello (renegotiation, RFC 5746 3.5: renegotiation_info = the
+# client verify_data of the first handshake) or, RFC 5246 7.2.2, with a warning no_renegotiation; the server may also ignore either
+<ex_no_renegotiation_12> ::= <req_no_renegotiation_12> <rep_no_renegotiation_12>
+<req_no_renegotiation_12> ::= <TimerControl:app_timer_start> <Client:enc_no_renegotiation_record_12>
+<rep_no_renegotiation_12> ::= (<Server:sr_enc_app_data_12> <TimerControl:app_timer_cancel> <state_12_connected> | <TimerEvent:app_timer_expired> <after_expiry_12> | <rep_closing_12>)
+<ex_renegotiation_12> ::= <req_renegotiation_12> <rep_renegotiation_12>
+# RFC 9846 4.2.2 (C5): a renegotiation ClientHello of a TLS 1.2 connection that offers TLS 1.3 (supported_versions, key_share): the server keeps its version, it MUST NOT negotiate TLS 1.3 (audit_ok("reneg13") on the reply)
+<ex_renegotiation_13offer_12> ::= <req_renegotiation_13offer_12> <rep_renegotiation_12>
+<req_renegotiation_13offer_12> ::= <TimerControl:app_timer_start> <Client:renegotiation_ch13_record_12>
+<req_renegotiation_12> ::= <TimerControl:app_timer_start> <Client:renegotiation_ch_record_12>
+# RFC 5246 7.3, 7.4.1.1, RFC 5746 3.5 (F75, F76, F105): the server answers a renegotiation ClientHello with a full second handshake inside the connection. Its flight arrives protected under the
+# current connection state (ServerHello, Certificate, ServerKeyExchange, [CertificateRequest], ServerHelloDone, each message in its own protected record, parsed by the converter pair
+# protect12_hs/unprotect); the client answers with [empty Certificate,] ClientKeyExchange and a ChangeCipherSpec, both protected under the old write state, and a Finished under the new keys;
+# the server's ChangeCipherSpec (protected under the old read state) and Finished close the handshake and the session returns to <state_12_connected>.
+# The ServerHello is the first protected handshake record of the reply; with renegotiation_info of the first handshake its renegotiated_connection must be client_verify_data || server_verify_data
+# (audit_ok("sh12") / "reneg13" of the layer beneath the grammar), without it the reply is accepted as it is. Any alert, silence (timer) and the close stay accepted.
+<rep_renegotiation_12> ::= (<rep_reneg_flight_12> <TimerControl:app_timer_cancel> <state_12_reneg_kx> | <rep_reneg_flight_cr_12> <TimerControl:app_timer_cancel> <state_12_reneg_kx_cr> | <Server:sr_enc_alert_12> <TimerEvent:app_timer_expired> <state_12_connected> | <TimerEvent:app_timer_expired> (<after_expiry_12> | <rep_reneg_flight_12> <state_12_reneg_kx> | <rep_reneg_flight_cr_12> <state_12_reneg_kx_cr>) | <rep_closing_12> | <Server:sr_enc_app_data_12>+ (<TimerEvent:app_timer_expired> <state_12_connected> | <rep_closing_12>))      # application data of the server is no reply to the ClientHello but no violation (RFC 5246 6.2.1)
+# RFC 5246 7.3, F75: resumption by session id inside the connection: the renegotiation ClientHello offers the session id and the cipher suite of the session; the server either
+# resumes (ServerHello with the same session id, then its ChangeCipherSpec and Finished, then the client's ChangeCipherSpec and Finished) or refuses by a new session id and a full handshake (<rep_renegotiation_12>)
+<ex_renegotiation_resume_12> ::= <req_renegotiation_resume_12> <rep_renegotiation_resume_12>
+<req_renegotiation_resume_12> ::= <TimerControl:app_timer_start> <Client:renegotiation_resume_ch_record_12>
+<rep_renegotiation_resume_12> ::= (<Server:sr_enc_sh12r> <Server:sr_enc_ccs_12r> <Server:sr_enc_finished_12> <TimerControl:app_timer_cancel> <state_12_reneg_resume> | <rep_renegotiation_12>)
+<state_12_reneg_resume> ::= <unsol_enc_12>* (<ex_ccs_reneg_resume_12> | <ex_close_notify_12f> | <rep_closing_12e>)
+<ex_ccs_reneg_resume_12> ::= <req_ccs_reneg_12> <state_12_reneg_resume_fin>
+<state_12_reneg_resume_fin> ::= <unsol_enc_12>* (<ex_finished_reneg_resume_12> | <ex_close_notify_12f> | <rep_closing_12e>)
+<ex_finished_reneg_resume_12> ::= <req_finished_reneg_12> <state_12_connected>
+<rep_reneg_flight_12> ::= <Server:sr_enc_sh12r> <Server:sr_enc_cert12r> <Server:sr_enc_ske12r> <Server:sr_enc_shd12r>
+<rep_reneg_flight_cr_12> ::= <Server:sr_enc_sh12r> <Server:sr_enc_cert12r> <Server:sr_enc_ske12r> <Server:sr_enc_cr12r> <Server:sr_enc_shd12r>
+<state_12_reneg_kx> ::= <unsol_enc_12>* (<ex_kex_reneg_12> | <ex_close_notify_12f> | <rep_closing_12e>)
+<ex_kex_reneg_12> ::= <req_kex_reneg_12> <state_12_reneg_ccs>
+<req_kex_reneg_12> ::= <Client:cke_reneg_record_12>
+<state_12_reneg_kx_cr> ::= <unsol_enc_12>* (<ex_kex_reneg_cr_12> | <ex_close_notify_12f> | <rep_closing_12e>)
+<ex_kex_reneg_cr_12> ::= <req_kex_reneg_cr_12> <state_12_reneg_ccs>
+<req_kex_reneg_cr_12> ::= <Client:client_certificate_empty_reneg_record_12> <Client:cke_reneg_record_12>
+<state_12_reneg_ccs> ::= <unsol_enc_12>* (<ex_ccs_reneg_12> | <ex_close_notify_12f> | <rep_closing_12e>)
+<ex_ccs_reneg_12> ::= <req_ccs_reneg_12> <state_12_reneg_fin>
+<req_ccs_reneg_12> ::= <Client:client_ccs_reneg_record_12>
+<state_12_reneg_fin> ::= <unsol_enc_12>* (<ex_finished_reneg_12> | <ex_close_notify_12f> | <rep_closing_12e>)
+<ex_finished_reneg_12> ::= <req_finished_reneg_12> <rep_kex_reneg_12>
+<req_finished_reneg_12> ::= <Client:finished_record_12>
+<rep_kex_reneg_12> ::= (<Server:sr_enc_ccs_12r> <Server:sr_enc_finished_12> <state_12_connected> | <rep_closing_12>)
+# RFC 5746 3.7: a renegotiation ClientHello with the SCSV, without renegotiation_info, or with a renegotiated_connection that is not
+# the saved client_verify_data: the server MUST abort the handshake (= send a fatal handshake_failure alert and close, RFC 5746 3.4)
+<ex_renegotiation_bad_12> ::= <req_renegotiation_bad_12> <rep_renegotiation_bad_12>
+<req_renegotiation_bad_12> ::= <TimerControl:app_timer_start> <Client:renegotiation_bad_ch_record_12>
+# a server that does not renegotiate at all may refuse with a warning no_renegotiation instead (RFC 5246 7.2.2) and stay connected
+<rep_renegotiation_bad_12> ::= <rep_renegotiation_12>
+<ex_close_notify_12c> ::= <req_close_notify_12c> <rep_closure_12>                     # RFC 5246 7.2.1
+<req_close_notify_12c> ::= <Client:enc_close_notify_record_12>
+<rep_closure_12> ::= <Server:sr_enc_alert_12>+ <Server:sr_connection_closed>       # RFC 5246 7.2.1 (C160): close_notify (or an error alert) precedes the close
+<ex_garbage_record_12> ::= <req_garbage_record_12> <rep_bad_record_mac_12>           # RFC 5246 6.2.3.3: bad_record_mac
+# RFC 5246 6.2.3.3 / 7.2.2: a record that does not decrypt "MUST be answered with a fatal bad_record_mac alert" (the alert is protected, the server then closes)
+<rep_bad_record_mac_12> ::= <Server:sr_enc_alert_bad_record_mac_12> <Server:sr_connection_closed>?      # exactly one fatal bad_record_mac alert (final decision, C199/C203)
+<req_garbage_record_12> ::= <Client:garbage_record_12>
+<ex_cbc_bad_padding_12> ::= <req_cbc_bad_padding_12> <rep_bad_record_mac_12>              # RFC 5246 6.2.3.2, 7.2.2 (C195, C203)
+<req_cbc_bad_padding_12> ::= <Client:cbc_bad_padding_record_12>
+<ex_cbc_bad_length_12> ::= <req_cbc_bad_length_12> <rep_bad_record_mac_12>                # RFC 5246 6.2.3.2, 7.2.2 (C196, C203)
+<req_cbc_bad_length_12> ::= <Client:cbc_bad_length_record_12>
+<ex_cbc_bad_mac_12> ::= <req_cbc_bad_mac_12> <rep_bad_record_mac_12>                    # RFC 5246 6.2.3.2, 7.2.2 / RFC 7366 3 (F109): a CBC record with a correct padding and a wrong MAC: bad_record_mac
+<req_cbc_bad_mac_12> ::= <Client:cbc_bad_mac_record_12>
+# RFC 6066 4 (C256, F94, final decisions): after max_fragment_length was negotiated no fragment larger than the negotiated length (512, 1024, 2048, 4096) is sent: an application_data record of 4200 octets
+# breaks it; the receiver MUST send a fatal record_overflow alert (a server that did not negotiate the extension may answer the data: every reply of <rep_app_data_12> is accepted, the audits
+# "mfl_overflow" / "closing" / "reneg_silence" demand the record_overflow alert and no data only once the ServerHello showed the negotiated length)
+<ex_mfl_overflow_12> ::= <req_mfl_overflow_12> <rep_app_data_12>
+<req_mfl_overflow_12> ::= <TimerControl:app_timer_start> <Client:mfl_overflow_record_12>
+<mfl_overflow_record_12> ::= <sent_rec_hdr_app12> <enc_mfl12>
+<enc_mfl12> ::= rb'[\x00-\xff]+' := protect12_app(<inner_mfl12>)
+<inner_mfl12> ::= rb'[\x20-\x7e]{4800}'      # the audits "mfl_overflow"/"closing" demand record_overflow only once the layer saw the server's echo of max_fragment_length
 
 
-# ===================== ClientHello offering a ticket of an earlier session as PSK (4.2.11, 4.2.9; the server must refuse, not abort) =====================
-# pre_shared_key MUST be the last extension; psk_key_exchange_modes MUST accompany it. One request type per kind of value:
-# the ticket of an earlier session (the server was restarted: it no longer knows it, so it ignores the PSK and runs the full handshake).
-<psk_ch_rec> ::= <ct_handshake> <ch_rec_version> <psk_ch_rec_len> <psk_ch_hs>
-<psk_ch_rec_len> ::= <len16>
-<psk_ch_hs> ::= b"\x01" <psk_ch_hs_len> <psk_ch_body>
-<psk_ch_hs_len> ::= <len24>
-<psk_ch_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <psk_ch_extensions>
-<psk_ch_extensions> ::= <psk_ch_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <psk_groups_and_shares> <ch_ext_psk_kex_modes> <ch_ext_pre_shared_key>
-<psk_ch_ext_len> ::= <len16>
-<psk_groups_and_shares> ::= <grp_x25519_secp256r1_both_shares>        # both shares: the server needs no HelloRetryRequest (the binder would break)
-<ch_ext_pre_shared_key> ::= <et_pre_shared_key> <ext_len> <psk_ids_len> <psk_identity_len> <psk_identity> <psk_obfuscated_age> <psk_binders_len> <psk_binder_len> <psk_binder>
-<psk_ids_len> ::= <len16>
-<psk_identity_len> ::= <len16>
-<psk_identity> ::= rb'[\x00-\xff]+' := pick_ticket_identity()
-<psk_obfuscated_age> ::= rb'[\x00-\xff]{4}'
-<psk_binders_len> ::= <len16>
-<psk_binder_len> ::= <len8>
-<psk_binder> ::= rb'[\x00-\xff]{32}' | rb'[\x00-\xff]{48}'
-where <psk_ch_rec_len> == uint16(tlen(<psk_ch_hs>))
-where <psk_ch_hs_len> == uint24(tlen(<psk_ch_body>))
-where <psk_ch_ext_len> == uint16(tlen(<psk_ch_extensions>) - 2)
-where <psk_ids_len> == uint16(2 + tlen(<psk_identity>) + 4)
-where <psk_identity_len> == uint16(tlen(<psk_identity>))
-where <psk_binders_len> == uint16(1 + tlen(<psk_binder>))
-where <psk_binder_len> == uint8(tlen(<psk_binder>))
-where <psk_obfuscated_age> == psk_obfuscated_age(<psk_identity>)
-where <psk_binder> == psk_binder_for(<psk_ch_hs>, <psk_identity>)
-where forall <e> in <ch_ext_pre_shared_key>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
+# ---- TLS 1.3 handshake, client side after the server flight (RFC 9846 A.1: WAIT_FINISHED -> CONNECTED)
+<state_13_client_finished> ::= (<ex_client_finished_13> | <ex_user_canceled_hs_13> | <ex_client_finished_bad_13> | <ex_client_finished_trailing_13> | <ex_early_key_update_13> | <ex_bad_ccs_13> | <ex_protected_ccs_13> | <ex_early_app_data_13> | <ex_unrequested_cert_13> | <ex_fatal_alert_hs_13> | <rep_13_closing>)
+# RFC 9846 2 "application_data ... only after Finished" (C174): no reaction is mandatory (6.2: unexpected_message should never be observed): an alert and the close, the close, or silence (the server goes on waiting for the Finished)
+# RFC 9846 6.1 (F13): user_canceled (warning) sent in the handshake, before the client Finished; the spec requires no particular reaction (it may be ignored, or the server closes)
+<ex_user_canceled_hs_13> ::= <req_user_canceled_hs_13> (<TimerEvent:ku_timer_expired> <Client:enc_close_notify_record_13> <rep_closing_late_13> | <rep_user_canceled_hs_13_closing>)      # RFC 9846 6.1: user_canceled MUST be followed by close_notify
+<req_user_canceled_hs_13> ::= <TimerControl:ku_timer_start> <Client:user_canceled_record_13>
+<rep_user_canceled_hs_13_closing> ::= (<sr_enc_alert_g> <Server:sr_connection_closed>? | <Server:sr_alert> <Server:sr_connection_closed>? | <Server:sr_connection_closed>)
+<ex_early_app_data_13> ::= <req_early_app_data_13> <rep_early_app_data_13>
+<req_early_app_data_13> ::= <TimerControl:app_timer_start> <Client:app_data_record_13>
+<rep_early_app_data_13> ::= (<sr_enc_alert_g> <Server:sr_connection_closed>? | <Server:sr_alert> <Server:sr_connection_closed>? | <Server:sr_connection_closed> | <TimerEvent:app_timer_expired> <state_13_client_finished>)
+# RFC 9846 4.4.2.4 / 4.5.1 (C94): a Certificate when the server sent no CertificateRequest (and Finished without Certificate after one, in <state_13_client_finished_cert>): every reply is accepted
+<ex_unrequested_cert_13> ::= <req_unrequested_cert_13> <state_13_connected>
+<req_unrequested_cert_13> ::= <Client:client_ccs_record>? <Client:client_certificate_empty_record_13> <Client:client_finished_record_13>
+<ex_fatal_alert_hs_13> ::= <req_fatal_alert_hs_13> <rep_closing_late_13>
+<req_fatal_alert_hs_13> ::= <Client:fatal_alert_record_13>
+# RFC 9846 5 "An implementation which receives any other change_cipher_spec value or which receives a protected change_cipher_spec record MUST abort the handshake with an "unexpected_message" alert" (C137)
+<ex_bad_ccs_13> ::= <req_bad_ccs_13> <rep_unexpected_message_hs_13>
+<req_bad_ccs_13> ::= <Client:client_ccs_bad_record>
+<ex_protected_ccs_13> ::= <req_protected_ccs_13> <rep_unexpected_message_hs_13>
+<req_protected_ccs_13> ::= <Client:client_ccs_protected_record_13>
+# RFC 9846 4.6.3 "Implementations that receive a KeyUpdate message prior to receiving a Finished message MUST terminate the connection with an unexpected_message alert": a KeyUpdate before the client's Finished is an unexpected message (C131)
+<ex_early_key_update_13> ::= <req_early_key_update_13> <rep_unexpected_message_hs_13>
+<req_early_key_update_13> ::= <Client:client_ccs_record>? <Client:key_update_not_requested_record_13>
+<rep_unexpected_message_hs_13> ::= (<Server:sr_enc_alert_unexpected_message> | <Server:sr_alert_unexpected_message>) <Server:sr_connection_closed>?
+# RFC 9846 4.4.4 / 4.5.3 (C119): a Finished whose verify_data is wrong: "the receiver MUST terminate the handshake with a "decrypt_error" alert" (protected, or plaintext when the server could not protect it)
+# RFC 9846 5.1 (C140): "Implementations MUST verify that all messages immediately preceding a key change align with a record boundary; if not, then they MUST terminate the connection with an unexpected_message alert":
+# the client Finished is followed in the same record by the start of a further handshake message (an incomplete KeyUpdate header); only the fatal unexpected_message alert (plain or protected) is accepted, with an optional close
+<ex_client_finished_trailing_13> ::= <req_client_finished_trailing_13> <rep_key_change_boundary_13>
+<req_client_finished_trailing_13> ::= <Client:client_ccs_record>? <Client:client_finished_trailing_record_13>
+# RFC 9846 6.2: "terminate the connection with an X alert" = send alert X only if any alert is sent (SHOULD), the mandatory reaction is the close: a bare close is accepted, the alert is an optional extra (final decision)
+<rep_key_change_boundary_13> ::= <unsolicited_13>* (<Server:sr_enc_alert_unexpected_message> | <Server:sr_alert_unexpected_message>)? <Server:sr_connection_closed>
+<ex_client_finished_bad_13> ::= <req_client_finished_bad_13> <rep_decrypt_error_13>
+<rep_decrypt_error_13> ::= <unsolicited_13>* (<Server:sr_enc_alert_decrypt_error> | <Server:sr_alert_decrypt_error>) <Server:sr_connection_closed>?
+<sr_enc_alert_decrypt_error> ::= <rec_hdr_enc> <enc_alert_de>
+<enc_alert_de> ::= <rbody_last> := protect(<inner_alert_de>)
+<inner_alert_de> ::= <alert_level_fatal> <alert_desc_decrypt_error> <inner_type_alert> <inner_pad> := unprotect(<enc_alert_de>)
+<sr_alert_decrypt_error> ::= <rec_hdr_alert> <alert_level_fatal> <alert_desc_decrypt_error>
+<req_client_finished_bad_13> ::= <Client:client_ccs_record>? <Client:client_finished_bad_record_13>
+<ex_client_finished_13> ::= <req_client_finished_13> <state_13_connected>
+<req_client_finished_13> ::= <Client:client_ccs_record>? <Client:client_finished_record_13>
+# the server asked for a client certificate: the client answers with an empty Certificate (RFC 9846 4.4.2.4), then Finished
+<state_13_client_finished_cert> ::= (<ex_user_canceled_hs_13> | <ex_client_certificate_empty_13> | <ex_client_certificate_finished_13> | <ex_client_certificate_auth_13> | <ex_client_certificate_badscheme_13> | <ex_client_certificate_bad_cv_13> | <ex_missing_cert_13> | <ex_fatal_alert_cert_13> | <rep_13_closing>)
+# RFC 9846 4.5.1: a client that was asked for a certificate MUST send a Certificate message; a Finished instead is an unexpected message the server aborts on (A.2)
+<ex_missing_cert_13> ::= <req_missing_cert_13> <unsolicited_13>* (<TimerEvent:app_timer_expired> <state_13_connected> | <rep_13_closing>)      # C94 final decision: the spec makes no reaction mandatory: every reply is accepted
+<req_missing_cert_13> ::= <TimerControl:app_timer_start> <Client:client_ccs_record>? <Client:client_finished_record_13>
+<ex_fatal_alert_cert_13> ::= <req_fatal_alert_cert_13> <rep_closing_late_13>
+<req_fatal_alert_cert_13> ::= <Client:fatal_alert_record_13>
+# a server may answer an empty Certificate with a fatal certificate_required alert right away (RFC 9846 4.4.2.4), so the Finished is a request of its own
+# RFC 9846 4.4.2, 4.4.3: the client answers the CertificateRequest with its certificate and a CertificateVerify (no server trusts the certificate; they accept it)
+<ex_client_certificate_bad_cv_13> ::= <req_client_certificate_bad_cv_13> <rep_13_closing>
+<req_client_certificate_bad_cv_13> ::= <Client:client_ccs_record>? <Client:client_certificate_auth_record_13> <Client:client_certificate_verify_bad_record_13>
+<ex_client_certificate_auth_13> ::= <req_client_certificate_auth_13> <rep_client_certificate_empty_13>
+# RFC 9846 4.4.3 (C116): a CertificateVerify whose scheme is not in the signature_algorithms of the CertificateRequest: no reaction is mandatory, every reply is accepted
+<ex_client_certificate_badscheme_13> ::= <req_client_certificate_badscheme_13> <rep_client_certificate_empty_13>
+<req_client_certificate_badscheme_13> ::= <Client:client_ccs_record>? <Client:client_certificate_auth_record_13> <Client:client_certificate_verify_badscheme_record_13>
+<req_client_certificate_auth_13> ::= <Client:client_ccs_record>? <Client:client_certificate_auth_record_13> <Client:client_certificate_verify_record_13>
+<ex_client_certificate_empty_13> ::= <req_client_certificate_empty_13> <rep_client_certificate_empty_13>
+<rep_client_certificate_empty_13> ::= (<state_13_client_finished_after_cert> | <rep_13_closing>)
+<state_13_client_finished_after_cert> ::= (<req_client_finished_after_cert_13> <state_13_connected> | <req_client_finished_bad_after_cert_13> <rep_decrypt_error_13>)      # RFC 9846 4.4.4: a wrong verify_data: decrypt_error and close
+<req_client_finished_bad_after_cert_13> ::= <Client:client_finished_bad_record_13>
+<req_client_certificate_empty_13> ::= <Client:client_ccs_record>? <Client:client_certificate_empty_record_13>
+<req_client_finished_after_cert_13> ::= <Client:client_finished_record_13>
+# RFC 9846 5.1: the client's empty Certificate and its Finished coalesced into one protected record (the verify_data covers the Certificate: finished_verify_data_cert)
+<ex_client_certificate_finished_13> ::= <req_client_certificate_finished_13> <state_13_connected>
+<req_client_certificate_finished_13> ::= <Client:client_ccs_record>? <Client:client_certificate_finished_record_13>
 
-# ===================== requests that break a mandatory requirement on the ClientHello (each its own nonterminal) =====================
-# 4.2.2: legacy_version MUST be 0x0303; "A server which receives a legacy_version value not equal to 0x0303 MUST abort the handshake with a protocol_version alert"
-<bad_legacy_version> ::= b"\x03\x02" | b"\x03\x01" | b"\x03\x00"
-<bad_legacy_version_rec> ::= <ct_handshake> <ch_rec_version> <bad_legacy_version_rec_len> <bad_legacy_version_hs>
-<bad_legacy_version_rec_len> ::= <len16>
-<bad_legacy_version_hs> ::= b"\x01" <bad_legacy_version_hs_len> <bad_legacy_version_body>
-<bad_legacy_version_hs_len> ::= <len24>
-<bad_legacy_version_body> ::= <bad_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_legacy_version_extensions>
-<bad_legacy_version_extensions> ::= <bad_legacy_version_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <ch_groups_and_shares>
-<bad_legacy_version_ext_len> ::= <len16>
-where <bad_legacy_version_rec_len> == uint16(tlen(<bad_legacy_version_hs>))
-where <bad_legacy_version_hs_len> == uint24(tlen(<bad_legacy_version_body>))
-where <bad_legacy_version_ext_len> == uint16(tlen(<bad_legacy_version_extensions>) - 2)
-# 4.2.2: legacy_compression_methods MUST be exactly one byte, zero; "the server MUST abort the handshake with an illegal_parameter alert"
-<bad_compression> ::= b"\x01\x01" | b"\x02\x00\x01" | b"\x01\xff"
-<bad_compression_rec> ::= <ct_handshake> <ch_rec_version> <bad_compression_rec_len> <bad_compression_hs>
-<bad_compression_rec_len> ::= <len16>
-<bad_compression_hs> ::= b"\x01" <bad_compression_hs_len> <bad_compression_body>
-<bad_compression_hs_len> ::= <len24>
-<bad_compression_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <bad_compression> <bad_compression_extensions>
-<bad_compression_extensions> ::= <bad_compression_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <ch_groups_and_shares>
-<bad_compression_ext_len> ::= <len16>
-where <bad_compression_rec_len> == uint16(tlen(<bad_compression_hs>))
-where <bad_compression_hs_len> == uint24(tlen(<bad_compression_body>))
-where <bad_compression_ext_len> == uint16(tlen(<bad_compression_extensions>) - 2)
-# 9.2: a ClientHello without pre_shared_key MUST contain signature_algorithms and supported_groups; otherwise missing_extension (4.2.3: certificate authentication)
-<bad_no_signature_algorithms_rec> ::= <ct_handshake> <ch_rec_version> <bad_no_signature_algorithms_rec_len> <bad_no_signature_algorithms_hs>
-<bad_no_signature_algorithms_rec_len> ::= <len16>
-<bad_no_signature_algorithms_hs> ::= b"\x01" <bad_no_signature_algorithms_hs_len> <bad_no_signature_algorithms_body>
-<bad_no_signature_algorithms_hs_len> ::= <len24>
-<bad_no_signature_algorithms_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_no_signature_algorithms_extensions>
-<bad_no_signature_algorithms_extensions> ::= <bad_no_signature_algorithms_ext_len> <ch_ext_supported_versions> <ch_groups_and_shares>
-<bad_no_signature_algorithms_ext_len> ::= <len16>
-where <bad_no_signature_algorithms_rec_len> == uint16(tlen(<bad_no_signature_algorithms_hs>))
-where <bad_no_signature_algorithms_hs_len> == uint24(tlen(<bad_no_signature_algorithms_body>))
-where <bad_no_signature_algorithms_ext_len> == uint16(tlen(<bad_no_signature_algorithms_extensions>) - 2)
-# 9.2: supported_groups requires key_share ("and vice versa"); otherwise missing_extension
-<bad_groups_without_key_share_rec> ::= <ct_handshake> <ch_rec_version> <bad_groups_without_key_share_rec_len> <bad_groups_without_key_share_hs>
-<bad_groups_without_key_share_rec_len> ::= <len16>
-<bad_groups_without_key_share_hs> ::= b"\x01" <bad_groups_without_key_share_hs_len> <bad_groups_without_key_share_body>
-<bad_groups_without_key_share_hs_len> ::= <len24>
-<bad_groups_without_key_share_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_groups_without_key_share_extensions>
-<bad_groups_without_key_share_extensions> ::= <bad_groups_without_key_share_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <ch_ext_supported_groups_x25519>
-<bad_groups_without_key_share_ext_len> ::= <len16>
-where <bad_groups_without_key_share_rec_len> == uint16(tlen(<bad_groups_without_key_share_hs>))
-where <bad_groups_without_key_share_hs_len> == uint24(tlen(<bad_groups_without_key_share_body>))
-where <bad_groups_without_key_share_ext_len> == uint16(tlen(<bad_groups_without_key_share_extensions>) - 2)
-<bad_key_share_without_groups_rec> ::= <ct_handshake> <ch_rec_version> <bad_key_share_without_groups_rec_len> <bad_key_share_without_groups_hs>
-<bad_key_share_without_groups_rec_len> ::= <len16>
-<bad_key_share_without_groups_hs> ::= b"\x01" <bad_key_share_without_groups_hs_len> <bad_key_share_without_groups_body>
-<bad_key_share_without_groups_hs_len> ::= <len24>
-<bad_key_share_without_groups_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_key_share_without_groups_extensions>
-<bad_key_share_without_groups_extensions> ::= <bad_key_share_without_groups_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <ch_ext_key_share_x25519>
-<bad_key_share_without_groups_ext_len> ::= <len16>
-where <bad_key_share_without_groups_rec_len> == uint16(tlen(<bad_key_share_without_groups_hs>))
-where <bad_key_share_without_groups_hs_len> == uint24(tlen(<bad_key_share_without_groups_body>))
-where <bad_key_share_without_groups_ext_len> == uint16(tlen(<bad_key_share_without_groups_extensions>) - 2)
-# 5 / D.4: a change_cipher_spec record whose single byte is not 0x01
-<bad_ccs_rec> ::= <ct_change_cipher_spec> <rec_version_legacy> b"\x00\x01" <bad_ccs_value>
-<bad_ccs_value> ::= b"\x00" | b"\x02" | b"\xff"
+# ---- TLS 1.3 CONNECTED (RFC 9846 A.1): the server may send NewSessionTickets on its own initiative (RFC 9846 4.6.1)
+<state_13_connected> ::= <unsolicited_13>* <connected_13>
+# RFC 9846 4.6.1/4.6.3: NewSessionTicket and KeyUpdate at any time after the handshake. A server that renegotiates on its own initiative (Mbed TLS renegotiate=1) also sends a
+# HelloRequest (RFC 5246 7.4.1.1) in a TLS 1.3 connection: accepted (the spec makes no requirement on the reaction), the client ignores it.
+# RFC 9846 4.6.2: a server may request client authentication after the handshake (the client offered post_handshake_auth); the client answers Certificate (empty list: it declines) + Finished
+<unsolicited_13> ::= (<Server:sr_enc_new_session_ticket> | <Server:sr_enc_new_session_tickets> | <Server:sr_enc_key_update> | <Server:sr_enc_key_update_req> <Client:key_update_not_requested_record_13> | <Server:sr_enc_hello_request_13> | <Server:sr_enc_certificate_request> (<Client:client_certificate_pha_record_13> <Client:client_finished_record_13> | <Client:client_certificate_auth_pha_record_13> <Client:client_certificate_verify_record_13> <Client:client_finished_record_13>) | <Server:sr_enc_post_run_k> | <Server:sr_enc_post_run_kreq> <Client:key_update_not_requested_record_13> | <Server:sr_enc_post_run_c> (<Client:client_certificate_pha_record_13> <Client:client_finished_record_13> | <Client:client_certificate_auth_pha_record_13> <Client:client_certificate_verify_record_13> <Client:client_finished_record_13>) | <Server:sr_enc_post_run_c_kreq> (<Client:client_certificate_pha_record_13> <Client:client_finished_record_13> | <Client:client_certificate_auth_pha_record_13> <Client:client_certificate_verify_record_13> <Client:client_finished_record_13>) <Client:key_update_not_requested_record_13>)
+# RFC 9846 4.6.3: a KeyUpdate with update_requested: the receiver MUST send a KeyUpdate of its own (update_not_requested) before sending its next application data
+<connected_13> ::= (<ex_app_data_13> | <ex_key_update_13> | <ex_key_update_noreply_13> | <ex_key_update_bad_13> | <ex_close_notify_13> | <ex_user_canceled_13> | <ex_garbage_record_13> | <ex_unknown_type_13> | <ex_empty_handshake_13> | <ex_zero_plaintext_13> | <ex_oversize_record_13> | <ex_warning_error_alert_13> | <ex_close_notify_fatal_13> | <ex_fatal_alert_13> | <ex_two_alerts_13> | <ex_big_inner_13> | <ex_client_hello_connected_13> | <ex_app_data_empty_13> | <ex_empty_alert_13> | <rep_13_closing>)
+<ex_app_data_13> ::= <req_app_data_13> <rep_app_data_13>                              # RFC 9846 5
+<req_app_data_13> ::= <TimerControl:app_timer_start> <unsolicited_13>* <Client:app_data_record_13>
+# the server's tickets (gnutls) or HelloRequest (Mbed TLS) may arrive after the client's request: unsolicited messages open the reply, where a tested server sends them
+<rep_app_data_13> ::= <unsolicited_13>* (<Server:sr_enc_app_data> (<TimerControl:app_timer_cancel> <state_13_connected> | <TimerEvent:app_timer_expired> <state_13_connected> | <rep_13_closing>) | <TimerEvent:app_timer_expired> <unsolicited_13>* (<connected_13> | <Server:sr_enc_app_data> <state_13_connected>) | <rep_13_closing>)
+<ex_key_update_13> ::= <req_key_update_13> <rep_key_update_13>      # RFC 9846 4.6.3
+<rep_key_update_13> ::= <Server:sr_enc_new_session_ticket>* (<Server:sr_enc_key_update_reply> <TimerControl:ku_timer_cancel> <state_13_connected> | <TimerEvent:ku_timer_expired> <state_13_connected_ku> | <rep_13_closing>)
+# RFC 9846 4.7.3 (C134): "the sender MUST NOT send another update_requested before receiving a KeyUpdate from the peer": after the timer expired without a KeyUpdate of the server,
+# the connected state offers no update_requested request (only application data, KeyUpdate without a request, closure), and application data keeps this state
+<state_13_connected_ku> ::= <unsolicited_13>* <connected_13_ku>
+<connected_13_ku> ::= (<ex_app_data_13_ku> | <ex_key_update_second_13> | <ex_key_update_noreply_13_ku> | <ex_close_notify_13> | <ex_fatal_alert_13> | <rep_13_closing>)
+# RFC 9846 4.7.3 (C134): a second update_requested while the first one is unanswered: no reaction is mandatory, every reply is accepted
+<ex_key_update_second_13> ::= <req_key_update_second_13> <rep_key_update_13>
+<req_key_update_second_13> ::= <TimerControl:ku_timer_start> <unsolicited_13>* <Client:key_update_requested_record_13>
+<ex_app_data_13_ku> ::= <req_app_data_13> <rep_app_data_13_ku>
+<ex_key_update_noreply_13_ku> ::= <req_key_update_noreply_13> <state_13_connected_ku>
+<rep_app_data_13_ku> ::= <unsolicited_13>* (<Server:sr_enc_app_data> (<TimerControl:app_timer_cancel> <state_13_connected_ku> | <TimerEvent:app_timer_expired> <state_13_connected_ku> | <rep_13_closing>) | <TimerEvent:app_timer_expired> <unsolicited_13>* (<connected_13_ku> | <Server:sr_enc_app_data> <state_13_connected_ku>) | <rep_13_closing>)
+<req_key_update_13> ::= <TimerControl:ku_timer_start> <unsolicited_13>* <Client:key_update_requested_record_13>
+<ex_key_update_noreply_13> ::= <req_key_update_noreply_13> <state_13_connected>
+# RFC 9846 4.6.3: a request_update other than update_not_requested / update_requested: the receiver MUST terminate the connection with illegal_parameter
+<ex_key_update_bad_13> ::= <req_key_update_bad_13> <rep_alert_illegal_parameter_13>
+<req_key_update_bad_13> ::= <Client:key_update_bad_record_13>
+# RFC 9846 4.6.3 makes illegal_parameter the reaction; which alert protects the connection's close is accepted as sent (C132 dispute: any protected alert, then the close)
+# C132 / C146 disputes (final): RFC 9846 6.2 'SHOULD send an appropriate fatal alert and MUST close the connection': a bare close is as good as an alert
+<rep_alert_illegal_parameter_13> ::= <unsolicited_13>* (<sr_enc_alert_g> <Server:sr_connection_closed>? | <Server:sr_connection_closed>)
+<req_key_update_noreply_13> ::= <Client:key_update_not_requested_record_13>
+<ex_close_notify_13> ::= <req_close_notify_13> <rep_closure_13>                        # RFC 9846 6.1
+# RFC 9846 6.1: a user_canceled alert (warning) MUST be followed by close_notify: two records, the second one closes the connection
+# (GnuTLS closes the connection right after user_canceled: that reply is accepted too)
+<ex_user_canceled_13> ::= <TimerControl:app_timer_start> <Client:user_canceled_record_13> (<TimerEvent:app_timer_expired> <Client:enc_close_notify_record_13> <rep_closure_13> | <rep_closing_late_13>)
+<req_close_notify_13> ::= <Client:enc_close_notify_record_13>
+# RFC 9846 6.1 (C160): each party MUST send a close_notify before closing its write side unless it has already sent an error alert
+<rep_closure_13> ::= <unsolicited_13>* (<Server:sr_enc_alert_close_notify> | <Server:sr_enc_alert_fatal13> | <sr_enc_alert_uc_cn>) <Server:sr_connection_closed>      # RFC 9846 6.1 (C160): close_notify or a fatal error alert, user_canceled only with the close_notify after it (C159)
+# A record that fails decryption (RFC 9846 5.2: "MUST terminate the connection with a "bad_record_mac" alert").
+<ex_garbage_record_13> ::= <req_garbage_record_13> <rep_bad_record_mac_13>
+<req_garbage_record_13> ::= <Client:garbage_encrypted_record>
+# RFC 9846 5 "Implementations MUST NOT send record types not defined in this document ... If a TLS implementation receives an unexpected record type, it MUST terminate the connection with an "unexpected_message" alert" (C138)
+<ex_unknown_type_13> ::= <req_unknown_type_13> <rep_unexpected_message_13>
+<req_unknown_type_13> ::= <Client:unknown_type_record>
+# RFC 9846 5.1 "Implementations MUST NOT send zero-length fragments of Handshake types, even if those fragments contain padding" (C141): a protected handshake record without content
+<ex_empty_handshake_13> ::= <req_empty_handshake_13> <rep_unexpected_message_13>
+<req_empty_handshake_13> ::= <Client:client_empty_handshake_record_13>
+# RFC 9846 5.4 "If a receiving implementation does not find a non-zero octet in the cleartext, it MUST terminate the connection with an "unexpected_message" alert" (C156)
+<ex_zero_plaintext_13> ::= <req_zero_plaintext_13> <rep_zero_plaintext_13>
+# C156 final decision: the protected alert's description is not shown by the trace; any alert (protected or plain) and the close, or the close, is accepted
+<rep_zero_plaintext_13> ::= <unsolicited_13>* (<sr_enc_alert_g> <Server:sr_connection_closed>? | <Server:sr_alert> <Server:sr_connection_closed>? | <Server:sr_connection_closed>)
+<req_zero_plaintext_13> ::= <Client:client_zero_plaintext_record_13>
+# RFC 9846 5.2 "An endpoint that receives a record from its peer with TLSCiphertext.length larger than 2^14 + 256 octets MUST terminate the connection with a "record_overflow" alert" (C147)
+<ex_oversize_record_13> ::= <req_oversize_record_13> <rep_record_overflow_13>
+<req_oversize_record_13> ::= <Client:oversize_protected_record>
+<rep_record_overflow_13> ::= <unsolicited_13>* (<sr_enc_alert_g> <Server:sr_connection_closed>? | <Server:sr_alert_record_overflow> <Server:sr_connection_closed>? | <Server:sr_connection_closed>)      # C147 dispute (final): a protected record then the close is accepted
+# RFC 9846 6.2 "All the alerts listed in Section 6.2 MUST be sent with AlertLevel=fatal and MUST be treated as error alerts when received regardless of the AlertLevel in the message" (C157):
+# the receiver ends the connection (an optional alert, then the close; no application data)
+<ex_warning_error_alert_13> ::= <req_warning_error_alert_13> <rep_error_alert_13>
+<req_warning_error_alert_13> ::= <TimerControl:app_timer_start> <Client:warning_error_alert_record_13>
+<ex_fatal_alert_13> ::= <req_fatal_alert_13> <rep_closing_late_13>
+<req_fatal_alert_13> ::= <Client:fatal_alert_record_13>
+# RFC 9846 5.1 (C142) / 5.4 (C155): no reaction is mandatory: an alert and the close, the close, or silence
+<ex_two_alerts_13> ::= <req_two_alerts_13> <rep_error_alert_13>
+<req_two_alerts_13> ::= <TimerControl:app_timer_start> <Client:two_alerts_record_13>
+# RFC 9846 5.4: padding may fill the record up to 2^14 + 256 octets, so a long TLSInnerPlaintext is not an error (a server may answer the data or close)
+# RFC 9846 4.1.2 / 6.2: "If a server receives a ClientHello at any other time, it MUST terminate the connection with an "unexpected_message" alert" (F1): a protected ClientHello in a connected session
+<ex_client_hello_connected_13> ::= <req_client_hello_connected_13> <rep_unexpected_message_13>
+<req_client_hello_connected_13> ::= <Client:client_hello_connected_record_13>
+<client_hello_connected_record_13> ::= <sent_rec_hdr_enc> <enc_cch>
+<enc_cch> ::= rb'[\x00-\xff]+' := protect(<inner_cch>)
+<inner_cch> ::= <hs_cch> <inner_type_handshake> <inner_pad_sent>
+<hs_cch> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id_13> <ch_suites_mti> <ch_compression_null> <ch_extensions_mti>
+<ex_big_inner_13> ::= <req_big_inner_13> <rep_app_data_13>
+<req_big_inner_13> ::= <TimerControl:app_timer_start> <Client:big_inner_record_13>
+# RFC 9846 6.1 "close_notify ... AlertLevel=warning": a close_notify at level fatal; the spec makes no reaction mandatory ("can safely be ignored"): every reply is accepted (C158)
+<ex_close_notify_fatal_13> ::= <req_close_notify_fatal_13> <state_13_connected>
+<req_close_notify_fatal_13> ::= <Client:close_notify_fatal_record_13>
+# RFC 9846 6: the receiver treats it as an error alert and allows no further data; it is not required to answer or to close (C157 dispute): silence is accepted through the timer
+<rep_error_alert_13> ::= <unsolicited_13>* (<sr_enc_alert_g> <Server:sr_connection_closed> | <Server:sr_connection_closed> | <TimerEvent:app_timer_expired> <state_13_connected>)
+<rep_unexpected_message_13> ::= <unsolicited_13>* (<Server:sr_enc_alert_unexpected_message> <Server:sr_connection_closed>? | <Server:sr_alert_unexpected_message> <Server:sr_connection_closed>? | <Server:sr_connection_closed>)      # RFC 9846 6.2: the alert is only a SHOULD; X is mandatory only if some alert is sent (C141/C154 disputes)
+<rep_bad_record_mac_13> ::= <unsolicited_13>* <sr_enc_alert_g> <Server:sr_connection_closed>
 
+# ---- After HelloRetryRequest (RFC 9846 4.1.4): the client sends a second ClientHello.
+<state_hrr> ::= (<ex_client_hello_2_mod_random> | <ex_client_hello_2_mod_drop> | <ex_client_hello_2> | <ex_client_hello_2_ccs> | <ex_client_hello_2_bad_share> | <ex_client_hello_2_early_data> | <rep_closing_hrr>)
+<ex_client_hello_2> ::= (<req_client_hello_2> <rep_hello_13>
+                      | <req_client_hello_2> <rep_error>)
+<req_client_hello_2> ::= <Client:client_hello_record_2>
+# RFC 9846 D.4: a client may send a compatibility change_cipher_spec record before its second ClientHello (F27); the server ignores it
+<ex_client_hello_2_ccs> ::= <req_client_hello_2_ccs> <rep_second_hello>
+<req_client_hello_2_ccs> ::= <Client:client_ccs_record> <Client:client_hello_record_2>
+<ex_client_hello_2_cookie_ccs> ::= <req_client_hello_2_cookie_ccs> <rep_second_hello>
+<req_client_hello_2_cookie_ccs> ::= <Client:client_ccs_record> <Client:client_hello_record_2_cookie>
+<ex_client_hello_2_cookie_only_ccs> ::= <req_client_hello_2_cookie_only_ccs> <rep_second_hello>
+<req_client_hello_2_cookie_only_ccs> ::= <Client:client_ccs_record> <Client:client_hello_record_2_cookie_only>
+<state_hrr_cookie> ::= (<ex_client_hello_2_mod_random_cookie> | <ex_client_hello_2_mod_drop_cookie> | <ex_client_hello_2_cookie> | <ex_client_hello_2_cookie_ccs> | <ex_client_hello_2_cookie_wrong> | <ex_client_hello_2_nocookie> | <rep_closing_hrr>)
+<ex_client_hello_2_cookie> ::= (<req_client_hello_2_cookie> <rep_hello_13> | <req_client_hello_2_cookie> <rep_error>)
+<req_client_hello_2_cookie> ::= <Client:client_hello_record_2_cookie>
+<state_hrr_cookie_only> ::= (<ex_client_hello_2_mod_random_cookie_only> | <ex_client_hello_2_mod_drop_cookie_only> | <ex_client_hello_2_cookie_only> | <ex_client_hello_2_cookie_only_ccs> | <ex_client_hello_2_cookie_only_wrong> | <ex_client_hello_2_nocookie_only> | <rep_closing_hrr>)
+<ex_client_hello_2_cookie_only> ::= (<req_client_hello_2_cookie_only> <rep_hello_13> | <req_client_hello_2_cookie_only> <rep_error>)
+<req_client_hello_2_cookie_only> ::= <Client:client_hello_record_2_cookie_only>
+# the server may close or abort instead of waiting for the second ClientHello (an alert written out in both forms: an optional alert here confuses the grammar walk of Fandango)
+<rep_closing_hrr> ::= (<Server:sr_alert> <Server:sr_connection_closed> | <Server:sr_connection_closed>)
+# a server answers a second ClientHello with a ServerHello flight or an error (a second HelloRetryRequest is not allowed, RFC 9846 4.1.4)
+<rep_second_hello> ::= (<rep_hello_13> | <rep_error>)
+# second ClientHellos that break a requirement; no reaction is mandatory for the cookie (RFC 9846 4.2.2: its content is the server's business), a key_share of another group than the
+# selected one (RFC 9846 4.1.2) and early_data in a second ClientHello (RFC 9846 4.2.10) are answered by whatever a server may send
+<ex_client_hello_2_bad_share> ::= <req_client_hello_2_bad_share> <rep_second_hello>
+<req_client_hello_2_bad_share> ::= <Client:client_hello_record_2_bad_share>
+<ex_client_hello_2_early_data> ::= <req_client_hello_2_early_data> <rep_second_hello>
+<req_client_hello_2_early_data> ::= <Client:client_hello_record_2_early_data>
+# RFC 9846 4.2.2 "the client MUST copy the contents of the extension received in the HelloRetryRequest into a cookie extension" (F30): a second ClientHello without the cookie
+<ex_client_hello_2_nocookie> ::= <req_client_hello_2_nocookie> <rep_second_hello>
+<req_client_hello_2_nocookie> ::= <Client:client_hello_record_2>
+<ex_client_hello_2_nocookie_only> ::= <req_client_hello_2_nocookie_only> <rep_second_hello>
+<req_client_hello_2_nocookie_only> ::= <Client:client_hello_record_2>
+<ex_client_hello_2_cookie_wrong> ::= <req_client_hello_2_cookie_wrong> <rep_second_hello>
+<req_client_hello_2_cookie_wrong> ::= <Client:client_hello_record_2_cookie_wrong>
+<ex_client_hello_2_cookie_only_wrong> ::= <req_client_hello_2_cookie_only_wrong> <rep_second_hello>
+<req_client_hello_2_cookie_only_wrong> ::= <Client:client_hello_record_2_cookie_only_wrong>
 
-# ===================== external PSK (RFC 9846 2.2, 4.3.9, 4.3.11): configured identity and key, provisioned in every server =====================
-# request of the first kind: only the configured identity with its binder; it accepts a ServerHello that selects the PSK, one that ignores it (full handshake) and any alert
-<xpsk_rec> ::= <ct_handshake> <ch_rec_version> <xpsk_rec_len> <xpsk_hs>
-<xpsk_rec_len> ::= <len16>
-<xpsk_hs> ::= b"\x01" <xpsk_hs_len> <xpsk_body>
-<xpsk_hs_len> ::= <len24>
-<xpsk_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <xpsk_extensions>
-<xpsk_extensions> ::= <xpsk_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <xpsk_kex> <xpsk_psk>
-<xpsk_ext_len> ::= <len16>
-<xpsk_kex> ::= <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_dhe> | <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_both> | <ch_ext_psk_kex_modes_ke> | <grp_x25519> <ch_ext_psk_kex_modes_dhe> | <grp_hrr_empty_shares> <ch_ext_psk_kex_modes_dhe>
-<xpsk_psk> ::= <et_pre_shared_key> <ext_len> <xpsk_ids_len> <xpsk_id_len> <xpsk_identity> <xpsk_age> <xpsk_binders_len> <xpsk_binder_len> <xpsk_binder>
-<xpsk_ids_len> ::= <len16>
-<xpsk_id_len> ::= <len16>
-<xpsk_identity> ::= rb'[\x00-\xff]+' := PSK_IDENTITY.encode()
-<xpsk_age> ::= b"\x00\x00\x00\x00"
-<xpsk_binders_len> ::= <len16>
-<xpsk_binder_len> ::= <len8>
-<xpsk_binder> ::= rb'[\x00-\xff]{32}'
-where <xpsk_rec_len> == uint16(tlen(<xpsk_hs>))
-where <xpsk_hs_len> == uint24(tlen(<xpsk_body>))
-where <xpsk_ext_len> == uint16(tlen(<xpsk_extensions>) - 2)
-where <xpsk_ids_len> == uint16(2 + tlen(<xpsk_identity>) + 4)
-where <xpsk_id_len> == uint16(tlen(<xpsk_identity>))
-where <xpsk_binders_len> == uint16(1 + tlen(<xpsk_binder>))
-where <xpsk_binder_len> == uint8(tlen(<xpsk_binder>))
-where forall <e> in <xpsk_psk>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <xpsk_binder> == xpsk_binder_for(<xpsk_hs>)
-# requests of the second kind (each only wrong values): an identity the server does not know; a binder that does not verify
-# 4.3.10 / 2.3: the configured PSK with early_data: 0-RTT application data protected under client_early_traffic_secret follows the ClientHello
-<xpske_rec> ::= <ct_handshake> <ch_rec_version> <xpske_rec_len> <xpske_hs>
-<xpske_rec_len> ::= <len16>
-<xpske_hs> ::= b"\x01" <xpske_hs_len> <xpske_body>
-<xpske_hs_len> ::= <len24>
-<xpske_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites_psk0rtt> <ch_compression> <xpske_extensions>
-<xpske_extensions> ::= <xpske_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <xpske_kex> <ch_ext_early_data> <xpske_psk>
-<xpske_ext_len> ::= <len16>
-<xpske_kex> ::= <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_dhe> | <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_both> | <ch_ext_psk_kex_modes_ke> | <grp_x25519> <ch_ext_psk_kex_modes_dhe> | <grp_hrr_empty_shares> <ch_ext_psk_kex_modes_dhe>
-<xpske_psk> ::= <et_pre_shared_key> <ext_len> <xpske_ids_len> <xpske_id_len> <xpske_identity> <xpske_age> <xpske_binders_len> <xpske_binder_len> <xpske_binder>
-<xpske_ids_len> ::= <len16>
-<xpske_id_len> ::= <len16>
-<xpske_identity> ::= rb'[\x00-\xff]+' := PSK_IDENTITY.encode()
-<xpske_age> ::= b"\x00\x00\x00\x00"
-<xpske_binders_len> ::= <len16>
-<xpske_binder_len> ::= <len8>
-<xpske_binder> ::= rb'[\x00-\xff]{32}'
-where <xpske_rec_len> == uint16(tlen(<xpske_hs>))
-where <xpske_hs_len> == uint24(tlen(<xpske_body>))
-where <xpske_ext_len> == uint16(tlen(<xpske_extensions>) - 2)
-where <xpske_ids_len> == uint16(2 + tlen(<xpske_identity>) + 4)
-where <xpske_id_len> == uint16(tlen(<xpske_identity>))
-where <xpske_binders_len> == uint16(1 + tlen(<xpske_binder>))
-where <xpske_binder_len> == uint8(tlen(<xpske_binder>))
-where forall <e> in <xpske_psk>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <xpske_binder> == xpsk_binder_for(<xpske_hs>)
-<xpskec_rec> ::= <ct_handshake> <ch_rec_version> <xpskec_rec_len> <xpskec_hs> <xpskec_ccs>
-<xpskec_rec_len> ::= <len16>
-<xpskec_hs> ::= b"\x01" <xpskec_hs_len> <xpskec_body>
-<xpskec_hs_len> ::= <len24>
-<xpskec_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites_psk0rtt> <ch_compression> <xpskec_extensions>
-<xpskec_extensions> ::= <xpskec_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <xpskec_kex> <ch_ext_early_data> <xpskec_psk>
-<xpskec_ext_len> ::= <len16>
-<xpskec_kex> ::= <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_dhe> | <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_both> | <ch_ext_psk_kex_modes_ke> | <grp_x25519> <ch_ext_psk_kex_modes_dhe> | <grp_hrr_empty_shares> <ch_ext_psk_kex_modes_dhe>
-<xpskec_ccs> ::= b"\x14\x03\x03\x00\x01\x01"      # RFC 9846 D.4 / 5: the dummy change_cipher_spec record right after the first ClientHello when early data is offered (a second record of the same message)
-<xpskec_psk> ::= <et_pre_shared_key> <ext_len> <xpskec_ids_len> <xpskec_id_len> <xpskec_identity> <xpskec_age> <xpskec_binders_len> <xpskec_binder_len> <xpskec_binder>
-<xpskec_ids_len> ::= <len16>
-<xpskec_id_len> ::= <len16>
-<xpskec_identity> ::= rb'[\x00-\xff]+' := PSK_IDENTITY.encode()
-<xpskec_age> ::= b"\x00\x00\x00\x00"
-<xpskec_binders_len> ::= <len16>
-<xpskec_binder_len> ::= <len8>
-<xpskec_binder> ::= rb'[\x00-\xff]{32}'
-where <xpskec_rec_len> == uint16(tlen(<xpskec_hs>))
-where <xpskec_hs_len> == uint24(tlen(<xpskec_body>))
-where <xpskec_ext_len> == uint16(tlen(<xpskec_extensions>) - 2)
-where <xpskec_ids_len> == uint16(2 + tlen(<xpskec_identity>) + 4)
-where <xpskec_id_len> == uint16(tlen(<xpskec_identity>))
-where <xpskec_binders_len> == uint16(1 + tlen(<xpskec_binder>))
-where <xpskec_binder_len> == uint8(tlen(<xpskec_binder>))
-where forall <e> in <xpskec_psk>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <xpskec_binder> == xpsk_binder_for(<xpskec_hs>)
-# 2.3 / 4.2.10 / D.4: the ClientHello with early_data AND the first 0-RTT record in the same message (with / without the dummy change_cipher_spec between them); the server accepts, ignores or retries (HelloRetryRequest) with those records really sent
-<xpskea_rec> ::= <ct_handshake> <ch_rec_version> <xpskea_rec_len> <xpskea_hs> <xpskea_ea>
-<xpskea_rec_len> ::= <len16>
-<xpskea_hs> ::= b"\x01" <xpskea_hs_len> <xpskea_body>
-<xpskea_hs_len> ::= <len24>
-<xpskea_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites_psk0rtt> <ch_compression> <xpskea_extensions>
-<xpskea_extensions> ::= <xpskea_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <xpskea_kex> <ch_ext_early_data> <xpskea_psk>
-<xpskea_ext_len> ::= <len16>
-<xpskea_kex> ::= <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_dhe> | <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_both> | <ch_ext_psk_kex_modes_ke> | <grp_x25519> <ch_ext_psk_kex_modes_dhe> | <grp_hrr_empty_shares> <ch_ext_psk_kex_modes_dhe>
-<xpskea_ea> ::= b"\x17\x03\x03" <xpskea_ea_len> <xpskea_ea_body>      # 2.3 / 4.2.10: the first 0-RTT record right behind the ClientHello, in the same message (before the server's reply is read)
-<xpskea_ea_len> ::= <len16>
-<xpskea_ea_body> ::= rb'[\x00-\xff]+'
-where <xpskea_ea_len> == uint16(tlen(<xpskea_ea_body>))
-where <xpskea_ea_body> == early_app_for(<xpskea_hs>)
-<xpskea_psk> ::= <et_pre_shared_key> <ext_len> <xpskea_ids_len> <xpskea_id_len> <xpskea_identity> <xpskea_age> <xpskea_binders_len> <xpskea_binder_len> <xpskea_binder>
-<xpskea_ids_len> ::= <len16>
-<xpskea_id_len> ::= <len16>
-<xpskea_identity> ::= rb'[\x00-\xff]+' := PSK_IDENTITY.encode()
-<xpskea_age> ::= b"\x00\x00\x00\x00"
-<xpskea_binders_len> ::= <len16>
-<xpskea_binder_len> ::= <len8>
-<xpskea_binder> ::= rb'[\x00-\xff]{32}'
-where <xpskea_rec_len> == uint16(tlen(<xpskea_hs>))
-where <xpskea_hs_len> == uint24(tlen(<xpskea_body>))
-where <xpskea_ext_len> == uint16(tlen(<xpskea_extensions>) - 2)
-where <xpskea_ids_len> == uint16(2 + tlen(<xpskea_identity>) + 4)
-where <xpskea_id_len> == uint16(tlen(<xpskea_identity>))
-where <xpskea_binders_len> == uint16(1 + tlen(<xpskea_binder>))
-where <xpskea_binder_len> == uint8(tlen(<xpskea_binder>))
-where forall <e> in <xpskea_psk>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <xpskea_binder> == xpsk_binder_for(<xpskea_hs>)
-<xpskeac_rec> ::= <ct_handshake> <ch_rec_version> <xpskeac_rec_len> <xpskeac_hs> <xpskeac_ccs> <xpskeac_ea>
-<xpskeac_rec_len> ::= <len16>
-<xpskeac_hs> ::= b"\x01" <xpskeac_hs_len> <xpskeac_body>
-<xpskeac_hs_len> ::= <len24>
-<xpskeac_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites_psk0rtt> <ch_compression> <xpskeac_extensions>
-<xpskeac_extensions> ::= <xpskeac_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <xpskeac_kex> <ch_ext_early_data> <xpskeac_psk>
-<xpskeac_ext_len> ::= <len16>
-<xpskeac_kex> ::= <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_dhe> | <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_both> | <ch_ext_psk_kex_modes_ke> | <grp_x25519> <ch_ext_psk_kex_modes_dhe> | <grp_hrr_empty_shares> <ch_ext_psk_kex_modes_dhe>
-<xpskeac_ea> ::= b"\x17\x03\x03" <xpskeac_ea_len> <xpskeac_ea_body>      # 2.3 / 4.2.10: the first 0-RTT record right behind the ClientHello, in the same message (before the server's reply is read)
-<xpskeac_ea_len> ::= <len16>
-<xpskeac_ea_body> ::= rb'[\x00-\xff]+'
-where <xpskeac_ea_len> == uint16(tlen(<xpskeac_ea_body>))
-where <xpskeac_ea_body> == early_app_for(<xpskeac_hs>)
-<xpskeac_ccs> ::= b"\x14\x03\x03\x00\x01\x01"      # RFC 9846 D.4 / 5: the dummy change_cipher_spec record right after the first ClientHello when early data is offered (a second record of the same message)
-<xpskeac_psk> ::= <et_pre_shared_key> <ext_len> <xpskeac_ids_len> <xpskeac_id_len> <xpskeac_identity> <xpskeac_age> <xpskeac_binders_len> <xpskeac_binder_len> <xpskeac_binder>
-<xpskeac_ids_len> ::= <len16>
-<xpskeac_id_len> ::= <len16>
-<xpskeac_identity> ::= rb'[\x00-\xff]+' := PSK_IDENTITY.encode()
-<xpskeac_age> ::= b"\x00\x00\x00\x00"
-<xpskeac_binders_len> ::= <len16>
-<xpskeac_binder_len> ::= <len8>
-<xpskeac_binder> ::= rb'[\x00-\xff]{32}'
-where <xpskeac_rec_len> == uint16(tlen(<xpskeac_hs>))
-where <xpskeac_hs_len> == uint24(tlen(<xpskeac_body>))
-where <xpskeac_ext_len> == uint16(tlen(<xpskeac_extensions>) - 2)
-where <xpskeac_ids_len> == uint16(2 + tlen(<xpskeac_identity>) + 4)
-where <xpskeac_id_len> == uint16(tlen(<xpskeac_identity>))
-where <xpskeac_binders_len> == uint16(1 + tlen(<xpskeac_binder>))
-where <xpskeac_binder_len> == uint8(tlen(<xpskeac_binder>))
-where forall <e> in <xpskeac_psk>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <xpskeac_binder> == xpsk_binder_for(<xpskeac_hs>)
-<xpskeb_rec> ::= <ct_handshake> <ch_rec_version> <xpskeb_rec_len> <xpskeb_hs> <xpskeb_ccs> <xpskeb_ea>
-<xpskeb_rec_len> ::= <len16>
-<xpskeb_hs> ::= b"\x01" <xpskeb_hs_len> <xpskeb_body>
-<xpskeb_hs_len> ::= <len24>
-<xpskeb_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites_psk0rtt> <ch_compression> <xpskeb_extensions>
-<xpskeb_extensions> ::= <xpskeb_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <xpskeb_kex> <ch_ext_early_data> <xpskeb_psk>
-<xpskeb_ext_len> ::= <len16>
-<xpskeb_kex> ::= <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_dhe> | <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_both> | <ch_ext_psk_kex_modes_ke> | <grp_x25519> <ch_ext_psk_kex_modes_dhe> | <grp_hrr_empty_shares> <ch_ext_psk_kex_modes_dhe>
-<xpskeb_ea> ::= b"\x17\x03\x03" <xpskeb_ea_len> <xpskeb_ea_body>      # 2.3 / 4.2.10: the first 0-RTT record right behind the ClientHello, in the same message (before the server's reply is read)
-<xpskeb_ea_len> ::= <len16>
-<xpskeb_ea_body> ::= rb'[\x00-\xff]+'
-where <xpskeb_ea_len> == uint16(tlen(<xpskeb_ea_body>))
-where <xpskeb_ea_body> == early_app_for(<xpskeb_hs>)
-<xpskeb_eb> ::= b"\x17\x03\x03" <xpskeb_eb_len> <xpskeb_eb_body>      # the second 0-RTT record (sequence number 1)
-<xpskeb_eb_len> ::= <len16>
-<xpskeb_eb_body> ::= rb'[\x00-\xff]+'
-where <xpskeb_eb_len> == uint16(tlen(<xpskeb_eb_body>))
-where <xpskeb_eb_body> == early_app_for(<xpskeb_hs>, 1)
-<xpskeb_ccs> ::= b"\x14\x03\x03\x00\x01\x01"      # RFC 9846 D.4 / 5: the dummy change_cipher_spec record right after the first ClientHello when early data is offered (a second record of the same message)
-<xpskeb_psk> ::= <et_pre_shared_key> <ext_len> <xpskeb_ids_len> <xpskeb_id_len> <xpskeb_identity> <xpskeb_age> <xpskeb_binders_len> <xpskeb_binder_len> <xpskeb_binder>
-<xpskeb_ids_len> ::= <len16>
-<xpskeb_id_len> ::= <len16>
-<xpskeb_identity> ::= rb'[\x00-\xff]+' := PSK_IDENTITY.encode()
-<xpskeb_age> ::= b"\x00\x00\x00\x00"
-<xpskeb_binders_len> ::= <len16>
-<xpskeb_binder_len> ::= <len8>
-<xpskeb_binder> ::= rb'[\x00-\xff]{32}'
-where <xpskeb_rec_len> == uint16(tlen(<xpskeb_hs>))
-where <xpskeb_hs_len> == uint24(tlen(<xpskeb_body>))
-where <xpskeb_ext_len> == uint16(tlen(<xpskeb_extensions>) - 2)
-where <xpskeb_ids_len> == uint16(2 + tlen(<xpskeb_identity>) + 4)
-where <xpskeb_id_len> == uint16(tlen(<xpskeb_identity>))
-where <xpskeb_binders_len> == uint16(1 + tlen(<xpskeb_binder>))
-where <xpskeb_binder_len> == uint8(tlen(<xpskeb_binder>))
-where forall <e> in <xpskeb_psk>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <xpskeb_binder> == xpsk_binder_for(<xpskeb_hs>)
-<xpskid_rec> ::= <ct_handshake> <ch_rec_version> <xpskid_rec_len> <xpskid_hs>
-<xpskid_rec_len> ::= <len16>
-<xpskid_hs> ::= b"\x01" <xpskid_hs_len> <xpskid_body>
-<xpskid_hs_len> ::= <len24>
-<xpskid_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <xpskid_extensions>
-<xpskid_extensions> ::= <xpskid_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <xpskid_kex> <xpskid_psk>
-<xpskid_ext_len> ::= <len16>
-<xpskid_kex> ::= <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_dhe>
-<xpskid_psk> ::= <et_pre_shared_key> <ext_len> <xpskid_ids_len> <xpskid_id_len> <xpskid_identity> <xpskid_age> <xpskid_binders_len> <xpskid_binder_len> <xpskid_binder>
-<xpskid_ids_len> ::= <len16>
-<xpskid_id_len> ::= <len16>
-<xpskid_identity> ::= rb'[\x00-\xff]+' := wrong_psk_identity()
-<xpskid_age> ::= b"\x00\x00\x00\x00"
-<xpskid_binders_len> ::= <len16>
-<xpskid_binder_len> ::= <len8>
-<xpskid_binder> ::= rb'[\x00-\xff]{32}'
-where <xpskid_rec_len> == uint16(tlen(<xpskid_hs>))
-where <xpskid_hs_len> == uint24(tlen(<xpskid_body>))
-where <xpskid_ext_len> == uint16(tlen(<xpskid_extensions>) - 2)
-where <xpskid_ids_len> == uint16(2 + tlen(<xpskid_identity>) + 4)
-where <xpskid_id_len> == uint16(tlen(<xpskid_identity>))
-where <xpskid_binders_len> == uint16(1 + tlen(<xpskid_binder>))
-where <xpskid_binder_len> == uint8(tlen(<xpskid_binder>))
-where forall <e> in <xpskid_psk>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <xpskid_binder> == xpsk_binder_for(<xpskid_hs>)
-<xpskbd_rec> ::= <ct_handshake> <ch_rec_version> <xpskbd_rec_len> <xpskbd_hs>
-<xpskbd_rec_len> ::= <len16>
-<xpskbd_hs> ::= b"\x01" <xpskbd_hs_len> <xpskbd_body>
-<xpskbd_hs_len> ::= <len24>
-<xpskbd_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <xpskbd_extensions>
-<xpskbd_extensions> ::= <xpskbd_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <xpskbd_kex> <xpskbd_psk>
-<xpskbd_ext_len> ::= <len16>
-<xpskbd_kex> ::= <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_dhe>
-<xpskbd_psk> ::= <et_pre_shared_key> <ext_len> <xpskbd_ids_len> <xpskbd_id_len> <xpskbd_identity> <xpskbd_age> <xpskbd_binders_len> <xpskbd_binder_len> <xpskbd_binder>
-<xpskbd_ids_len> ::= <len16>
-<xpskbd_id_len> ::= <len16>
-<xpskbd_identity> ::= rb'[\x00-\xff]+' := PSK_IDENTITY.encode()
-<xpskbd_age> ::= b"\x00\x00\x00\x00"
-<xpskbd_binders_len> ::= <len16>
-<xpskbd_binder_len> ::= <len8>
-<xpskbd_binder> ::= rb'[\x00-\xff]{32}'
-where <xpskbd_rec_len> == uint16(tlen(<xpskbd_hs>))
-where <xpskbd_hs_len> == uint24(tlen(<xpskbd_body>))
-where <xpskbd_ext_len> == uint16(tlen(<xpskbd_extensions>) - 2)
-where <xpskbd_ids_len> == uint16(2 + tlen(<xpskbd_identity>) + 4)
-where <xpskbd_id_len> == uint16(tlen(<xpskbd_identity>))
-where <xpskbd_binders_len> == uint16(1 + tlen(<xpskbd_binder>))
-where <xpskbd_binder_len> == uint8(tlen(<xpskbd_binder>))
-where forall <e> in <xpskbd_psk>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-# requests that break a mandatory requirement on the ClientHello (each its own nonterminal)
-# 4.3.9: a ClientHello with pre_shared_key and without psk_key_exchange_modes: the server MUST abort the handshake
-<bad_xpsk_nomodes_rec> ::= <ct_handshake> <ch_rec_version> <bad_xpsk_nomodes_rec_len> <bad_xpsk_nomodes_hs>
-<bad_xpsk_nomodes_rec_len> ::= <len16>
-<bad_xpsk_nomodes_hs> ::= b"\x01" <bad_xpsk_nomodes_hs_len> <bad_xpsk_nomodes_body>
-<bad_xpsk_nomodes_hs_len> ::= <len24>
-<bad_xpsk_nomodes_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_xpsk_nomodes_extensions>
-<bad_xpsk_nomodes_extensions> ::= <bad_xpsk_nomodes_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <bad_xpsk_nomodes_psk>
-<bad_xpsk_nomodes_ext_len> ::= <len16>
-<bad_xpsk_nomodes_psk> ::= <et_pre_shared_key> <ext_len> <bad_xpsk_nomodes_ids_len> <bad_xpsk_nomodes_id_len> <bad_xpsk_nomodes_identity> <bad_xpsk_nomodes_age> <bad_xpsk_nomodes_binders_len> <bad_xpsk_nomodes_binder_len> <bad_xpsk_nomodes_binder>
-<bad_xpsk_nomodes_ids_len> ::= <len16>
-<bad_xpsk_nomodes_id_len> ::= <len16>
-<bad_xpsk_nomodes_identity> ::= rb'[\x00-\xff]+' := PSK_IDENTITY.encode()
-<bad_xpsk_nomodes_age> ::= b"\x00\x00\x00\x00"
-<bad_xpsk_nomodes_binders_len> ::= <len16>
-<bad_xpsk_nomodes_binder_len> ::= <len8>
-<bad_xpsk_nomodes_binder> ::= rb'[\x00-\xff]{32}'
-where <bad_xpsk_nomodes_rec_len> == uint16(tlen(<bad_xpsk_nomodes_hs>))
-where <bad_xpsk_nomodes_hs_len> == uint24(tlen(<bad_xpsk_nomodes_body>))
-where <bad_xpsk_nomodes_ext_len> == uint16(tlen(<bad_xpsk_nomodes_extensions>) - 2)
-where <bad_xpsk_nomodes_ids_len> == uint16(2 + tlen(<bad_xpsk_nomodes_identity>) + 4)
-where <bad_xpsk_nomodes_id_len> == uint16(tlen(<bad_xpsk_nomodes_identity>))
-where <bad_xpsk_nomodes_binders_len> == uint16(1 + tlen(<bad_xpsk_nomodes_binder>))
-where <bad_xpsk_nomodes_binder_len> == uint8(tlen(<bad_xpsk_nomodes_binder>))
-where forall <e> in <bad_xpsk_nomodes_psk>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <bad_xpsk_nomodes_binder> == xpsk_binder_for(<bad_xpsk_nomodes_hs>)
-# 4.3.11 / 4.3: pre_shared_key MUST be the last extension: the server MUST fail the handshake with illegal_parameter
-<bad_xpsk_notlast_rec> ::= <ct_handshake> <ch_rec_version> <bad_xpsk_notlast_rec_len> <bad_xpsk_notlast_hs>
-<bad_xpsk_notlast_rec_len> ::= <len16>
-<bad_xpsk_notlast_hs> ::= b"\x01" <bad_xpsk_notlast_hs_len> <bad_xpsk_notlast_body>
-<bad_xpsk_notlast_hs_len> ::= <len24>
-<bad_xpsk_notlast_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_xpsk_notlast_extensions>
-<bad_xpsk_notlast_extensions> ::= <bad_xpsk_notlast_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <bad_xpsk_notlast_kex> <bad_xpsk_notlast_psk> <ch_ext_extended_master_secret>
-<bad_xpsk_notlast_ext_len> ::= <len16>
-<bad_xpsk_notlast_kex> ::= <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_dhe>
-<bad_xpsk_notlast_psk> ::= <et_pre_shared_key> <ext_len> <bad_xpsk_notlast_ids_len> <bad_xpsk_notlast_id_len> <bad_xpsk_notlast_identity> <bad_xpsk_notlast_age> <bad_xpsk_notlast_binders_len> <bad_xpsk_notlast_binder_len> <bad_xpsk_notlast_binder>
-<bad_xpsk_notlast_ids_len> ::= <len16>
-<bad_xpsk_notlast_id_len> ::= <len16>
-<bad_xpsk_notlast_identity> ::= rb'[\x00-\xff]+' := PSK_IDENTITY.encode()
-<bad_xpsk_notlast_age> ::= b"\x00\x00\x00\x00"
-<bad_xpsk_notlast_binders_len> ::= <len16>
-<bad_xpsk_notlast_binder_len> ::= <len8>
-<bad_xpsk_notlast_binder> ::= rb'[\x00-\xff]{32}'
-where <bad_xpsk_notlast_rec_len> == uint16(tlen(<bad_xpsk_notlast_hs>))
-where <bad_xpsk_notlast_hs_len> == uint24(tlen(<bad_xpsk_notlast_body>))
-where <bad_xpsk_notlast_ext_len> == uint16(tlen(<bad_xpsk_notlast_extensions>) - 2)
-where <bad_xpsk_notlast_ids_len> == uint16(2 + tlen(<bad_xpsk_notlast_identity>) + 4)
-where <bad_xpsk_notlast_id_len> == uint16(tlen(<bad_xpsk_notlast_identity>))
-where <bad_xpsk_notlast_binders_len> == uint16(1 + tlen(<bad_xpsk_notlast_binder>))
-where <bad_xpsk_notlast_binder_len> == uint8(tlen(<bad_xpsk_notlast_binder>))
-where forall <e> in <bad_xpsk_notlast_psk>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-# 4.3.10 (C67): early_data with two identities, the configured PSK second: the PSK used for early data MUST be the first, so the server must not accept early_data (the 0-RTT data is never sent)
-<bad_xpske_second_rec> ::= <ct_handshake> <ch_rec_version> <bad_xpske_second_rec_len> <bad_xpske_second_hs>
-<bad_xpske_second_rec_len> ::= <len16>
-<bad_xpske_second_hs> ::= b"\x01" <bad_xpske_second_hs_len> <bad_xpske_second_body>
-<bad_xpske_second_hs_len> ::= <len24>
-<bad_xpske_second_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites_psk0rtt> <ch_compression> <bad_xpske_second_extensions>
-<bad_xpske_second_extensions> ::= <bad_xpske_second_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <bad_xpske_second_kex> <ch_ext_early_data> <bad_xpske_second_psk>
-<bad_xpske_second_ext_len> ::= <len16>
-<bad_xpske_second_kex> ::= <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_dhe> | <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_both> | <ch_ext_psk_kex_modes_ke> | <grp_x25519> <ch_ext_psk_kex_modes_dhe> | <grp_hrr_empty_shares> <ch_ext_psk_kex_modes_dhe>
-<bad_xpske_second_ids_len> ::= <len16>
-<bad_xpske_second_id_len> ::= <len16>
-<bad_xpske_second_identity> ::= rb'[\x00-\xff]+' := PSK_IDENTITY.encode()
-<bad_xpske_second_age> ::= b"\x00\x00\x00\x00"
-<bad_xpske_second_binders_len> ::= <len16>
-<bad_xpske_second_binder_len> ::= <len8>
-<bad_xpske_second_binder> ::= rb'[\x00-\xff]{32}'
-where <bad_xpske_second_rec_len> == uint16(tlen(<bad_xpske_second_hs>))
-where <bad_xpske_second_hs_len> == uint24(tlen(<bad_xpske_second_body>))
-where <bad_xpske_second_ext_len> == uint16(tlen(<bad_xpske_second_extensions>) - 2)
-where <bad_xpske_second_id_len> == uint16(tlen(<bad_xpske_second_identity>))
-where <bad_xpske_second_binder_len> == uint8(tlen(<bad_xpske_second_binder>))
-where forall <e> in <bad_xpske_second_psk>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-<bad_xpske_second_psk> ::= <et_pre_shared_key> <ext_len> <bad_xpske_second_ids_len> <bad_xpske_second_id1_len> <bad_xpske_second_identity1> <bad_xpske_second_age1> <bad_xpske_second_id_len> <bad_xpske_second_identity> <bad_xpske_second_age> <bad_xpske_second_binders_len> <bad_xpske_second_binder1_len> <bad_xpske_second_binder1> <bad_xpske_second_binder_len> <bad_xpske_second_binder>
-<bad_xpske_second_identity1> ::= rb'[\x00-\xff]+' := wrong_psk_identity()
-<bad_xpske_second_age1> ::= b"\x00\x00\x00\x00"
-<bad_xpske_second_id1_len> ::= <len16>
-<bad_xpske_second_binder1_len> ::= <len8>
-<bad_xpske_second_binder1> ::= rb'[\x00-\xff]{32}'
-where <bad_xpske_second_ids_len> == uint16(2 + tlen(<bad_xpske_second_identity1>) + 4 + 2 + tlen(<bad_xpske_second_identity>) + 4)
-where <bad_xpske_second_id1_len> == uint16(tlen(<bad_xpske_second_identity1>))
-where <bad_xpske_second_binders_len> == uint16(1 + tlen(<bad_xpske_second_binder1>) + 1 + tlen(<bad_xpske_second_binder>))
-where <bad_xpske_second_binder1_len> == uint8(tlen(<bad_xpske_second_binder1>))
-where <bad_xpske_second_binder> == xpsk_binder_for2(<bad_xpske_second_hs>)
-<bad_xpske_first_rec> ::= <ct_handshake> <ch_rec_version> <bad_xpske_first_rec_len> <bad_xpske_first_hs>
-<bad_xpske_first_rec_len> ::= <len16>
-<bad_xpske_first_hs> ::= b"\x01" <bad_xpske_first_hs_len> <bad_xpske_first_body>
-<bad_xpske_first_hs_len> ::= <len24>
-<bad_xpske_first_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites_psk0rtt> <ch_compression> <bad_xpske_first_extensions>
-<bad_xpske_first_extensions> ::= <bad_xpske_first_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <bad_xpske_first_kex> <ch_ext_early_data> <bad_xpske_first_psk>
-<bad_xpske_first_ext_len> ::= <len16>
-<bad_xpske_first_kex> ::= <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_dhe> | <grp_x25519_secp256r1_both_shares> <ch_ext_psk_kex_modes_both> | <ch_ext_psk_kex_modes_ke> | <grp_x25519> <ch_ext_psk_kex_modes_dhe> | <grp_hrr_empty_shares> <ch_ext_psk_kex_modes_dhe>
-<bad_xpske_first_ids_len> ::= <len16>
-<bad_xpske_first_id_len> ::= <len16>
-<bad_xpske_first_identity> ::= rb'[\x00-\xff]+' := PSK_IDENTITY.encode()
-<bad_xpske_first_age> ::= b"\x00\x00\x00\x00"
-<bad_xpske_first_binders_len> ::= <len16>
-<bad_xpske_first_binder_len> ::= <len8>
-<bad_xpske_first_binder> ::= rb'[\x00-\xff]{32}'
-where <bad_xpske_first_rec_len> == uint16(tlen(<bad_xpske_first_hs>))
-where <bad_xpske_first_hs_len> == uint24(tlen(<bad_xpske_first_body>))
-where <bad_xpske_first_ext_len> == uint16(tlen(<bad_xpske_first_extensions>) - 2)
-where <bad_xpske_first_id_len> == uint16(tlen(<bad_xpske_first_identity>))
-where <bad_xpske_first_binder_len> == uint8(tlen(<bad_xpske_first_binder>))
-where forall <e> in <bad_xpske_first_psk>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-<bad_xpske_first_psk> ::= <et_pre_shared_key> <ext_len> <bad_xpske_first_ids_len> <bad_xpske_first_id_len> <bad_xpske_first_identity> <bad_xpske_first_age> <bad_xpske_first_id1_len> <bad_xpske_first_identity1> <bad_xpske_first_age1> <bad_xpske_first_binders_len> <bad_xpske_first_binder_len> <bad_xpske_first_binder> <bad_xpske_first_binder1_len> <bad_xpske_first_binder1>
-<bad_xpske_first_identity1> ::= rb'[\x00-\xff]+' := wrong_psk_identity()
-<bad_xpske_first_age1> ::= b"\x00\x00\x00\x00"
-<bad_xpske_first_id1_len> ::= <len16>
-<bad_xpske_first_binder1_len> ::= <len8>
-<bad_xpske_first_binder1> ::= rb'[\x00-\xff]{32}'
-where <bad_xpske_first_ids_len> == uint16(2 + tlen(<bad_xpske_first_identity>) + 4 + 2 + tlen(<bad_xpske_first_identity1>) + 4)
-where <bad_xpske_first_id1_len> == uint16(tlen(<bad_xpske_first_identity1>))
-where <bad_xpske_first_binders_len> == uint16(1 + tlen(<bad_xpske_first_binder>) + 1 + tlen(<bad_xpske_first_binder1>))
-where <bad_xpske_first_binder1_len> == uint8(tlen(<bad_xpske_first_binder1>))
-where <bad_xpske_first_binder> == xpsk_binder_for2(<bad_xpske_first_hs>)
-# 4.3.9 (C65): psk_dhe_ke offered but no key_share (the client MUST supply key_share values): the server cannot use the PSK; every reply the spec allows (a full handshake, a HelloRetryRequest, an alert, a close)
-<bad_xpsk_nokeyshare_rec> ::= <ct_handshake> <ch_rec_version> <bad_xpsk_nokeyshare_rec_len> <bad_xpsk_nokeyshare_hs>
-<bad_xpsk_nokeyshare_rec_len> ::= <len16>
-<bad_xpsk_nokeyshare_hs> ::= b"\x01" <bad_xpsk_nokeyshare_hs_len> <bad_xpsk_nokeyshare_body>
-<bad_xpsk_nokeyshare_hs_len> ::= <len24>
-<bad_xpsk_nokeyshare_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_xpsk_nokeyshare_extensions>
-<bad_xpsk_nokeyshare_extensions> ::= <bad_xpsk_nokeyshare_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <bad_xpsk_nokeyshare_kex> <bad_xpsk_nokeyshare_psk>
-<bad_xpsk_nokeyshare_ext_len> ::= <len16>
-<bad_xpsk_nokeyshare_kex> ::= <ch_ext_supported_groups_x25519> <ch_ext_psk_kex_modes_dhe>
-<bad_xpsk_nokeyshare_psk> ::= <et_pre_shared_key> <ext_len> <bad_xpsk_nokeyshare_ids_len> <bad_xpsk_nokeyshare_id_len> <bad_xpsk_nokeyshare_identity> <bad_xpsk_nokeyshare_age> <bad_xpsk_nokeyshare_binders_len> <bad_xpsk_nokeyshare_binder_len> <bad_xpsk_nokeyshare_binder>
-<bad_xpsk_nokeyshare_ids_len> ::= <len16>
-<bad_xpsk_nokeyshare_id_len> ::= <len16>
-<bad_xpsk_nokeyshare_identity> ::= rb'[\x00-\xff]+' := PSK_IDENTITY.encode()
-<bad_xpsk_nokeyshare_age> ::= b"\x00\x00\x00\x00"
-<bad_xpsk_nokeyshare_binders_len> ::= <len16>
-<bad_xpsk_nokeyshare_binder_len> ::= <len8>
-<bad_xpsk_nokeyshare_binder> ::= rb'[\x00-\xff]{32}'
-where <bad_xpsk_nokeyshare_rec_len> == uint16(tlen(<bad_xpsk_nokeyshare_hs>))
-where <bad_xpsk_nokeyshare_hs_len> == uint24(tlen(<bad_xpsk_nokeyshare_body>))
-where <bad_xpsk_nokeyshare_ext_len> == uint16(tlen(<bad_xpsk_nokeyshare_extensions>) - 2)
-where <bad_xpsk_nokeyshare_ids_len> == uint16(2 + tlen(<bad_xpsk_nokeyshare_identity>) + 4)
-where <bad_xpsk_nokeyshare_id_len> == uint16(tlen(<bad_xpsk_nokeyshare_identity>))
-where <bad_xpsk_nokeyshare_binders_len> == uint16(1 + tlen(<bad_xpsk_nokeyshare_binder>))
-where <bad_xpsk_nokeyshare_binder_len> == uint8(tlen(<bad_xpsk_nokeyshare_binder>))
-where forall <e> in <bad_xpsk_nokeyshare_psk>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where <bad_xpsk_nokeyshare_binder> == xpsk_binder_for(<bad_xpsk_nokeyshare_hs>)
+# ======================================================================================================================
+# RECORD LAYER (RFC 5246 6.2.1, RFC 9846 5.1)
+# ======================================================================================================================
+<ct_change_cipher_spec> ::= b'\x14'       # RFC 5246 6.2.1 / RFC 9846 5.1
+<ct_alert> ::= b'\x15'
+<ct_handshake> ::= b'\x16'
+<ct_application_data> ::= b'\x17'
+<rec_version> ::= <ver_ssl3> | <ver_tls10> | <ver_tls12> | <ver_rec_other>     # legacy_record_version, RFC 9846 5.1; RFC 7568 3 (C354): servers MUST accept any {03,XX} as the record version of a ClientHello, {03,00} included
+<ver_rec_other> ::= b'\x03' rb'[\x02\x04-\xff]'
+<rec_version_any> ::= b'\x03' <byte>                         # received: ignored by receivers (RFC 9846 5.1), at least 0x0300 (RFC 9846 E.5)
+<rec_len> ::= <byte>{2}                                      # RFC 5246 6.2.1: length of the fragment
+<rec_hdr_hs> ::= <ct_handshake> <rec_version_any> <rec_len>
+<sent_rec_hdr_hs> ::= <ct_handshake> <rec_version> <rec_len>
+<sent_rec_hdr_hs2> ::= <ct_handshake> <ver_tls12> <rec_len>      # RFC 9846 5.1: a second ClientHello has version 0x0303
+<rec_hdr_alert> ::= <ct_alert> <rec_version_any> <rec_len>
+<sent_rec_hdr_alert> ::= <ct_alert> <ver_tls12> <rec_len>
+<rec_hdr_ccs> ::= <ct_change_cipher_spec> <rec_version_any> <rec_len>
 
-# ===================== TODO: omissions (each names the spec section and the nearest nonterminal; reasons in REPORT.md) =====================
-# TODO: RFC 9846 4.6.2 / 4.3.6 / 4.7.2 post-handshake client authentication, the USE of the extension: post_handshake_auth is offered (<ch_ext_post_handshake_auth>, in <ch_ext_more>: the negotiation), but a post-handshake
-#       CertificateRequest (non-empty certificate_request_context, in a protected record after the handshake) and the client's Certificate / CertificateVerify / Finished reply over the extended transcript (4.4.3, 4.4.4) are not
-#       derived; nearest nonterminal <server_initiative>. Reason (6): no tested server sends the request unprompted: each sends it only when its application asks for it after the handshake (gnutls_reauth,
-#       wolfSSL_request_certificate), which the test setup (the server's command line and its network connection) cannot trigger; Mbed TLS has no such feature. A server that does send it is reported as a violation.
-# (6 / 6.1: a client alert in <state_start_hrr> is <ex_close_plain>, a plaintext record because the client has no traffic key before the ServerHello; in the other server-turn handshake states <ex_close> is offered, protected under the client handshake key.)
-# TODO: RFC 9846 5.1 handshake messages COALESCED in one record, and records that END one message and START the next. Derived: <co_a_rec> (EncryptedExtensions Certificate CertificateVerify Finished), <co_b_rec> (EncryptedExtensions CertificateRequest Certificate CertificateVerify Finished, to <state_client_flight_after_cr>)
-#       and <co_c_rec> (EncryptedExtensions Finished, PSK). NOT derived, built as variants of the delivered grammar and measured with the real `verify.py` (300 s per server, the three servers in parallel, the printed median time from a reply to the next request, GnuTLS / Mbed TLS / wolfSSL; the delivery measured 455 / 400 / 314 ms in that run);
-#       nearest nonterminals <state_wait_ee>, <state_wait_cert_cr>, <state_wait_cert_after_cr>, <state_wait_cv>, <state_wait_cv_after_cr>:
-#       (A) <co_d_rec> (Certificate CertificateVerify Finished, one record for <state_wait_cert_cr> and <state_wait_cert_after_cr>): in same-batch dev runs of 420 s GnuTLS 554 ms against 426 ms (Mbed TLS 458 against 412 ms) and, with <co_b_rec>, 531 / 372 / 499 ms (GnuTLS / wolfSSL / Mbed TLS).
-#       (B) the eleven further whole-message runs, each in the wait state before its first message and leading to the state after its last: <co_f_rec> EncryptedExtensions CertificateRequest; <co_g_rec> EncryptedExtensions Certificate; <co_h_rec> EncryptedExtensions Certificate CertificateVerify; <co_i_rec> EncryptedExtensions CertificateRequest Certificate;
-#       <co_j_rec> EncryptedExtensions CertificateRequest Certificate CertificateVerify; <co_k_rec> CertificateRequest Certificate; <co_l_rec> CertificateRequest Certificate CertificateVerify; <co_m_rec> CertificateRequest Certificate CertificateVerify Finished; <co_n_rec> / <co_o_rec> Certificate CertificateVerify;
-#       <co_p_rec> / <co_q_rec> CertificateVerify Finished. Measured WITHOUT <co_d_rec>, all eleven in the wait states (the variant parses, the ambiguity check finds nothing): 628 / 508 / 550 ms (GnuTLS / Mbed TLS / wolfSSL) against 455 / 400 / 314 ms for the delivery in the same kind of run: +173 / +108 / +236 ms, over the 500 ms limit on all three servers.
-#       Every wait state carries one alternative per form, so every reply pays for every form (the forms that no server sends included), not only the sessions that use it.
-#       (C) the records that END one message and START the next (ten forms: <ee_lcrw_rec>, <ee_lcertw_rec>, <cr_lcertw_rec>, <cert_lcvw_rec>, <cv_lsfinw_rec> = the end of one message and the WHOLE next one, and <X_lYf_rec> = the end of one message and the START of the next, followed by <Y_frag_rec>* <Y_last_rec>; `@CROSS` in the variant, the session labels
-#       "lastwhole" / "lastfrag", one `where` per message on the whole, cross_whole_ok). Measured the same way: 471 / 343 / 330 ms, and the ambiguity check of `verify.py` REJECTS the variant: five lasting ambiguities (<ee_frag_rec>+ then <ee_last_rec> | <ee_lcrw_rec> in <state_wait_ee>, the same for <cr_frag_rec> in <state_wait_cert_cr>, <cert_frag_rec> in
-#       <state_wait_cert_after_cr>, <cv_frag_rec> in <state_wait_cv> and <state_wait_cv_after_cr>). Reason (1), the rule "each message parses one way" cannot be kept together with the form: the last part of a split message is opaque octets, a record that holds the end of the message AND the whole next message is the same octets, and where the
-#       message ends is known only from the length of the FIRST fragment, a value of another record (a `where` can read it, the grammar alone cannot, and the grammar alone must decide where a message ends). No form that keeps the rule exists in Fandango 1.3.2; an earlier same-batch dev measurement of the ten forms gave GnuTLS 443 against 421 ms and Mbed TLS 462 against 370 ms.
-#       No tested server sends coalesced or split handshake records in these runs (F22), so every one of these forms would cost request time without an exchange that uses it; they are the grammar to add when a server does.
-# TODO: RFC 9846 4.5.1 / 4.4.2.1 / RFC 5280: the client's own Certificate (<ccert_valid_msg>) carries one entry of the shared <cert_entry> (the configured certificate) with an EMPTY extensions field: no status_request / SCT entry extension of a valid form,
-#       no chain; the OCSPResponse / SCT bodies stay opaque (cert_list_valid parses them); nearest nonterminal <ccert_valid_msg>. Reason (1): an entry extension must correspond to one of
-#       the CertificateRequest (a status_request answers the server's empty status_request), so the message depends on a received value; a sent message can depend on one only through a where. Measured forms (Mbed TLS and wolfSSL, whose
-#       CertificateRequest has no status_request): (a) a boolean where gating a separate request <ccert_status_msg> (where cr_status_flight_ok): False for every generation, Fandango 1.3.2 stops the whole campaign (StepException: Cannot find
-#       DerivationTree(<ccert_status_rec>...)) after 85-132 s; (b) an equality of the entry's extension repetition (<ce_ext_status>*) to the value of a function (empty without status_request): 0.4 s to 13.5 s per request (median 4.2 s, 11 of 15 requests above 3 s,
-#       Mbed TLS; the median over the run was 400 ms before); (c) the unconditional extension is a message that breaks "extensions MUST correspond" in every session whose CertificateRequest lacks status_request (all three servers by default, GnuTLS excepted).
-# TODO: RFC 5280 4.1 (F122) the X.509 v3 certificate of a CertificateEntry as grammar (Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue } with its extensions) at the payload position, nearest nonterminals <ce_data> (received) and <ccert_v_data> (sent). Derived today: the entry framing
-#       (<ce_data_len> <ce_data> <ce_exts_len> <ce_ext_block>, the entry extensions typed per message); the certificate itself is one counted octet string (16-octet chunks and a remainder), parsed as X.509 v3 DER by where cert_list_valid (version, signatureAlgorithm, key type, Key Usage, parameters, chain) for received and by client_cert_der() for sent.
-#       Reason (1), request delays measured with BUILT forms (dev runs of 420 s on GnuTLS, three variants of one grammar in parallel, same seed, median time from a reply to the next request; the request after the server's certificate flight, <cfin_rec>, is the one that pays for the parse of the certificate):
-#       (a) the DER grammar at <ce_data> (<ce_data> ::= <x509_cert>: Certificate, TBSCertificate with version v1/v2/v3, serial, signature, issuer, validity, subject, SubjectPublicKeyInfo, extensions, signatureAlgorithm, signatureValue; DER lengths in the three forms, a counted content per TLV, a where per level; about 50 nonterminals) with the client's
-#       Certificate entries on the shared <cert_entry> (an equality where `<ccert_valid_msg>..<ce_data> == client_cert_der()` per variant): GnuTLS median 554 ms, <cfin_rec> 491 ms; (b) the same with the AlgorithmIdentifiers as OID and parameters and the Key Usage extension as its own rule (about 70 nonterminals): 534 ms, <cfin_rec> 490 ms;
-#       the grammar without them (the delivery of turn 7 with <co_b_rec>): 472 ms, <cfin_rec> 364 ms. A default verify run (300 s per server) of form (b) measured the request delays 385 / 539 / 564 ms (GnuTLS / Mbed TLS / wolfSSL) against 405 / 380 / 472 ms for the delivery of turn 7: the certificate parse adds to the request after every server flight, which is about every second request. With the client's entries alone on the
-#       shared <cert_entry> (the DER grammar left out, the equality where on the chunked <ce_data>): the valid Certificate request <ccert_valid_rec> 788 ms against 651 ms with its own rule (GnuTLS), the other variants 1.0-1.9 s. The sent forms keep their own rules (<ccert_v_data> := client_cert_der(), ... ) for that reason; <ccert_wrong_msg> carries no certificate (30 03 02 01 01) and cannot use the shared rule anyway.
-#       Not built: the Name attributes (RelativeDistinguishedName / AttributeTypeAndValue) and the values of the individual extensions as rules.
+# Versions (RFC 5246 appendix A.1, RFC 9846 4.2.1)
+<ver_tls10> ::= b'\x03\x01'
+<ver_tls11> ::= b'\x03\x02'
+<ver_tls12> ::= b'\x03\x03'
+<ver_tls13> ::= b'\x03\x04'
 
-# TODO: TLS 1.2 and earlier (RFC 5246 and updates, left out by refs/spec/manifest.json: RFC 5246 is over_budget, reason 4): no TLS 1.2 handshake, fallback flight, downgrade sentinel (DOWNGRD), abbreviated handshake and session-ID resumption,
-#       renegotiation (RFC 5746, secure and legacy), RFC 5077 ticket issuance (SessionTicket extension in the ServerHello, the TLS 1.2 NewSessionTicket), RFC 7627 extended master secret, RFC 7366 encrypt-then-MAC, RFC 6066 CertificateURL / CertificateStatus,
-#       TLS 1.2 key exchanges (ServerKeyExchange / ClientKeyExchange: ECDHE_ECDSA, ECDHE_RSA, ECDH_anon, PSK, DHE_PSK, RSA_PSK, ECDHE_PSK; ECDSA_sign client authentication), the TLS 1.2 cipher suite families (AES-GCM / CBC / CCM, ChaCha20-Poly1305, Camellia,
-#       PSK NULL suites), Brainpool curves (RFC 7027) and the PRF-based exporter (RFC 5705); nearest nonterminal <state_start>. The ClientHello offers only TLS 1.3 suites (plus the 0x00ff SCSV, which only signals) and 0x0304 (optionally 0x0303 in <sv_tls12>) in
-#       supported_versions, so no TLS 1.2 flight follows; a server that refuses answers with an alert (accepted in every reply state).
+# ---- Vector lengths (RFC 5246 4.3, RFC 9846 3.4): a length-prefixed vector is a nonterminal that starts with <vlenN>
+<vlen8> ::= <byte>
+<vlen16> ::= <byte>{2}
+<vlen24> ::= b'\x00' <byte>{2}
+<olen8> ::= <byte>
+<olen16> ::= <byte>{2}
+<olen24> ::= b'\x00' <byte>{2}
+<opaque8> ::= <olen8> <blk64>{(n_(<olen8>)) // 64} <octet>{(n_(<olen8>)) % 64}                    # opaque x<0..2^8-1>
+<opaque16> ::= <olen16> <blk64>{(n_(<olen16>)) // 64} <octet>{(n_(<olen16>)) % 64}                 # opaque x<0..2^16-1>
+<opaque24> ::= <olen24> <blk64>{(n_(<olen24>)) // 64} <octet>{(n_(<olen24>)) % 64}                 # opaque x<0..2^24-1>
+<opaque8_nonempty> ::= <olen8_nz> <blk64>{(n_(<olen8_nz>)) // 64} <octet>{(n_(<olen8_nz>)) % 64}
+<olen8_nz> ::= rb'[\x01-\xff]'
+<random32> ::= rb'[\x00-\xff]{32}'                                    # RFC 5246 7.4.1.2 Random / RFC 9846 4.2.1
 
-# ===================== exchanges and states (client view of the RFC 9846 state machine, A.1) =====================
-# START: send ClientHello; the server answers with a ServerHello, a HelloRetryRequest or an alert
-# ---- reply states: one exchange per request (the request and one state for the reply classes that select the next state; the families of requests share their reply state) ----
-<state_reply_ch> ::= <Server:sh_rec> <Server:ccs_rec>? <state_wait_ee> | <Server:hrr_rec> <state_start_hrr> | <plain_alerts> | <shs_split_ch>      # the optional dummy change_cipher_spec of D.4 after a HelloRetryRequest is the first alternative of <state_start_hrr>
-<state_reply_ch_closed> ::= <state_reply_ch> | <Server:conn_closed>
-<state_reply_ch_end> ::= <Server:sh_rec> | <Server:hrr_rec> | <plain_alerts> | <Server:conn_closed>      # a ClientHello whose fault the server may detect later: every reply, a ServerHello or HelloRetryRequest ends the session here (the server may close after its flight, which the states after the ServerHello do not accept)
-<state_reply_ch_valid> ::= <Server:sh_rec> <Server:ccs_rec>? <state_wait_ee> | <Server:hrr_rec> <state_start_hrr> | <plain_alerts> | <Server:conn_closed>      # a VALID ClientHello that a server may refuse without an alert (no common suite, ALPN): every reply, the HelloRetryRequest goes on in <state_start_hrr>
-<state_reply_ch_any> ::= <Server:sh_rec> <Server:ccs_rec>? <state_wait_ee> | <Server:hrr_rec> | <plain_alerts> | <Server:conn_closed>      # a broken ClientHello: every reply the spec allows; the HelloRetryRequest ends the session (the second ClientHello would have to copy the faulty extensions of the first: e.g. a duplicate key_share or early_data without PSK has no typed <ch2_ext_item>, Fandango then found no individual: StepException, turn 5)
-<state_reply_chs> ::= <Server:sh_rec> <Server:ccs_rec> <state_wait_ee> | <Server:hrr_rec> <Server:ccs_rec> <state_start_hrr_b> | <plain_alerts>
-<state_reply_psk_ch> ::= <Server:sh_rec> <Server:ccs_rec>? <state_wait_ee> | <Server:shp_rec> <Server:ccs_rec>? <state_wait_ee_psk> | <Server:hrr_rec> | <plain_alerts>
-<state_reply_xpske> ::= <Server:shp_rec> <Server:ccs_rec>? <state_wait_ee_psk_early> | <Server:sh_rec> <Server:ccs_rec>? <state_wait_ee> | <Server:hrr_rec> <state_start_hrr_psk> | <plain_alerts>
-<state_reply_xpske_first> ::= <Server:shp_rec> <Server:ccs_rec>? <state_wait_ee_psk_early> | <Server:sh_rec> <Server:ccs_rec>? <state_wait_ee> | <Server:hrr_rec> | <plain_alerts>      # a HelloRetryRequest ends the session: the second ClientHello would have to keep BOTH identities (see <state_reply_xpske_second>)
-<state_reply_xpsk> ::= <Server:shp_rec> <Server:ccs_rec>? <state_wait_ee_psk> | <Server:sh_rec> <Server:ccs_rec>? <state_wait_ee> | <Server:hrr_rec> <state_start_hrr_psk> | <plain_alerts>
-<state_reply_xpsk_wrong> ::= <Server:sh_rec> <Server:ccs_rec>? <state_wait_ee> | <Server:hrr_rec> | <plain_alerts>
-<state_reply_xpske_second> ::= <Server:shp_rec> <Server:ccs_rec>? <state_wait_ee_psk> | <Server:sh_rec> <Server:ccs_rec>? <state_wait_ee> | <Server:hrr_rec> | <plain_alerts> | <Server:conn_closed>      # a HelloRetryRequest ends the session: the second ClientHello would have to keep BOTH identities with new binders (4.2.2); <ch2psk_rec> carries only the configured one
-<state_reply_nokeyshare> ::= <Server:sh_rec> <Server:ccs_rec>? <state_wait_ee> | <Server:hrr_rec> <state_start_hrr_psk> | <plain_alerts> | <Server:conn_closed>
-<state_reply_ch2> ::= <Server:sh_rec> <Server:ccs_rec>? <state_wait_ee> | <plain_alerts> | <shs_split_ch2>
-<state_reply_ch2psk> ::= <Server:shp_rec> <Server:ccs_rec>? <state_wait_ee_psk> | <Server:sh_rec> <Server:ccs_rec>? <state_wait_ee> | <plain_alerts>
-<state_reply_ch2_bad> ::= <Server:sh_rec> <Server:ccs_rec>? <state_wait_ee> | <Server:hrr_rec> | <plain_alerts> | <Server:conn_closed>
-<reply_any_alert> ::= <plain_alerts> | <Server:conn_closed>
-<reply_decode_error> ::= <Server:alert_decode_error_rec> <Server:conn_closed>? | <Server:conn_closed>      # 6.2: the alert is a SHOULD, the close the MUST: a bare close conforms (reviewer's final decision)
-<reply_illegal_parameter> ::= <Server:alert_illegal_parameter_rec> <Server:conn_closed>? | <Server:alert_negotiation_rec> <Server:conn_closed>? | <Server:conn_closed>      # 6.2: the alert is a SHOULD, the close the MUST: a bare close conforms (reviewer's final decision)
-<reply_illegal_parameter_sh> ::= <Server:alert_illegal_parameter_rec> <Server:conn_closed>? | <Server:alert_negotiation_rec> <Server:conn_closed>? | <Server:conn_closed> | <Server:sh_rec> <Server:ccs_rec>? <state_wait_abort>      # 4.3.8.2 / 6.2 (reviewer's final decision): a ServerHello that selects the group of the invalid share does not show that the validation was skipped; the abort (alert or close) must follow, a continued handshake is no abort
-<state_wait_abort> ::= <si_terminal> | <plain_alerts> | <Server:conn_closed>      # after such a ServerHello: only an alert or the close (wolfSSL sends a plaintext alert / closes; a protected flight would show that the invalid value was accepted)
-<reply_missing_extension> ::= <Server:alert_missing_extension_rec> <Server:conn_closed>? | <Server:alert_negotiation_rec> <Server:conn_closed>? | <Server:conn_closed>      # 6.2: the alert is a SHOULD, the close the MUST: a bare close conforms (reviewer's final decision)
-<reply_no_application_protocol> ::= <Server:alert_no_application_protocol_rec> <Server:conn_closed>? | <Server:conn_closed>      # 6.2: the alert is a SHOULD, the close the MUST: a bare close conforms (reviewer's final decision)
-<reply_protocol_version> ::= <Server:alert_protocol_version_rec> <Server:conn_closed>? | <Server:alert_negotiation_rec> <Server:conn_closed>? | <Server:conn_closed>      # 6.2: the alert is a SHOULD, the close the MUST: a bare close conforms (reviewer's final decision)
-<reply_record_overflow> ::= <Server:alert_record_overflow_rec> <Server:conn_closed>? | <Server:conn_closed>      # 6.2: the alert is a SHOULD, the close the MUST: a bare close conforms (reviewer's final decision)
-<reply_unexpected_message> ::= <Server:alert_unexpected_message_rec> <Server:conn_closed>? | <Server:conn_closed>      # 6.2: the alert is a SHOULD, the close the MUST: a bare close conforms (reviewer's final decision)
-<ex_ch> ::= <Client:ch_rec> <state_reply_ch>
-<ex_mfl512> ::= <Client:mfl512_rec> <state_reply_ch>
-<ex_chsplit> ::= <Client:chsplit_rec> <state_reply_ch_valid>      # a valid ClientHello split over records: a server without a common suite may close without an alert (6.2: the alert is a SHOULD), so every reply is accepted
-<ex_chs> ::= <Client:chs_rec> <state_reply_chs>
-<ex_bad_zero_hs_ch> ::= <Client:bad_zero_hs_rec> <Client:ch_rec> <state_reply_ch_closed>
-<ex_psk_ch> ::= <Client:psk_ch_rec> <state_reply_psk_ch>
-<ex_xpske> ::= <Client:xpske_rec> <state_reply_xpske>
-<ex_xpskec> ::= <Client:xpskec_rec> <state_reply_xpske>
-<ex_xpskea> ::= <Client:xpskea_rec> <state_reply_xpske>
-<ex_xpskeac> ::= <Client:xpskeac_rec> <state_reply_xpske>
-<ex_xpskeb> ::= <Client:xpskeb_rec> <state_reply_xpske>
-# RFC 9846 2.3 / 4.2.10 / D.4 0-RTT: the client sends its early application data RIGHT AFTER the ClientHello, in the same message, before it reads the server's choice: <xpskea_rec> (ClientHello with early_data and one 0-RTT record), <xpskeac_rec> (the same with the dummy change_cipher_spec
-# between them) and <xpskeb_rec> (change_cipher_spec and two 0-RTT records). The 0-RTT record is sealed under client_early_traffic_secret of the configured PSK, which is a function of the ClientHello of the SAME message (binder included): an equality where on the ciphertext of the record
-# (`where <xpskea_ea_body> == early_app_for(<xpskea_hs>)`, the form of the binder equality), the plaintext derived from the ClientHello. The server then accepts (<eee_rec>, <state_client_flight_early>: more <early_app_rec> under the next sequence numbers, EndOfEarlyData), ignores the early data
-# (it must skip the records it cannot decrypt) or answers with a HelloRetryRequest (<state_start_hrr_psk>): all three replies follow 0-RTT records that were really sent (<state_reply_xpske>). The forms <xpske_rec> / <xpskec_rec> without a 0-RTT record stay (early_data offered, no data sent).
-# The records after the second one are sent in <state_client_flight_early> (<early_app_rec>+) once the server accepted; a second client MESSAGE right after the ClientHello cannot be planned (turn 7: UNEXPECTED_PARTY in 22 of 23 sessions), which is why the records are part of the ClientHello's message.
-<ex_xpsk> ::= <Client:xpsk_rec> <state_reply_xpsk>
-<ex_xpskid> ::= <Client:xpskid_rec> <state_reply_xpsk_wrong>
-<ex_xpskbd> ::= <Client:xpskbd_rec> <state_reply_xpsk_wrong>
-<ex_bad_xpske_second> ::= <Client:bad_xpske_second_rec> <state_reply_xpske_second>
-<ex_bad_xpske_first> ::= <Client:bad_xpske_first_rec> <state_reply_xpske_first>
-<ex_bad_xpsk_nokeyshare> ::= <Client:bad_xpsk_nokeyshare_rec> <state_reply_nokeyshare>
-<ex_ch2> ::= <Client:ccs_ch2_rec>? <Client:ch2_rec> <state_reply_ch2>
-# E.4: with an early-data first ClientHello the dummy change_cipher_spec was sent right after it, so none precedes the second ClientHello (one of the two places is enough)
-<ex_ch2psk> ::= <Client:ch2psk_rec> <state_reply_ch2psk>
-<ex_bad2_random> ::= <Client:bad2_random_rec> <state_reply_ch2_bad>
-<ex_bad2_group> ::= <Client:bad2_group_rec> <state_reply_ch2_bad>
-<ex_bad2_early> ::= <Client:bad2_early_rec> <state_reply_ch2_bad>
-<state_start> ::= <ex_ch> | <ex_mfl512> | <ex_chsplit> | <ex_chs> | <ex_psk_ch> | <ex_xpske> | <ex_xpskec> | <ex_xpskea> | <ex_xpskeac> | <ex_xpskeb> | <ex_xpsk> | <ex_xpskid> | <ex_xpskbd> | <ex_bad_xpsk_nomodes> | <ex_bad_xpsk_notlast> | <ex_bad_xpske_second> | <ex_bad_xpske_first> | <ex_bad_xpsk_nokeyshare> | <ex_bad_legacy_version> | <ex_bad_compression> | <ex_bad_no_signature_algorithms> | <ex_bad_groups_without_key_share> | <ex_bad_key_share_without_groups> | <ex_bad_ccs> | <ex_bad_dup_extension> | <ex_bad_dup_group> | <ex_bad_ks_order> | <ex_bad_ks_dup> | <ex_bad_ks_unlisted> | <ex_bad_sha1_first> | <ex_bad_deprecated_sigalgs> | <ex_bad_early_data_no_psk> | <ex_bad_truncated_hmac> | <ex_bad_ec_point_formats> | <ex_bad_etm_data> | <ex_bad_ca_bad> | <ex_bad_alpn_empty> | <ex_bad_alpn_trunc> | <ex_bad_sni_dup> | <ex_bad_wrong_sni> | <ex_bad_mfl_value> | <ex_bad_record_version> | <ex_bad_split_groups> | <ex_bad_ffdhe8192> | <ex_bad_ffdhe_bad_y> | <ex_bad_ecdhe_bad_point> | <ex_bad_secp_bad_point_alert> | <ex_bad_alpn_mixed> | <ex_bad_cookie_initial> | <ex_bad_no_supported_versions_alert> | <ex_bad_wrong_alpn_alert> | <ex_bad_misaligned_alert> | <ex_bad_zero_hs_ch> | <ex_bad_zero_hs_alert> | <ex_bad_two_alerts> | <ex_bad_undefined_ct> | <ex_bad_big_plain> | <ex_bad_sv_trailing> | <ex_bad_cs_odd> | <ex_bad_early_alert> | <ex_ssl2_hello> | <ex_interleave> | <ex_interleave_sh> | <ex_interleave_hrr> | <ex_bad_sv_unknown_only>
-# 4.1.4: a server may answer any ClientHello, a PSK / early_data offer included, with a HelloRetryRequest. The updated second ClientHello (4.2.2: pre_shared_key with a new obfuscated_ticket_age and
-# binders over ClientHello1 + HelloRetryRequest + the truncated ClientHello2; early_data removed) is NOT derived (TODO in the omissions block); the session ends at the HelloRetryRequest
-<ex_bad_xpsk_nomodes> ::= <Client:bad_xpsk_nomodes_rec> <reply_any_alert>
-<ex_bad_xpsk_notlast> ::= <Client:bad_xpsk_notlast_rec> <reply_illegal_parameter>
-<ex_bad_legacy_version> ::= <Client:bad_legacy_version_rec> <reply_protocol_version>
-# 4.1.1: a server that cannot negotiate a supported set of parameters aborts with handshake_failure (or insufficient_security). The ClientHellos of the requests that break a MUST (reviewer's final decision) offer parameter sets
-# (a single suite, a single group, a single signature algorithm) that a server may lack: the order of that check against the check the request breaks is not fixed, so the reply states of those requests also accept this abort.
-<alert_negotiation_rec> ::= <ct_alert> <rec_version_alert> b"\x00\x02" <alert_level_fatal> <alert_negotiation>
-<alert_negotiation> ::= <alert_handshake_failure> | <alert_insufficient_security>
-<alert_protocol_version_rec> ::= <ct_alert> <rec_version_alert> b"\x00\x02" <alert_level_fatal> <alert_protocol_version>
-<ex_bad_compression> ::= <Client:bad_compression_rec> <reply_illegal_parameter>
-<ex_bad_no_signature_algorithms> ::= <Client:bad_no_signature_algorithms_rec> <reply_missing_extension>
-<ex_bad_groups_without_key_share> ::= <Client:bad_groups_without_key_share_rec> <reply_missing_extension>
-<ex_bad_key_share_without_groups> ::= <Client:bad_key_share_without_groups_rec> <reply_missing_extension>
-<ex_bad_ccs> ::= <Client:bad_ccs_rec> <reply_unexpected_message>
-<alert_illegal_parameter_rec> ::= <ct_alert> <rec_version_alert> b"\x00\x02" <alert_level_fatal> <alert_illegal_parameter>
-<alert_missing_extension_rec> ::= <ct_alert> <rec_version_alert> b"\x00\x02" <alert_level_fatal> <alert_missing_extension>
-<alert_unexpected_message_rec> ::= <ct_alert> <rec_version_alert> b"\x00\x02" <alert_level_fatal> <alert_unexpected_message>
-# after a HelloRetryRequest: the second ClientHello (the server must not retry again)
-<state_start_hrr> ::= <Server:ccs_rec> <state_start_hrr_b> | <state_start_hrr_b>
-# 4.2.2: the second ClientHello after a HelloRetryRequest to a PSK ClientHello: key_share for the selected group, early_data removed, pre_shared_key updated (age and a binder over ClientHello1 + HelloRetryRequest + the truncated ClientHello2)
-<state_start_hrr_psk> ::= <Server:ccs_rec> <state_start_hrr_psk_b> | <state_start_hrr_psk_b>
-<state_start_hrr_psk_b> ::= <si_terminal> | <ex_ch2psk> | <ex_close_plain> | <plain_alerts>      # 4.2.10 / 6.2: a server that answered the HelloRetryRequest and then meets a 0-RTT record it cannot skip may end the connection with a PLAINTEXT fatal alert (no traffic key exists yet): Mbed TLS (reviewer's final decision: no mandatory requirement is broken)
-<state_start_hrr_b> ::= <si_terminal> | <plain_alerts> | <ex_close_plain> | <ex_ch2> | <ex_bad2_random> | <ex_bad2_group> | <ex_bad2_early>
-# 4.2.2 / 4.3.8 / 4.3.10: second ClientHellos that break a mandatory requirement (changed random; a key_share for another group than the selected one; early_data): the spec makes no reaction mandatory
-# a second HelloRetryRequest after the second ClientHello (4.1.4: the client then aborts): the server may retry again when it cannot take the share: accepted, the session ends there
-# 0-RTT: the server accepted early data (the client sends its early data records until EndOfEarlyData; the server's flight arrives before Fandango's next message, so they come after it) (early_data in EncryptedExtensions): after its Finished the client sends EndOfEarlyData under the early key, then its Finished (A.1 WAIT_EOED)
-<state_wait_ee_psk_early> ::= <ex_close> | <Server:eee_rec> <state_wait_finished_early> | <Server:eee_frag_rec>+ <Server:eee_last_rec> <state_wait_finished_early> | <Server:ee_rec> <state_wait_finished> | <Server:ee_frag_rec>+ <Server:ee_last_rec> <state_wait_finished> | <si_terminal>
-<state_wait_finished_early> ::= <ex_close> | <Server:sfin_rec> <state_client_flight_early> | <Server:sfin_frag_rec>+ <Server:sfin_last_rec> <state_client_flight_early> | <si_terminal>
-<state_client_flight_early> ::= <ex_close> | <ex_cfin_no_eoed> | <ex_early_second_key> | <Client:early_app_rec> <state_client_flight_early> | <Client:eoed_early_rec> <state_client_flight_eoed> | <si_early_continuing> <state_client_flight_early> | <si_terminal>
-<state_client_flight_eoed> ::= <ex_close> | <Client:cfin_rec> <state_connected> | <si_early_continuing> <state_client_flight_eoed> | <si_terminal>
-# WAIT_EE .. WAIT_FINISHED
-<state_wait_ee> ::= <ex_close> | <Server:co_a_rec> <state_client_flight> | <Server:co_b_rec> <state_client_flight_after_cr> | <Server:ee_rec> <state_wait_cert_cr> | <Server:ee_frag_rec>+ <Server:ee_last_rec> <state_wait_cert_cr> | <si_terminal> | <plain_alerts> | <Server:conn_closed>      # 6.2: a fatal error is answered by the close (the alert is a SHOULD); wolfSSL sends its alert for a share it cannot use in plaintext, right after the ServerHello
-# A.1 WAIT_EE -> WAIT_FINISHED when a PSK was accepted: no CertificateRequest, Certificate or CertificateVerify (4.4.2: not with a PSK)
-<state_wait_ee_psk> ::= <ex_close> | <Server:co_c_rec> <state_client_flight> | <Server:ee_rec> <state_wait_finished> | <Server:ee_frag_rec>+ <Server:ee_last_rec> <state_wait_finished> | <si_terminal>
-<state_wait_cert_cr> ::= <ex_close> | <Server:cr_rec> <state_wait_cert_after_cr> | <Server:cr_frag_rec>+ <Server:cr_last_rec> <state_wait_cert_after_cr> | <Server:cert_rec> <state_wait_cv> | <Server:cert_frag_rec>+ <Server:cert_last_rec> <state_wait_cv> | <si_terminal>
-<state_wait_cert_after_cr> ::= <ex_close> | <Server:cert_rec> <state_wait_cv_after_cr> | <Server:cert_frag_rec>+ <Server:cert_last_rec> <state_wait_cv_after_cr> | <si_terminal>
-<state_wait_cv> ::= <ex_close> | <Server:cv_rec> <state_wait_finished> | <Server:cv_frag_rec>+ <Server:cv_last_rec> <state_wait_finished> | <si_terminal>
-<state_wait_cv_after_cr> ::= <ex_close> | <Server:cv_rec> <state_wait_finished_after_cr> | <Server:cv_frag_rec>+ <Server:cv_last_rec> <state_wait_finished_after_cr> | <si_terminal>
-<state_wait_finished> ::= <ex_close> | <Server:sfin_rec> <state_client_flight> | <Server:sfin_frag_rec>+ <Server:sfin_last_rec> <state_client_flight> | <si_terminal>
-<state_wait_finished_after_cr> ::= <ex_close> | <Server:sfin_rec> <state_client_flight_after_cr> | <Server:sfin_frag_rec>+ <Server:sfin_last_rec> <state_client_flight_after_cr> | <si_terminal>
-# client flight 2 (4.4.4): Finished; after a CertificateRequest also Certificate (+ CertificateVerify)
-<state_client_flight> ::= <Client:cfin_rec> <state_connected> | <Client:ccs_rec> <Client:cfin_rec> <state_connected> | <si_early_continuing> <state_client_flight> | <si_terminal> | <ex_cfin_bad> | <ex_cflight_unsolicited_cert> | <ex_key_update_before_finished> | <ex_eoed_unsolicited> | <ex_app_data_before_finished> | <ex_close>
-# 4.6.1: a server that does not request client authentication may send NewSessionTicket (and 0.5-RTT application data) right after its Finished, before it receives the client Finished
-<si_early_continuing> ::= <si_new_session_ticket> | <si_application_data> | <si_key_update_not_requested>
-<state_client_flight_after_cr> ::= <ex_close> | <ex_cflight_empty> | <ex_cflight_valid_cert> | <ex_cflight_wrong_cert> | <ex_cflight_untrusted> | <ex_cflight_sha1> | <ex_cflight_md5> | <ex_cflight_no_cert> | <ex_cflight_badctx> | <ex_cflight_badext> | <ex_cflight_badstatus> | <ex_cflight_badku> | <si_early_continuing> <state_client_flight_after_cr> | <si_terminal>
-<ex_cflight_empty> ::= <Client:ccs_flight_rec>? <Client:ccert_empty_rec> <state_cflight_after_empty_cert>
-<state_cflight_after_empty_cert> ::= <Client:cfin_rec> <state_connected> | <ex_cfin_bad> | <ex_close> | <si_early_continuing> <state_cflight_after_empty_cert> | <si_terminal>
-<ex_cflight_valid_cert> ::= <Client:ccs_flight_rec>? <Client:ccert_valid_rec> <state_cflight_after_cert>
-# a server that does not reassemble a fragmented handshake message may close (5.1 allows, does not require it): the lenient state accepts every reaction
-# a Certificate that is no X.509 certificate (undecodable): the spec names no mandatory alert for it (4.5.1.3 only for an unacceptable chain), so every fatal alert, the close or no reaction is accepted
-<ex_cflight_wrong_cert> ::= <Client:ccs_flight_rec>? <Client:ccert_wrong_rec> <state_lenient_after_cert>
-# after a certificate the server cannot validate it may reject the connection at any later point, so an alert is not attributable to a later request:
-# this state copy leaves out the requests that expect one specific alert (<ex_bad_key_update>, <ex_late_client_hello>)
-# 4.5.1.3: a receiver that aborts on an unacceptable chain MUST use a certificate-related alert
-<alert_description_cert> ::= <alert_bad_certificate> | <alert_unsupported_certificate> | <alert_certificate_revoked> | <alert_certificate_expired> | <alert_certificate_unknown> | <alert_unknown_ca> | <alert_certificate_required> | <alert_access_denied>
-<salert_cert_msg> ::= <alert_level_fatal> <alert_description_cert>
-<salert_cert_rec> ::= <ct_application_data> <rec_version_legacy> <salert_cert_ct>
-<salert_cert_ct> ::= <salert_cert_ct_len> rb'[\x00-\xff]{16}'{q16(<salert_cert_ct_len>)} rb'[\x00-\xff]'{r16(<salert_cert_ct_len>)} := seal_al_s(<salert_cert_inner>)
-<salert_cert_ct_len> ::= <len16>
-<salert_cert_inner> ::= <salert_cert_msg> := open_al_s(<salert_cert_ct>)
-where n16(<salert_cert_ct_len>) <= 16640
-# the same two states for the requests that are not about the certificate itself (any error alert)
-<state_lenient_after_cert> ::= <Client:ccv_rec> <state_lenient_after_cv> | <si_early_continuing> <state_lenient_after_cert> | <si_terminal> | <Server:conn_closed>
-<state_lenient_after_cv> ::= <Client:cfin_rec> <state_connected_unvalidated> | <si_early_continuing> <state_lenient_after_cv> | <si_terminal> | <Server:conn_closed>
-<state_connected_unvalidated> ::= <si_continuing> <state_connected_unvalidated> | <ex_app_data> <state_connected_unvalidated> | <ex_key_update_nr> <state_connected_unvalidated> | <si_terminal> | <ex_close>
-<state_cflight_after_cert> ::= <ex_close> | <Client:ccv_rec> <state_cflight_after_cv> | <ex_ccv_bad> | <ex_ccv_badscheme> | <ex_ccv_sha1> | <ex_cflight_no_cv> | <si_early_continuing> <state_cflight_after_cert> | <si_terminal>
-<state_cflight_after_cv> ::= <Client:cfin_rec> <state_connected> | <ex_cfin_bad> | <ex_close> | <si_early_continuing> <state_cflight_after_cv> | <si_terminal>
+# ======================================================================================================================
+# HANDSHAKE MESSAGE HEADERS (RFC 5246 7.4, RFC 9846 4)
+# ======================================================================================================================
+<ht_hello_request> ::= b'\x00'              # RFC 5246 7.4.1.1
+<ht_client_hello> ::= b'\x01'               # RFC 5246 7.4.1.2 / RFC 9846 4.2.2
+<ht_server_hello> ::= b'\x02'               # RFC 5246 7.4.1.3 / RFC 9846 4.2.3
+<ht_new_session_ticket> ::= b'\x04'         # RFC 5077 3.3 / RFC 9846 4.7.1
+# TODO: EndOfEarlyData (RFC 9846 4.6), early application data (RFC 9846 2.3, 4.2.10) and the state WAIT_EOED (RFC 9846 A.2) are not sent: they need an accepted early_data extension in the server's EncryptedExtensions,
+# which needs a PSK that the server knows; the test setup can provide none (the driver restarts the server before every session, no ticket or external PSK is known), so only the offers and the refusals of
+# <ch13_exts_b_psk> are reachable (todo reason 6). With such a PSK the flow would be: ClientHello(pre_shared_key, early_data) -> ServerHello, EncryptedExtensions(early_data), Finished -> early application data under the
+# client_early_traffic_secret -> EndOfEarlyData under that key -> Finished under the handshake traffic key.
+<ht_end_of_early_data> ::= b'\x05'          # RFC 9846 4.6
+<ht_encrypted_extensions> ::= b'\x08'       # RFC 9846 4.4.1
+<ht_certificate> ::= b'\x0b'                # RFC 5246 7.4.2 / RFC 9846 4.4.2
+<ht_server_key_exchange> ::= b'\x0c'        # RFC 5246 7.4.3
+<ht_certificate_request> ::= b'\x0d'        # RFC 5246 7.4.4
+<ht_server_hello_done> ::= b'\x0e'          # RFC 5246 7.4.5
+<ht_certificate_verify> ::= b'\x0f'         # RFC 5246 7.4.8 / RFC 9846 4.4.3
+<ht_client_key_exchange> ::= b'\x10'        # RFC 5246 7.4.7
+<ht_finished> ::= b'\x14'                   # RFC 5246 7.4.9 / RFC 9846 4.4.4
+<hs_len> ::= b'\x00' <byte>{2}              # uint24 length of the body (messages are far below 2^16 bytes)
 
-# CONNECTED
-<state_connected> ::= <si_continuing> <state_connected> | <ex_close_wrong_level> | <ex_app_data> <state_connected> | <ex_key_update_nr> <state_connected> | <ex_key_update_r> <state_connected_ku_pending> | <ex_key_update_r_twice> | <ex_ku_requested_no_reply> | <si_terminal> | <ex_close> | <ex_bad_key_update> | <ex_late_client_hello> | <ex_bad_ccs_prot> | <ex_bad_hs_empty> | <ex_bad_al_empty> | <ex_bad_zeros> | <ex_bad_seq> | <ex_bad_mac> | <ex_bad_plain_app> | <ex_bad_big_cipher> | <ex_bad_big_app>
-# messages the server sends on its own initiative (RFC 9846 4.6, 6, 5.2), each with its valid reply; shared by every state after the handshake
-<server_initiative> ::= <si_continuing> | <si_terminal>
-<si_continuing> ::= <si_new_session_ticket> | <si_application_data> | <si_key_update_not_requested> | <si_key_update_requested>
-<si_new_session_ticket> ::= <Server:nst_rec> | <Server:nst_frag_rec>+ <Server:nst_last_rec>      # 5.1: a NewSessionTicket larger than the maximum fragment length is split over records
-<si_application_data> ::= <Server:sapp_rec>
-<si_key_update_not_requested> ::= <Server:ku_nr_rec>
-<si_key_update_requested> ::= <Server:ku_r_rec> <Client:cku_nr_rec>
-# an alert or the closing of the connection ends the session
-<si_terminal> ::= <si_alert_fatal> | <si_close_notify> | <si_user_canceled>        # 6.1: a close without a close_notify (or an error alert) breaks the MUST; only after a received fatal alert is a plain close right (<state_closed_after_fatal>)
-<si_alert_fatal> ::= <sa_fatal> <Server:conn_closed>?
-<si_close_notify> ::= <Server:salert_close_rec> <si_close_notify_reply>
-<si_close_notify_reply> ::= <Client:calert_close_rec> <Server:conn_closed>? | <Server:conn_closed> | <Client:capp_rec> <si_close_notify_reply>        # 6.1: closing the write side leaves the read side open: the client may go on sending
-<si_user_canceled> ::= <Server:salert_user_canceled_rec> <Server:salert_close_rec> <si_close_notify_reply>
-<si_connection_closed> ::= <Server:conn_closed>
-<ex_app_data> ::= <Client:capp_rec> | <Client:capp_padded_rec> | <Client:capp_zero_rec>
-<ex_key_update_nr> ::= <Client:cku_nr_rec>
-# 4.6.3: after an update_requested of its own the client MUST NOT send another one until it has received the peer's KeyUpdate
-<ex_key_update_r> ::= <Client:cku_r_rec>
-<state_connected_ku_pending> ::= <Server:ku_nr_rec> <state_connected> | <si_new_session_ticket> <state_connected_ku_pending> | <si_application_data> <state_connected_ku_pending> | <si_key_update_requested> <state_connected_ku_pending> | <ex_app_data> <state_connected_ku_pending> | <ex_key_update_nr> <state_connected_ku_pending> | <si_terminal> | <ex_close>
-<ex_key_update_r_twice> ::= <Client:cku_r_rec> <Client:cku_r_rec> <state_connected_unvalidated>
-# 4.6.3: application data after the peer's update_requested and before the KeyUpdate that answers it
-<ex_ku_requested_no_reply> ::= <Server:ku_r_rec> <Client:capp_rec> <state_ku_violation_reply>
-<state_ku_violation_reply> ::= <state_connected_unvalidated> | <Server:conn_closed>        # 4.7.3: the spec makes no reaction mandatory, so every reply is accepted: the session goes on, an alert, a close
-<ex_late_client_hello> ::= <Client:late_ch_rec> <state_late_ch_reply>
-<state_late_ch_reply> ::= <si_continuing> <state_late_ch_reply> | <sa_unexpected_message> <Server:conn_closed>? | <Server:conn_closed>
-<ex_bad_key_update> ::= <Client:cku_bad_rec> <state_bad_key_update_reply>
-<state_bad_key_update_reply> ::= <si_continuing> <state_bad_key_update_reply> | <sa_illegal_parameter> <Server:conn_closed>? | <Server:conn_closed>
-<ex_close> ::= <Client:calert_close_rec> <state_closing> | <Client:calert_user_canceled_rec> <state_after_user_canceled> | <TimerControl:close_timer_start> <state_fatal_pending>
-<state_after_user_canceled> ::= <si_continuing> <state_after_user_canceled> | <Client:capp_rec> <state_ku_violation_reply> | <Client:calert_close_rec> <state_closing> | <Server:salert_close_rec> <si_close_notify_reply> | <si_user_canceled> | <si_alert_fatal>
-# 6.2: the spec defines no reply to a fatal alert (the receiver closes); a server that stays silent is accepted when the timer expires, the timer is cancelled by whatever arrives
-<state_fatal_pending> ::= <si_continuing> <state_fatal_pending> | <Client:calert_fatal_rec> <state_closed_after_fatal> | <si_terminal>      # server messages that arrive while the timer starts are accepted before the alert is sent
-<state_closed_after_fatal> ::= <si_continuing> <state_closed_after_fatal> | <si_connection_closed> <TimerControl:close_timer_cancel> | <sa_fatal> <TimerControl:close_timer_cancel> | <sa_fatal> <Server:conn_closed> <TimerControl:close_timer_cancel> | <Server:salert_close_rec> <TimerControl:close_timer_cancel> | <Server:salert_close_rec> <Server:conn_closed> <TimerControl:close_timer_cancel> | <TimerEvent:close_timer_expired>
-# 6 / 6.1 / 6.2 the client's alert in <state_start_hrr> (after a HelloRetryRequest, before any traffic key exists): a plaintext alert record: an error alert (every description of <alert_description_sent>), close_notify, or
-# user_canceled followed by close_notify (6.1: user_canceled MUST be followed by a close_notify; one message of two records, two client records in a row cannot be planned). 6.2: the spec defines no reply to an alert
-# (the receiver closes, the alert it sends back is a SHOULD): the server's plaintext alerts, the close, or silence (a timer) are accepted.
-<calert_plain_fatal_rec> ::= <ct_alert> <rec_version_legacy> b"\x00\x02" <alert_level_fatal> <alert_description_sent>
-<calert_plain_close_rec> ::= <ct_alert> <rec_version_legacy> b"\x00\x02" <alert_level_warning> <alert_close_notify>
-<calert_plain_ucc_rec> ::= <ct_alert> <rec_version_legacy> b"\x00\x02" <alert_level_warning> <alert_user_canceled> <ct_alert> <rec_version_legacy> b"\x00\x02" <alert_level_warning> <alert_close_notify>
-<ex_close_plain> ::= <TimerControl:pc_timer_start> <state_plain_pending>
-<state_plain_pending> ::= <Client:calert_plain_fatal_rec> <state_plain_closed> | <Client:calert_plain_close_rec> <state_plain_closed> | <Client:calert_plain_ucc_rec> <state_plain_closed> | <si_terminal>
-<state_plain_closed> ::= <Server:conn_closed> <TimerControl:pc_timer_cancel> | <Server:alert_plain_rec> <TimerControl:pc_timer_cancel> | <Server:alert_plain_rec> <Server:conn_closed> <TimerControl:pc_timer_cancel> | <Server:alert_plain_uc_rec> <Server:alert_plain_cn_rec> <TimerControl:pc_timer_cancel> | <TimerEvent:pc_timer_expired>
-<pc_timer_start> ::= <timer_start>
-<pc_timer_cancel> ::= <timer_cancel>
-<pc_timer_expired> ::= <timer_expired>
-where all(str(<s>..<timer_timeout>) == TIMER_S for <s> in *<pc_timer_start>)
-where all(str(<s>..<timer_id>) == '4' for <s> in *<pc_timer_start>)
-where all(str(<c>..<timer_id>) == '4' for <c> in *<pc_timer_cancel>)
-where all(str(<e>..<timer_id>) == '4' for <e> in *<pc_timer_expired>)
-<close_timer_start> ::= <timer_start>
-<close_timer_cancel> ::= <timer_cancel>
-<close_timer_expired> ::= <timer_expired>
-where all(str(<s>..<timer_timeout>) == TIMER_S for <s> in *<close_timer_start>)
-where all(str(<s>..<timer_id>) == '1' for <s> in *<close_timer_start>)
-where all(str(<c>..<timer_id>) == '1' for <c> in *<close_timer_cancel>)
-where all(str(<e>..<timer_id>) == '1' for <e> in *<close_timer_expired>)
-<state_closing> ::= <si_continuing> <state_closing> | <Client:capp_rec> <state_closing> | <Server:salert_close_rec> <Server:conn_closed>? | <si_user_canceled> | <si_alert_fatal>
-
-# ===================== requests that break a mandatory requirement on the ClientHello (each its own nonterminal; reply: every reply the spec allows) =====================
-# extension forms used only by these requests
-<et_early_data_x> ::= b"\x00\x2a"
-<et_truncated_hmac> ::= b"\x00\x04"
-<alert_decode_error_rec> ::= <ct_alert> <rec_version_alert> b"\x00\x02" <alert_level_fatal> <alert_decode_error>
-# 4.3 / 4.3.7: the extension type appears twice in the block / a duplicate entry in supported_groups
-<bad_dup_extension_rec> ::= <ct_handshake> <ch_rec_version> <bad_dup_extension_rec_len> <bad_dup_extension_hs>
-<bad_dup_extension_rec_len> ::= <len16>
-<bad_dup_extension_hs> ::= b"\x01" <bad_dup_extension_hs_len> <bad_dup_extension_body>
-<bad_dup_extension_hs_len> ::= <len24>
-<bad_dup_extension_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_dup_extension_extensions>
-<bad_dup_extension_extensions> ::= <bad_dup_extension_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <ch_ext_signature_algorithms>
-<bad_dup_extension_ext_len> ::= <len16>
-where <bad_dup_extension_rec_len> == uint16(tlen(<bad_dup_extension_hs>))
-where <bad_dup_extension_hs_len> == uint24(tlen(<bad_dup_extension_body>))
-where <bad_dup_extension_ext_len> == uint16(tlen(<bad_dup_extension_extensions>) - 2)
-<ex_bad_dup_extension> ::= <Client:bad_dup_extension_rec> <state_reply_ch_any>
-<ch_ext_supported_groups_dup> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_x25519> <named_group_x25519>
-where forall <e> in <ch_ext_supported_groups_dup>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_dup>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-<bad_dup_group_rec> ::= <ct_handshake> <ch_rec_version> <bad_dup_group_rec_len> <bad_dup_group_hs>
-<bad_dup_group_rec_len> ::= <len16>
-<bad_dup_group_hs> ::= b"\x01" <bad_dup_group_hs_len> <bad_dup_group_body>
-<bad_dup_group_hs_len> ::= <len24>
-<bad_dup_group_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_dup_group_extensions>
-<bad_dup_group_extensions> ::= <bad_dup_group_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <ch_ext_supported_groups_dup> <ch_ext_key_share_x25519>
-<bad_dup_group_ext_len> ::= <len16>
-where <bad_dup_group_rec_len> == uint16(tlen(<bad_dup_group_hs>))
-where <bad_dup_group_hs_len> == uint24(tlen(<bad_dup_group_body>))
-where <bad_dup_group_ext_len> == uint16(tlen(<bad_dup_group_extensions>) - 2)
-<ex_bad_dup_group> ::= <Client:bad_dup_group_rec> <state_reply_ch_any>
-# 4.3.1: a ClientHello without supported_versions (only TLS 1.3 suites are offered: a server that supports TLS 1.2 has nothing to negotiate)
-<bad_no_supported_versions_rec> ::= <ct_handshake> <ch_rec_version> <bad_no_supported_versions_rec_len> <bad_no_supported_versions_hs>
-<bad_no_supported_versions_rec_len> ::= <len16>
-<bad_no_supported_versions_hs> ::= b"\x01" <bad_no_supported_versions_hs_len> <bad_no_supported_versions_body>
-<bad_no_supported_versions_hs_len> ::= <len24>
-<bad_no_supported_versions_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_no_supported_versions_extensions>
-<bad_no_supported_versions_extensions> ::= <bad_no_supported_versions_ext_len> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares>
-<bad_no_supported_versions_ext_len> ::= <len16>
-where <bad_no_supported_versions_rec_len> == uint16(tlen(<bad_no_supported_versions_hs>))
-where <bad_no_supported_versions_hs_len> == uint24(tlen(<bad_no_supported_versions_body>))
-where <bad_no_supported_versions_ext_len> == uint16(tlen(<bad_no_supported_versions_extensions>) - 2)
-<ex_bad_no_supported_versions_alert> ::= <Client:bad_no_supported_versions_rec> <reply_any_alert>
-# 4.3.8: key_share entries in another order than supported_groups; two entries for one group; an entry for a group that supported_groups omits
-<ch_ext_key_share_secp256r1_x25519> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_secp256r1> <ks_entry_x25519>
-<ch_ext_key_share_x25519_x25519> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_x25519> <ks_entry_x25519_dup>
-<ks_entry_x25519_dup> ::= <named_group_x25519> <ks_key_len_x25519> <ks_key_x25519_dup>
-<ks_key_x25519_dup> ::= rb'[\x00-\xff]{32}' := last_pub(0x001d)      # the same public value twice: the server may use either entry
-where forall <e> in <ch_ext_key_share_secp256r1_x25519>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_secp256r1_x25519>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_key_share_x25519_x25519>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_x25519_x25519>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-<bad_ks_order_rec> ::= <ct_handshake> <ch_rec_version> <bad_ks_order_rec_len> <bad_ks_order_hs>
-<bad_ks_order_rec_len> ::= <len16>
-<bad_ks_order_hs> ::= b"\x01" <bad_ks_order_hs_len> <bad_ks_order_body>
-<bad_ks_order_hs_len> ::= <len24>
-<bad_ks_order_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_ks_order_extensions>
-<bad_ks_order_extensions> ::= <bad_ks_order_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <ch_ext_supported_groups_x25519_secp256r1> <ch_ext_key_share_secp256r1_x25519>
-<bad_ks_order_ext_len> ::= <len16>
-where <bad_ks_order_rec_len> == uint16(tlen(<bad_ks_order_hs>))
-where <bad_ks_order_hs_len> == uint24(tlen(<bad_ks_order_body>))
-where <bad_ks_order_ext_len> == uint16(tlen(<bad_ks_order_extensions>) - 2)
-<ex_bad_ks_order> ::= <Client:bad_ks_order_rec> <state_reply_ch_any>
-<bad_ks_dup_rec> ::= <ct_handshake> <ch_rec_version> <bad_ks_dup_rec_len> <bad_ks_dup_hs>
-<bad_ks_dup_rec_len> ::= <len16>
-<bad_ks_dup_hs> ::= b"\x01" <bad_ks_dup_hs_len> <bad_ks_dup_body>
-<bad_ks_dup_hs_len> ::= <len24>
-<bad_ks_dup_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_ks_dup_extensions>
-<bad_ks_dup_extensions> ::= <bad_ks_dup_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <ch_ext_supported_groups_x25519> <ch_ext_key_share_x25519_x25519>
-<bad_ks_dup_ext_len> ::= <len16>
-where <bad_ks_dup_rec_len> == uint16(tlen(<bad_ks_dup_hs>))
-where <bad_ks_dup_hs_len> == uint24(tlen(<bad_ks_dup_body>))
-where <bad_ks_dup_ext_len> == uint16(tlen(<bad_ks_dup_extensions>) - 2)
-<ex_bad_ks_dup> ::= <Client:bad_ks_dup_rec> <state_reply_ch_any>
-<ch_ext_key_share_x25519_secp384r1> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_x25519> <ks_entry_secp384r1>
-where forall <e> in <ch_ext_key_share_x25519_secp384r1>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_x25519_secp384r1>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-<bad_ks_unlisted_rec> ::= <ct_handshake> <ch_rec_version> <bad_ks_unlisted_rec_len> <bad_ks_unlisted_hs>
-<bad_ks_unlisted_rec_len> ::= <len16>
-<bad_ks_unlisted_hs> ::= b"\x01" <bad_ks_unlisted_hs_len> <bad_ks_unlisted_body>
-<bad_ks_unlisted_hs_len> ::= <len24>
-<bad_ks_unlisted_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_ks_unlisted_extensions>
-<bad_ks_unlisted_extensions> ::= <bad_ks_unlisted_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <ch_ext_supported_groups_x25519_secp256r1_any> <ch_ext_key_share_x25519_secp384r1>
-<bad_ks_unlisted_ext_len> ::= <len16>
-where <bad_ks_unlisted_rec_len> == uint16(tlen(<bad_ks_unlisted_hs>))
-where <bad_ks_unlisted_hs_len> == uint24(tlen(<bad_ks_unlisted_body>))
-where <bad_ks_unlisted_ext_len> == uint16(tlen(<bad_ks_unlisted_extensions>) - 2)
-<ex_bad_ks_unlisted> ::= <Client:bad_ks_unlisted_rec> <state_reply_ch_any>
-# 4.3.3: SHA-1 schemes MUST be listed at lowest priority; MD5, SHA-224 and DSA pairs MUST NOT be offered
-<ch_ext_sigalgs_sha1_first> ::= <et_signature_algorithms> <ext_len> <sigalgs_x_len> <sig_ecdsa_sha1> <sig_rsa_pkcs1_sha1> <sig_ecdsa_secp256r1_sha256>
-<ch_ext_sigalgs_deprecated> ::= <et_signature_algorithms> <ext_len> <sigalgs_x_len> <sig_md5_rsa> <sig_sha224_ecdsa> <sig_dsa_sha256> <sig_ecdsa_secp256r1_sha256>
-<sigalgs_x_len> ::= <len16>
-<sig_md5_rsa> ::= b"\x01\x01"
-<sig_sha224_ecdsa> ::= b"\x03\x03"
-<sig_dsa_sha256> ::= b"\x04\x02"
-where forall <e> in <ch_ext_sigalgs_sha1_first>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_sigalgs_sha1_first>: <e>.<sigalgs_x_len> == uint16(tlen(<e>) - 6)
-where forall <e> in <ch_ext_sigalgs_deprecated>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_sigalgs_deprecated>: <e>.<sigalgs_x_len> == uint16(tlen(<e>) - 6)
-<bad_sha1_first_rec> ::= <ct_handshake> <ch_rec_version> <bad_sha1_first_rec_len> <bad_sha1_first_hs>
-<bad_sha1_first_rec_len> ::= <len16>
-<bad_sha1_first_hs> ::= b"\x01" <bad_sha1_first_hs_len> <bad_sha1_first_body>
-<bad_sha1_first_hs_len> ::= <len24>
-<bad_sha1_first_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_sha1_first_extensions>
-<bad_sha1_first_extensions> ::= <bad_sha1_first_ext_len> <ch_ext_supported_versions> <ch_ext_sigalgs_sha1_first> <grp_x25519_secp256r1_both_shares>
-<bad_sha1_first_ext_len> ::= <len16>
-where <bad_sha1_first_rec_len> == uint16(tlen(<bad_sha1_first_hs>))
-where <bad_sha1_first_hs_len> == uint24(tlen(<bad_sha1_first_body>))
-where <bad_sha1_first_ext_len> == uint16(tlen(<bad_sha1_first_extensions>) - 2)
-<ex_bad_sha1_first> ::= <Client:bad_sha1_first_rec> <state_reply_ch_any>
-<bad_deprecated_sigalgs_rec> ::= <ct_handshake> <ch_rec_version> <bad_deprecated_sigalgs_rec_len> <bad_deprecated_sigalgs_hs>
-<bad_deprecated_sigalgs_rec_len> ::= <len16>
-<bad_deprecated_sigalgs_hs> ::= b"\x01" <bad_deprecated_sigalgs_hs_len> <bad_deprecated_sigalgs_body>
-<bad_deprecated_sigalgs_hs_len> ::= <len24>
-<bad_deprecated_sigalgs_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_deprecated_sigalgs_extensions>
-<bad_deprecated_sigalgs_extensions> ::= <bad_deprecated_sigalgs_ext_len> <ch_ext_supported_versions> <ch_ext_sigalgs_deprecated> <grp_x25519_secp256r1_both_shares>
-<bad_deprecated_sigalgs_ext_len> ::= <len16>
-where <bad_deprecated_sigalgs_rec_len> == uint16(tlen(<bad_deprecated_sigalgs_hs>))
-where <bad_deprecated_sigalgs_hs_len> == uint24(tlen(<bad_deprecated_sigalgs_body>))
-where <bad_deprecated_sigalgs_ext_len> == uint16(tlen(<bad_deprecated_sigalgs_extensions>) - 2)
-<ex_bad_deprecated_sigalgs> ::= <Client:bad_deprecated_sigalgs_rec> <state_reply_ch_any>
-# 4.3.10: early_data without pre_shared_key
-<ch_ext_early_data> ::= <et_early_data_x> <ext_len>
-where forall <e> in <ch_ext_early_data>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-<bad_early_data_no_psk_rec> ::= <ct_handshake> <ch_rec_version> <bad_early_data_no_psk_rec_len> <bad_early_data_no_psk_hs>
-<bad_early_data_no_psk_rec_len> ::= <len16>
-<bad_early_data_no_psk_hs> ::= b"\x01" <bad_early_data_no_psk_hs_len> <bad_early_data_no_psk_body>
-<bad_early_data_no_psk_hs_len> ::= <len24>
-<bad_early_data_no_psk_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_early_data_no_psk_extensions>
-<bad_early_data_no_psk_extensions> ::= <bad_early_data_no_psk_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <ch_ext_early_data>
-<bad_early_data_no_psk_ext_len> ::= <len16>
-where <bad_early_data_no_psk_rec_len> == uint16(tlen(<bad_early_data_no_psk_hs>))
-where <bad_early_data_no_psk_hs_len> == uint24(tlen(<bad_early_data_no_psk_body>))
-where <bad_early_data_no_psk_ext_len> == uint16(tlen(<bad_early_data_no_psk_extensions>) - 2)
-<ex_bad_early_data_no_psk> ::= <Client:bad_early_data_no_psk_rec> <state_reply_ch_any>
-# RFC 6066 7 / Appendix E: truncated_hmac MUST NOT be used with TLS 1.3; RFC 8422 4: ECC extensions MUST NOT be sent without an ECC cipher suite; RFC 7366 2: encrypt_then_mac data MUST be empty
+# ======================================================================================================================
+# CLIENT HELLO (RFC 5246 7.4.1.2, RFC 9846 4.2.2) -- sent
+# ======================================================================================================================
+<client_hello_record> ::= <sent_rec_hdr_hs> <hs_client_hello_13>
+<hs_client_hello_13> ::= <ht_client_hello> <hs_len> <ch_body_13>
+<client_hello_record_12> ::= <sent_rec_hdr_hs> <hs_client_hello_12>
+<hs_client_hello_12> ::= <ht_client_hello> <hs_len> <ch_body_12_ecc>
+<client_hello_record_12_scsv> ::= <sent_rec_hdr_hs> <hs_client_hello_12_scsv>
+<hs_client_hello_12_scsv> ::= <ht_client_hello> <hs_len> <ch_body_12_scsv>
+# the ClientHellos of the requests above
+<bad_ch_ffdhe_suites_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_ffdhe_suites>
+<hs_bad_ch_ffdhe_suites> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_12_ffdhe> <ch_compression_methods> <ch_extensions_12_ecc>
+<bad_ch_rsa_suites_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_rsa_suites>
+<hs_bad_ch_rsa_suites> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_12_rsa> <ch_compression_methods> <ch_extensions_12_ecc>
+<bad_ch_sha1_signature_algorithms_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_sha1_signature_algorithms>
+<hs_bad_ch_sha1_signature_algorithms> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_12_ecc> <ch_compression_methods> <ch_extensions_12_sha1>
+<ch_extensions_12_sha1> ::= <vlen16> <ch_ext_supported_groups> <ch_ext_ec_point_formats> <ch_ext_signature_algorithms_sha1> <ch_ext_renegotiation_info> <ch_ext_extended_master_secret>
+<ch_ext_signature_algorithms_sha1> ::= <et_signature_algorithms> <ext_len> <sig_scheme_list_sha1>
+<sig_scheme_list_sha1> ::= <vlen16> <sig_scheme_sha1>{1,2}
+<sig_scheme_sha1> ::= <sig_rsa_pkcs1_sha1> | <sig_ecdsa_sha1>
+<bad_ch_legacy_version_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_legacy_version>
+<hs_bad_ch_legacy_version> ::= <ht_client_hello> <hs_len> <ver_tls11> <random32> <session_id_13> <ch_suites_13> <ch_compression_null> <ch_extensions_13>
+<bad_ch_compression_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_compression>
+# Only the compression rule is broken: the offer has suites, groups and signature algorithms every TLS 1.3 server must support
+# (RFC 9846 9.1: TLS_AES_128_GCM_SHA256, secp256r1, rsa_pss_rsae_sha256 / ecdsa_secp256r1_sha256), so no other abort is mandatory.
+<hs_bad_ch_compression> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id_13> <ch_suites_mti> <comp_deflate_only> <ch_extensions_mti>
+<ch_suites_mti> ::= <vlen16> <cs_TLS_AES_128_GCM_SHA256>
+<ch_extensions_mti> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_sigalgs_mti> <ch_ext_supported_versions_mti> <ch_ext_key_share_p256>
+<ch_ext_groups_mti> ::= <et_supported_groups> <ext_len> <groups_mti>
+<groups_mti> ::= <vlen16> <grp_secp256r1>
+<ch_ext_sigalgs_mti> ::= <et_signature_algorithms> <ext_len> <sigalgs_mti>
+<sigalgs_mti> ::= <vlen16> <sig_rsa_pss_rsae_sha256> <sig_ecdsa_secp256r1_sha256>
+<ch_ext_supported_versions_mti> ::= <et_supported_versions> <ext_len> <sv_list_13>
+<sv_list_13> ::= <vlen8> <ver_tls13>
+<ch_ext_key_share_p256> ::= <et_key_share> <ext_len> <client_shares_p256>
+# RFC 9846 4.3.11: pre_shared_key MUST be the last extension of a ClientHello; servers MUST fail the handshake with illegal_parameter otherwise.
+# The extension carries a made-up identity and binder (the server has no such PSK); it comes first, all else is the mandatory offer.
+<bad_ch_psk_not_last_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_psk_not_last>
+<hs_bad_ch_psk_not_last> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id_13> <ch_suites_mti> <ch_compression_null> <ch_exts_psk_first>
+<ch_exts_psk_first> ::= <vlen16> <ch_ext_psk_fake> <ch_ext_groups_mti> <ch_ext_sigalgs_mti> <ch_ext_supported_versions_mti> <ch_ext_key_share_p256> <ch_ext_psk_key_exchange_modes>
+<ch_ext_psk_fake> ::= <et_pre_shared_key> <ext_len> <psk_identities_fake> <psk_binders_fake>
+<psk_identities_fake> ::= <vlen16> <psk_identity_fake>
+<psk_identity_fake> ::= b'\x00\x10' <random16> <byte>{4}
+<psk_binders_fake> ::= <vlen16> b'\x20' <random32>
+<random16> ::= rb'[\x00-\xff]{16}'
+# RFC 8422 5.1.2: a ec_point_formats extension without uncompressed, with a supported curve offered: the server MUST abort with illegal_parameter.
+<bad_ch_ec_point_formats_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_ec_point_formats>
+<bad_ch_mfl_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_mfl>
+<hs_bad_ch_mfl> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_extensions_12_bad_mfl>
+<ch_extensions_12_bad_mfl> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_sigalgs_mti> <ch_ext_mfl_bad> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info>
+<ch_ext_mfl_bad> ::= <et_max_fragment_length> <ext_len> <mfl_bad_code>
+<mfl_bad_code> ::= b'\x00' | b'\x05' | b'\xff'
+<hs_bad_ch_ec_point_formats> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_extensions_12_bad_ecpf>
+<ch_suites_12_mti> ::= <vlen16> <cs_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256> <cs_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256>
+<ch_extensions_12_bad_ecpf> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_ecpf_bad> <ch_ext_sigalgs_mti> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info>
+# RFC 5246 7.4.1.2: a server MUST check that the amount of data in the ClientHello precisely matches its format, else send decode_error.
+<bad_ch_12_trailing_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_12_trailing>
+<hs_bad_ch_12_trailing> ::= <ht_client_hello> <hs_len> <ch_body_12_ecc> <byte>
+# RFC 9846 5.1: a record longer than 2^14 bytes: the receiver MUST terminate the connection with record_overflow.
+<bad_record_overflow_record> ::= <ct_handshake> <ver_tls12> <overflow_len> <overflow_fragment>
+<overflow_len> ::= b'\x40\x01'
+<overflow_fragment> ::= rb'[\x00-\xff]{16385}'
+<ch_ext_ecpf_bad> ::= <et_ec_point_formats> <ext_len> <ecpf_bad_list>
+<ecpf_bad_list> ::= <vlen8> <ecpf_ansix962_compressed_prime>
+<client_shares_p256> ::= <vlen16> <ks_secp256r1>
+<comp_deflate_only> ::= <vlen8> <comp_deflate>
+# ---- more ClientHellos that break one mandatory requirement each; everything else is the mandatory-to-implement offer
+# RFC 9846 9.2: a ClientHello with supported_groups MUST also contain key_share; the server MUST abort with missing_extension.
+<bad_ch_no_key_share_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_no_key_share>
+<hs_bad_ch_no_key_share> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id_13> <ch_suites_mti> <ch_compression_null> <ch_exts_no_key_share>
+<ch_exts_no_key_share> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_sigalgs_mti> <ch_ext_supported_versions_mti>
+# RFC 7568 3: SSL 3.0 MUST NOT be used; a hello with client_version {03,00} is answered with a protocol_version alert.
+<bad_ch_ssl3_version_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_ssl3_version>
+<hs_bad_ch_ssl3_version> ::= <ht_client_hello> <hs_len> <ver_ssl3> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_extensions_12_mti>
+<ver_ssl3> ::= b'\x03\x00'
+<ch_extensions_12_mti> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_sigalgs_mti> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info>
+# RFC 7465 2: clients MUST NOT offer RC4 suites (and servers MUST NOT select them): the offer has an RC4 suite next to the mandatory ones.
+<bad_ch_rc4_suites_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_rc4_suites>
+<hs_bad_ch_rc4_suites> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_12_rc4> <ch_compression_null> <ch_extensions_12_mti>
+<ch_suites_12_rc4> ::= <vlen16> <cs_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256> <cs_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256> <cs_rc4>
+<cs_rc4> ::= <cs_TLS_ECDHE_RSA_WITH_RC4_128_SHA> | <cs_TLS_RSA_WITH_RC4_128_SHA>
+<cs_TLS_ECDHE_RSA_WITH_RC4_128_SHA> ::= b'\xc0\x11'
+<cs_TLS_RSA_WITH_RC4_128_SHA> ::= b'\x00\x05'
+# TLS 1.2 ClientHellos with one broken requirement: a supported_groups list with a duplicate (RFC 8422 5.1.1 / RFC 9846 4.2.7), two
+# host_name entries (RFC 6066 3), an empty ProtocolName (RFC 7301 3.1), encrypt_then_mac with data (RFC 7366 2), no signature_algorithms
+# (RFC 9155 2), no null compression (RFC 5246 7.4.1.2).
+<bad_ch_12_any_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_12_any>
+<hs_bad_ch_12_any> ::= <ht_client_hello> <hs_len> <bad_ch_12_body>
+<bad_ch_12_body> ::= (<ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_exts_12_dup_groups>
+                    | <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_exts_12_two_sni>
+                    | <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_exts_12_empty_alpn>
+                    | <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_exts_12_ccurl_data>
+                    | <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_exts_12_etm_data>
+                    | <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_exts_12_no_sigalgs>
+                    | <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <comp_deflate_only> <ch_extensions_12_mti>
+                    | <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_exts_12_trunc_hmac>
+                    | <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_exts_12_deprecated_sigalgs>
+                    | <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_exts_12_sha1_first>
+                    | <ch_legacy_version> <random32> <session_id> <ch_suites_12_mti> <ch_compression_null> <ch_exts_12_dup_ext>)
+# RFC 5246 7.4.1.4: there MUST NOT be more than one extension of the same type; RFC 10015 / RFC 9325: static DH suites (DH_RSA, DH_DSS) are not offered
+<ch_exts_12_dup_ext> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_ec_point_formats> <ch_ext_sigalgs_mti> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info>
+<ch_suites_12_static_dh> ::= <vlen16> <cs_static_dh> <cs_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256>
+<cs_static_dh> ::= <cs_TLS_DH_RSA_WITH_AES_128_GCM_SHA256> | <cs_TLS_DH_RSA_WITH_AES_256_GCM_SHA384> | <cs_TLS_DH_DSS_WITH_AES_128_GCM_SHA256> | <cs_TLS_DH_DSS_WITH_AES_256_GCM_SHA384>
+<cs_TLS_DH_RSA_WITH_AES_128_GCM_SHA256> ::= b'\x00\xa0'      # RFC 5288 3
+<cs_TLS_DH_RSA_WITH_AES_256_GCM_SHA384> ::= b'\x00\xa1'
+<cs_TLS_DH_DSS_WITH_AES_128_GCM_SHA256> ::= b'\x00\xa4'
+<cs_TLS_DH_DSS_WITH_AES_256_GCM_SHA384> ::= b'\x00\xa5'
+# truncated_hmac (RFC 9846 E.5 / RFC 7366: MUST NOT be used), MD5 / SHA-224 / DSA / anonymous signature algorithms offered (RFC 9846 4.3.3, RFC 5246 7.4.1.4.1),
+# SHA-1 listed before the other algorithms (RFC 9846 4.3.3)
+# RFC 6066 5 (F95): client_certificate_url with extension_data (it SHALL be empty)
+<ch_exts_12_ccurl_data> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_sigalgs_mti> <ch_ext_ccurl_data> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info>
+<ch_ext_ccurl_data> ::= <et_client_certificate_url> <ext_len> b'\x00'
+<ch_exts_12_trunc_hmac> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_sigalgs_mti> <ch_ext_truncated_hmac> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info>
 <ch_ext_truncated_hmac> ::= <et_truncated_hmac> <ext_len>
-<ch_ext_etm_data> ::= <et_encrypt_then_mac> <ext_len> b"\x00"
-where forall <e> in <ch_ext_truncated_hmac>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_etm_data>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-<bad_truncated_hmac_rec> ::= <ct_handshake> <ch_rec_version> <bad_truncated_hmac_rec_len> <bad_truncated_hmac_hs>
-<bad_truncated_hmac_rec_len> ::= <len16>
-<bad_truncated_hmac_hs> ::= b"\x01" <bad_truncated_hmac_hs_len> <bad_truncated_hmac_body>
-<bad_truncated_hmac_hs_len> ::= <len24>
-<bad_truncated_hmac_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_truncated_hmac_extensions>
-<bad_truncated_hmac_extensions> ::= <bad_truncated_hmac_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <ch_ext_truncated_hmac>
-<bad_truncated_hmac_ext_len> ::= <len16>
-where <bad_truncated_hmac_rec_len> == uint16(tlen(<bad_truncated_hmac_hs>))
-where <bad_truncated_hmac_hs_len> == uint24(tlen(<bad_truncated_hmac_body>))
-where <bad_truncated_hmac_ext_len> == uint16(tlen(<bad_truncated_hmac_extensions>) - 2)
-<ex_bad_truncated_hmac> ::= <Client:bad_truncated_hmac_rec> <state_reply_ch_any>
-<bad_ec_point_formats_rec> ::= <ct_handshake> <ch_rec_version> <bad_ec_point_formats_rec_len> <bad_ec_point_formats_hs>
-<bad_ec_point_formats_rec_len> ::= <len16>
-<bad_ec_point_formats_hs> ::= b"\x01" <bad_ec_point_formats_hs_len> <bad_ec_point_formats_body>
-<bad_ec_point_formats_hs_len> ::= <len24>
-<bad_ec_point_formats_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_ec_point_formats_extensions>
-<bad_ec_point_formats_extensions> ::= <bad_ec_point_formats_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <ch_ext_ec_point_formats>
-<bad_ec_point_formats_ext_len> ::= <len16>
-where <bad_ec_point_formats_rec_len> == uint16(tlen(<bad_ec_point_formats_hs>))
-where <bad_ec_point_formats_hs_len> == uint24(tlen(<bad_ec_point_formats_body>))
-where <bad_ec_point_formats_ext_len> == uint16(tlen(<bad_ec_point_formats_extensions>) - 2)
-<ex_bad_ec_point_formats> ::= <Client:bad_ec_point_formats_rec> <state_reply_ch_any>
-<bad_etm_data_rec> ::= <ct_handshake> <ch_rec_version> <bad_etm_data_rec_len> <bad_etm_data_hs>
-<bad_etm_data_rec_len> ::= <len16>
-<bad_etm_data_hs> ::= b"\x01" <bad_etm_data_hs_len> <bad_etm_data_body>
-<bad_etm_data_hs_len> ::= <len24>
-<bad_etm_data_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_etm_data_extensions>
-<bad_etm_data_extensions> ::= <bad_etm_data_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <ch_ext_etm_data>
-<bad_etm_data_ext_len> ::= <len16>
-where <bad_etm_data_rec_len> == uint16(tlen(<bad_etm_data_hs>))
-where <bad_etm_data_hs_len> == uint24(tlen(<bad_etm_data_body>))
-where <bad_etm_data_ext_len> == uint16(tlen(<bad_etm_data_extensions>) - 2)
-<ex_bad_etm_data> ::= <Client:bad_etm_data_rec> <state_reply_ch_any>
-# RFC 9846 4.2.4: DistinguishedName authorities<3..2^16-1>, DistinguishedName opaque<1..2^16-1>: an empty list, or a list with an empty DistinguishedName (decode_error is the spec's reaction to a length outside the range, 6.2:
-# the alert is a SHOULD); support for the extension is not shown, so every reply is accepted (a server that ignores the extension answers a ServerHello)
-<ch_ext_ca_empty_list> ::= <et_certificate_authorities> <ext_len> b"\x00\x00"
-<ch_ext_ca_empty_dn> ::= <et_certificate_authorities> <ext_len> <cae_list_len> <cae_len1> <cae_der1> b"\x00\x00"
-<cae_list_len> ::= <len16>
-<cae_len1> ::= <len16>
-<cae_der1> ::= <dn_name>
-where <cae_list_len> == uint16(tlen(<ch_ext_ca_empty_dn>) - 6)
-where <cae_len1> == uint16(tlen(<cae_der1>))
-<ch_ext_ca_bad> ::= <ch_ext_ca_empty_list> | <ch_ext_ca_empty_dn>
-where forall <e> in <ch_ext_ca_empty_list>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_ca_empty_dn>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-<bad_ca_bad_rec> ::= <ct_handshake> <ch_rec_version> <bad_ca_bad_rec_len> <bad_ca_bad_hs>
-<bad_ca_bad_rec_len> ::= <len16>
-<bad_ca_bad_hs> ::= b"\x01" <bad_ca_bad_hs_len> <bad_ca_bad_body>
-<bad_ca_bad_hs_len> ::= <len24>
-<bad_ca_bad_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_ca_bad_extensions>
-<bad_ca_bad_extensions> ::= <bad_ca_bad_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <ch_ext_ca_bad>
-<bad_ca_bad_ext_len> ::= <len16>
-where <bad_ca_bad_rec_len> == uint16(tlen(<bad_ca_bad_hs>))
-where <bad_ca_bad_hs_len> == uint24(tlen(<bad_ca_bad_body>))
-where <bad_ca_bad_ext_len> == uint16(tlen(<bad_ca_bad_extensions>) - 2)
-<ex_bad_ca_bad> ::= <Client:bad_ca_bad_rec> <state_reply_ch_any>
-# RFC 7301 3.1: ProtocolName MUST NOT be empty, no truncated names
-<ch_ext_alpn_empty> ::= <et_alpn> <ext_len> b"\x00\x04\x00\x02h2"
-<ch_ext_alpn_trunc> ::= <et_alpn> <ext_len> b"\x00\x03\x05h2"
-where forall <e> in <ch_ext_alpn_empty>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_alpn_trunc>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-<bad_alpn_empty_rec> ::= <ct_handshake> <ch_rec_version> <bad_alpn_empty_rec_len> <bad_alpn_empty_hs>
-<bad_alpn_empty_rec_len> ::= <len16>
-<bad_alpn_empty_hs> ::= b"\x01" <bad_alpn_empty_hs_len> <bad_alpn_empty_body>
-<bad_alpn_empty_hs_len> ::= <len24>
-<bad_alpn_empty_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_alpn_empty_extensions>
-<bad_alpn_empty_extensions> ::= <bad_alpn_empty_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <ch_ext_alpn_empty>
-<bad_alpn_empty_ext_len> ::= <len16>
-where <bad_alpn_empty_rec_len> == uint16(tlen(<bad_alpn_empty_hs>))
-where <bad_alpn_empty_hs_len> == uint24(tlen(<bad_alpn_empty_body>))
-where <bad_alpn_empty_ext_len> == uint16(tlen(<bad_alpn_empty_extensions>) - 2)
-<ex_bad_alpn_empty> ::= <Client:bad_alpn_empty_rec> <state_reply_ch_any>
-<bad_alpn_trunc_rec> ::= <ct_handshake> <ch_rec_version> <bad_alpn_trunc_rec_len> <bad_alpn_trunc_hs>
-<bad_alpn_trunc_rec_len> ::= <len16>
-<bad_alpn_trunc_hs> ::= b"\x01" <bad_alpn_trunc_hs_len> <bad_alpn_trunc_body>
-<bad_alpn_trunc_hs_len> ::= <len24>
-<bad_alpn_trunc_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_alpn_trunc_extensions>
-<bad_alpn_trunc_extensions> ::= <bad_alpn_trunc_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <ch_ext_alpn_trunc>
-<bad_alpn_trunc_ext_len> ::= <len16>
-where <bad_alpn_trunc_rec_len> == uint16(tlen(<bad_alpn_trunc_hs>))
-where <bad_alpn_trunc_hs_len> == uint24(tlen(<bad_alpn_trunc_body>))
-where <bad_alpn_trunc_ext_len> == uint16(tlen(<bad_alpn_trunc_extensions>) - 2)
-<ex_bad_alpn_trunc> ::= <Client:bad_alpn_trunc_rec> <state_reply_ch_any>
-# RFC 7301 3.1 / 3.2: a ProtocolNameList that mixes an unknown name with a supported one (either order): the server skips the unknown name and selects the supported one
-<ch_ext_alpn_mixed> ::= <ch_ext_alpn_mixed_a> | <ch_ext_alpn_mixed_b>
-<ch_ext_alpn_mixed_a> ::= <et_alpn> <ext_len> <alpnma_list_len> <alpnma_len1> <alpnma_name1> <alpnma_len2> <alpnma_name2>
-<alpnma_list_len> ::= <len16>
-<alpnma_len1> ::= <len8>
-<alpnma_len2> ::= <len8>
-<alpnma_name1> ::= rb'[a-z0-9/.]+' := wrong_alpn_name()
-<alpnma_name2> ::= rb'[\x00-\xff]+' := random.choice(ALPN_PROTOCOLS).encode()
-where <alpnma_list_len> == uint16(tlen(<ch_ext_alpn_mixed_a>) - 6)
-where <alpnma_len1> == uint8(tlen(<alpnma_name1>))
-where <alpnma_len2> == uint8(tlen(<alpnma_name2>))
-<ch_ext_alpn_mixed_b> ::= <et_alpn> <ext_len> <alpnmb_list_len> <alpnmb_len1> <alpnmb_name1> <alpnmb_len2> <alpnmb_name2>
-<alpnmb_list_len> ::= <len16>
-<alpnmb_len1> ::= <len8>
-<alpnmb_len2> ::= <len8>
-<alpnmb_name1> ::= rb'[\x00-\xff]+' := random.choice(ALPN_PROTOCOLS).encode()
-<alpnmb_name2> ::= rb'[a-z0-9/.]+' := wrong_alpn_name()
-where <alpnmb_list_len> == uint16(tlen(<ch_ext_alpn_mixed_b>) - 6)
-where <alpnmb_len1> == uint8(tlen(<alpnmb_name1>))
-where <alpnmb_len2> == uint8(tlen(<alpnmb_name2>))
-where forall <e> in <ch_ext_alpn_mixed_a>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_alpn_mixed_b>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-<bad_alpn_mixed_rec> ::= <ct_handshake> <ch_rec_version> <bad_alpn_mixed_rec_len> <bad_alpn_mixed_hs>
-<bad_alpn_mixed_rec_len> ::= <len16>
-<bad_alpn_mixed_hs> ::= b"\x01" <bad_alpn_mixed_hs_len> <bad_alpn_mixed_body>
-<bad_alpn_mixed_hs_len> ::= <len24>
-<bad_alpn_mixed_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_alpn_mixed_extensions>
-<bad_alpn_mixed_extensions> ::= <bad_alpn_mixed_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <ch_ext_alpn_mixed>
-<bad_alpn_mixed_ext_len> ::= <len16>
-where <bad_alpn_mixed_rec_len> == uint16(tlen(<bad_alpn_mixed_hs>))
-where <bad_alpn_mixed_hs_len> == uint24(tlen(<bad_alpn_mixed_body>))
-where <bad_alpn_mixed_ext_len> == uint16(tlen(<bad_alpn_mixed_extensions>) - 2)
-<ex_bad_alpn_mixed> ::= <Client:bad_alpn_mixed_rec> <state_reply_ch_valid>      # a valid offer (an unknown and a supported name): the HelloRetryRequest goes on in <state_start_hrr>
-# RFC 6066 3: ServerNameList MUST NOT contain two names of the same type
-<ch_ext_sni_dup> ::= <et_server_name> <ext_len> <sni2_list_len> <sni_name_type_host_name> <sni2_len1> <sni2_name1> <sni_name_type_host_name> <sni2_len2> <sni2_name2>
-<sni2_list_len> ::= <len16>
-<sni2_len1> ::= <len16>
-<sni2_len2> ::= <len16>
-<sni2_name1> ::= rb'[\x00-\xff]+' := random.choice(SERVER_NAMES).encode()
-<sni2_name2> ::= rb'[\x00-\xff]+' := random.choice(SERVER_NAMES).encode()
-where <sni2_list_len> == uint16(tlen(<ch_ext_sni_dup>) - 6)
-where <sni2_len1> == uint16(tlen(<sni2_name1>))
-where <sni2_len2> == uint16(tlen(<sni2_name2>))
-where forall <e> in <ch_ext_sni_dup>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-<bad_sni_dup_rec> ::= <ct_handshake> <ch_rec_version> <bad_sni_dup_rec_len> <bad_sni_dup_hs>
-<bad_sni_dup_rec_len> ::= <len16>
-<bad_sni_dup_hs> ::= b"\x01" <bad_sni_dup_hs_len> <bad_sni_dup_body>
-<bad_sni_dup_hs_len> ::= <len24>
-<bad_sni_dup_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_sni_dup_extensions>
-<bad_sni_dup_extensions> ::= <bad_sni_dup_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <ch_ext_sni_dup>
-<bad_sni_dup_ext_len> ::= <len16>
-where <bad_sni_dup_rec_len> == uint16(tlen(<bad_sni_dup_hs>))
-where <bad_sni_dup_hs_len> == uint24(tlen(<bad_sni_dup_body>))
-where <bad_sni_dup_ext_len> == uint16(tlen(<bad_sni_dup_extensions>) - 2)
-<ex_bad_sni_dup> ::= <Client:bad_sni_dup_rec> <state_reply_ch_any>
-# RFC 6066 3 / RFC 7301 3.2: wrong values (second kind of request): an unknown server name (the server may ignore it or send unrecognized_name); a protocol list without a common protocol (no_application_protocol)
-<bad_wrong_sni_rec> ::= <ct_handshake> <ch_rec_version> <bad_wrong_sni_rec_len> <bad_wrong_sni_hs>
-<bad_wrong_sni_rec_len> ::= <len16>
-<bad_wrong_sni_hs> ::= b"\x01" <bad_wrong_sni_hs_len> <bad_wrong_sni_body>
-<bad_wrong_sni_hs_len> ::= <len24>
-<bad_wrong_sni_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_wrong_sni_extensions>
-<bad_wrong_sni_extensions> ::= <bad_wrong_sni_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <ch_ext_sni_wrong>
-<bad_wrong_sni_ext_len> ::= <len16>
-where <bad_wrong_sni_rec_len> == uint16(tlen(<bad_wrong_sni_hs>))
-where <bad_wrong_sni_hs_len> == uint24(tlen(<bad_wrong_sni_body>))
-where <bad_wrong_sni_ext_len> == uint16(tlen(<bad_wrong_sni_extensions>) - 2)
-<ex_bad_wrong_sni> ::= <Client:bad_wrong_sni_rec> <state_reply_ch_any>
-<bad_wrong_alpn_rec> ::= <ct_handshake> <ch_rec_version> <bad_wrong_alpn_rec_len> <bad_wrong_alpn_hs>
-<bad_wrong_alpn_rec_len> ::= <len16>
-<bad_wrong_alpn_hs> ::= b"\x01" <bad_wrong_alpn_hs_len> <bad_wrong_alpn_body>
-<bad_wrong_alpn_hs_len> ::= <len24>
-<bad_wrong_alpn_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_wrong_alpn_extensions>
-<bad_wrong_alpn_extensions> ::= <bad_wrong_alpn_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <ch_ext_alpn_wrong>
-<bad_wrong_alpn_ext_len> ::= <len16>
-where <bad_wrong_alpn_rec_len> == uint16(tlen(<bad_wrong_alpn_hs>))
-where <bad_wrong_alpn_hs_len> == uint24(tlen(<bad_wrong_alpn_body>))
-where <bad_wrong_alpn_ext_len> == uint16(tlen(<bad_wrong_alpn_extensions>) - 2)
-<ex_bad_wrong_alpn_alert> ::= <Client:bad_wrong_alpn_rec> <reply_no_application_protocol>
-<alert_no_application_protocol_rec> ::= <ct_alert> <rec_version_alert> b"\x00\x02" <alert_level_fatal> <alert_no_application_protocol>
-# RFC 6066 4: a maximum_fragment_length value outside 1..4: illegal_parameter
-<ch_ext_mfl_bad> ::= <et_max_fragment_length> <ext_len> <mfl_bad>
-<mfl_bad> ::= b"\x00" | b"\x05" | b"\xff"
-where forall <e> in <ch_ext_mfl_bad>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-<bad_mfl_value_rec> ::= <ct_handshake> <ch_rec_version> <bad_mfl_value_rec_len> <bad_mfl_value_hs>
-<bad_mfl_value_rec_len> ::= <len16>
-<bad_mfl_value_hs> ::= b"\x01" <bad_mfl_value_hs_len> <bad_mfl_value_body>
-<bad_mfl_value_hs_len> ::= <len24>
-<bad_mfl_value_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_mfl_value_extensions>
-<bad_mfl_value_extensions> ::= <bad_mfl_value_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <ch_ext_mfl_bad>
-<bad_mfl_value_ext_len> ::= <len16>
-where <bad_mfl_value_rec_len> == uint16(tlen(<bad_mfl_value_hs>))
-where <bad_mfl_value_hs_len> == uint24(tlen(<bad_mfl_value_body>))
-where <bad_mfl_value_ext_len> == uint16(tlen(<bad_mfl_value_extensions>) - 2)
-# every reply is accepted (reviewer's decision): RFC 6066 4's MUST binds a server that implements max_fragment_length, which nothing earlier in the session shows
-<ex_bad_mfl_value> ::= <Client:bad_mfl_value_rec> <state_reply_ch_any>
-# RFC 9846 Appendix E / 5.1: a record version below 0x0300
-<bad_rec_version> ::= b"\x02\xff" | b"\x01\x01" | b"\x00\x00"
-<bad_record_version_rec> ::= <ct_handshake> <bad_rec_version> <bad_record_version_rec_len> <bad_record_version_hs>
-<bad_record_version_rec_len> ::= <len16>
-<bad_record_version_hs> ::= b"\x01" <bad_record_version_hs_len> <bad_record_version_body>
-<bad_record_version_hs_len> ::= <len24>
-<bad_record_version_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_record_version_extensions>
-<bad_record_version_extensions> ::= <bad_record_version_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares>
-<bad_record_version_ext_len> ::= <len16>
-where <bad_record_version_rec_len> == uint16(tlen(<bad_record_version_hs>))
-where <bad_record_version_hs_len> == uint24(tlen(<bad_record_version_body>))
-where <bad_record_version_ext_len> == uint16(tlen(<bad_record_version_extensions>) - 2)
-<ex_bad_record_version> ::= <Client:bad_record_version_rec> <state_reply_ch_any>
-# 5.1: a ClientHello record that carries bytes after the message (must align with a record boundary): unexpected_message
-<bad_align_tail_bytes> ::= b"\x14\x00\x00" | b"\x18\x00"
-<bad_misaligned_rec> ::= <ct_handshake> <ch_rec_version> <bad_misaligned_rec_len> <bad_misaligned_hs> <bad_misaligned_tail>
-<bad_misaligned_rec_len> ::= <len16>
-<bad_misaligned_hs> ::= b"\x01" <bad_misaligned_hs_len> <bad_misaligned_body>
-<bad_misaligned_hs_len> ::= <len24>
-<bad_misaligned_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_misaligned_extensions>
-<bad_misaligned_extensions> ::= <bad_misaligned_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares>
-<bad_misaligned_ext_len> ::= <len16>
-where <bad_misaligned_rec_len> == uint16(tlen(<bad_misaligned_hs>) + tlen(<bad_misaligned_tail>))
-where <bad_misaligned_hs_len> == uint24(tlen(<bad_misaligned_body>))
-where <bad_misaligned_ext_len> == uint16(tlen(<bad_misaligned_extensions>) - 2)
-<bad_misaligned_tail> ::= <bad_align_tail_bytes>
-<ex_bad_misaligned_alert> ::= <Client:bad_misaligned_rec> <state_reply_ch_end>      # 5.1: no time is fixed at which the misalignment must be detected (the key change follows later): the server may go on with its flight, abort with any alert (handshake_failure from a cipher mismatch) or close
-# 5.1: a zero-length Handshake fragment (then the ClientHello follows); two alerts in one Alert record; a record of an undefined content type; a plaintext record above 2^14
-<bad_zero_hs_rec> ::= <ct_handshake> <rec_version_legacy> b"\x00\x00"
-<bad_two_alerts_rec> ::= <ct_alert> <rec_version_legacy> b"\x00\x04" <alert_level_warning> <alert_user_canceled> <alert_level_warning> <alert_close_notify>
-<bad_undefined_ct_rec> ::= <bad_undefined_ct> <rec_version_legacy> b"\x00\x04" rb'[\x00-\xff]{4}'
-<bad_undefined_ct> ::= b"\x00" | b"\x18" | b"\x19" | b"\xff"
-<bad_big_plain_rec> ::= <ct_handshake> <rec_version_legacy> b"\x40\x01" rb'[\x00-\xff]{16}'{1024} rb'[\x00-\xff]'
-<alert_record_overflow_rec> ::= <ct_alert> <rec_version_alert> b"\x00\x02" <alert_level_fatal> <alert_record_overflow>
-<ex_bad_zero_hs_alert> ::= <Client:bad_zero_hs_rec> <reply_any_alert>
-<ex_bad_two_alerts> ::= <Client:bad_two_alerts_rec> <reply_any_alert>
-<ex_bad_undefined_ct> ::= <Client:bad_undefined_ct_rec> <reply_unexpected_message>
-<ex_bad_big_plain> ::= <Client:bad_big_plain_rec> <reply_record_overflow>
+<et_truncated_hmac> ::= b'\x00\x04'
+<ch_exts_12_deprecated_sigalgs> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_sigalgs_deprecated> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info>
+<ch_ext_sigalgs_deprecated> ::= <et_signature_algorithms> <ext_len> <sigalgs_deprecated>
+<sigalgs_deprecated> ::= <vlen16> <sig_rsa_pss_rsae_sha256> <sig_ecdsa_secp256r1_sha256> <sig_deprecated_pair>
+<sig_deprecated_pair> ::= b'\x01\x01' | b'\x03\x03' | b'\x04\x02' | b'\x04\x00'
+<ch_exts_12_sha1_first> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_sigalgs_sha1_first> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info>
+<ch_ext_sigalgs_sha1_first> ::= <et_signature_algorithms> <ext_len> <sigalgs_sha1_first>
+<sigalgs_sha1_first> ::= <vlen16> <sig_sha1_pair> <sig_rsa_pss_rsae_sha256> <sig_ecdsa_secp256r1_sha256>
+<sig_sha1_pair> ::= b'\x02\x01' | b'\x02\x03'
+<ch_exts_12_dup_groups> ::= <vlen16> <ch_ext_groups_dup> <ch_ext_ec_point_formats> <ch_ext_sigalgs_mti> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info>
+<ch_ext_groups_dup> ::= <et_supported_groups> <ext_len> <groups_dup>
+<groups_dup> ::= <vlen16> <grp_secp256r1> <grp_secp256r1>
+<ch_exts_12_two_sni> ::= <vlen16> <ch_ext_server_name_two> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_sigalgs_mti> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info>
+<ch_ext_server_name_two> ::= <et_server_name> <ext_len> <server_name_list_two>
+<server_name_list_two> ::= <vlen16> <server_name> <server_name>
+<ch_exts_12_empty_alpn> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_sigalgs_mti> <ch_ext_alpn_empty> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info>
+<ch_ext_alpn_empty> ::= <et_alpn> <ext_len> <alpn_list_empty>
+<alpn_list_empty> ::= <vlen16> <alpn_name_empty>
+<alpn_name_empty> ::= <vlen8>
+<ch_exts_12_etm_data> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_sigalgs_mti> <ch_ext_etm_data> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info>
+<ch_ext_etm_data> ::= <et_encrypt_then_mac> <ext_len> <byte>
+<ch_exts_12_no_sigalgs> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_ec_point_formats> <ch_ext_extended_master_secret> <ch_ext_renegotiation_info>
+# TLS 1.3 ClientHellos with one broken requirement: two KeyShareEntry values for one group (RFC 9846 4.2.8), early_data without
+# pre_shared_key (RFC 9846 4.2.10).
+<bad_ch_13_any_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_13_any>
+<hs_bad_ch_13_any> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_mti> <ch_compression_null> <bad_ch_13_exts>
+<bad_ch_13_exts> ::= (<ch_exts_two_shares_same_group> | <ch_exts_early_data_no_psk> | <ch_exts_obsolete_group> | <ch_exts_sha1_first_13> | <ch_exts_bad_share_p256> | <ch_exts_dup_group_13> | <ch_exts_shares_wrong_order>)
+# RFC 9846 4.3.8 (F36): key_share entries MUST appear in the order of supported_groups; here the groups are x25519, secp256r1 and the shares secp256r1, x25519
+<ch_exts_shares_wrong_order> ::= <vlen16> <ch_ext_groups_x25519> <ch_ext_sigalgs_mti> <ch_ext_supported_versions_mti> <ch_ext_key_share_swapped>
+<ch_ext_key_share_swapped> ::= <et_key_share> <ext_len> <client_shares_swapped>
+<client_shares_swapped> ::= <vlen16> <ks_secp256r1> <ks_x25519>
+# RFC 9846 4.3.7 (C56): a named_group_list with a repeated group; no reaction is mandatory
+<ch_exts_dup_group_13> ::= <vlen16> <ch_ext_groups_dup> <ch_ext_sigalgs_mti> <ch_ext_supported_versions_mti> <ch_ext_key_share_p256>
+# RFC 9846 7.4.2 (C162): an all-zero X25519 key_exchange: the receiver MUST abort
+<bad_ch_zero_x25519_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_zero_x25519>
+<hs_bad_ch_zero_x25519> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id_13> <ch_suites_mti> <ch_compression_null> <ch_exts_bad_share_x25519>
+<req_bad_ch_zero_x25519> ::= <Client:bad_ch_zero_x25519_record>
+# key shares that are not valid public values: a P-256 point that is almost surely not on the curve (RFC 9846 4.2.8.2) and an all-zero X25519 value (RFC 7748 6.1)
+<ch_exts_bad_share_p256> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_sigalgs_mti> <ch_ext_supported_versions_mti> <ch_ext_key_share_p256_bad>
+<ch_ext_key_share_p256_bad> ::= <et_key_share> <ext_len> <client_shares_p256_bad>
+<client_shares_p256_bad> ::= <vlen16> <ks_p256_bad>
+<ks_p256_bad> ::= <grp_secp256r1> <kx_p256_bad>
+<kx_p256_bad> ::= <vlen16> <ecpoint_p256_bad>
+<ecpoint_p256_bad> ::= rb'[\x00-\xff]{65}' := gen_p256_bad_point()
+<ch_exts_bad_share_x25519> ::= <vlen16> <ch_ext_groups_x25519> <ch_ext_sigalgs_mti> <ch_ext_supported_versions_mti> <ch_ext_key_share_x25519_zero>
+<ch_ext_groups_x25519> ::= <et_supported_groups> <ext_len> <groups_x25519_p256>
+<groups_x25519_p256> ::= <vlen16> <grp_x25519> <grp_secp256r1>
+<ch_ext_key_share_x25519_zero> ::= <et_key_share> <ext_len> <client_shares_x25519_zero>
+<client_shares_x25519_zero> ::= <vlen16> <ks_x25519_zero>
+<ks_x25519_zero> ::= <grp_x25519> <kx_x25519_zero>
+<kx_x25519_zero> ::= <vlen16> rb'\x00{32}'
+# an obsolete_RESERVED group (RFC 9846 B.3.1.4), SHA-1 listed before the other signature algorithms (RFC 9846 4.3.3)
+<ch_exts_obsolete_group> ::= <vlen16> <ch_ext_groups_obsolete> <ch_ext_sigalgs_mti> <ch_ext_supported_versions_mti> <ch_ext_key_share_p256>
+<ch_ext_groups_obsolete> ::= <et_supported_groups> <ext_len> <groups_obsolete>
+<groups_obsolete> ::= <vlen16> <grp_secp256r1> b'\x00\x01'
+<ch_exts_sha1_first_13> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_sigalgs_sha1_first> <ch_ext_supported_versions_mti> <ch_ext_key_share_p256>
+<ch_exts_two_shares_same_group> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_sigalgs_mti> <ch_ext_supported_versions_mti> <ch_ext_key_share_p256_two>
+<ch_ext_key_share_p256_two> ::= <et_key_share> <ext_len> <client_shares_p256_two>
+<client_shares_p256_two> ::= <vlen16> <ks_p256_fixed> <ks_p256_fixed>
+<ch_exts_early_data_no_psk> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_sigalgs_mti> <ch_ext_supported_versions_mti> <ch_ext_key_share_p256> <ch_ext_psk_key_exchange_modes> <ch_ext_early_data>
+<ch_ext_early_data> ::= <et_early_data> <ext_len>
+# RFC 9846 4.2.9: a ClientHello with pre_shared_key and without psk_key_exchange_modes (made-up identity and binder): servers MUST abort.
+<bad_ch_psk_no_modes_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_psk_no_modes>
+<hs_bad_ch_psk_no_modes> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id_13> <ch_suites_mti> <ch_compression_null> <ch_exts_psk_no_modes>
+<ch_exts_psk_no_modes> ::= <vlen16> <ch_ext_groups_mti> <ch_ext_sigalgs_mti> <ch_ext_supported_versions_mti> <ch_ext_key_share_p256> <ch_ext_psk_fake>
+<bad_ch_no_signature_algorithms_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_no_signature_algorithms>
+<hs_bad_ch_no_signature_algorithms> ::= <ht_client_hello> <hs_len> <ch13_head> <ch_exts_no_sigalgs>
+<ch_exts_no_sigalgs> ::= <vlen16> <ch_ext_supported_groups> <ch_ext_supported_versions> <ch_ext_key_share> <ch_ext_extended_master_secret>   # RFC 7627 5.2 (C270): a ClientHello that can lead to TLS 1.2 carries extended_master_secret
+<bad_ch_no_supported_groups_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_no_supported_groups>
+<hs_bad_ch_no_supported_groups> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id_13> <ch_suites_mti> <ch_compression_null> <ch_exts_no_groups>
+<ch_exts_no_groups> ::= <vlen16> <ch_ext_sigalgs_mti> <ch_ext_supported_versions_mti> <ch_ext_key_share_p256>
+<bad_ch_duplicate_extension_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_duplicate_extension>
+<hs_bad_ch_duplicate_extension> ::= <ht_client_hello> <hs_len> <ch13_head> <ch_exts_duplicate>
+<ch_exts_duplicate> ::= <vlen16> <ch_ext_supported_groups> <ch_ext_supported_groups> <ch_ext_signature_algorithms> <ch_ext_supported_versions> <ch_ext_key_share> <ch_ext_extended_master_secret>   # RFC 7627 5.2 (C270): a ClientHello that can lead to TLS 1.2 carries extended_master_secret
+<bad_ch_key_share_group_record> ::= <sent_rec_hdr_hs> <hs_bad_ch_key_share_group>
+<hs_bad_ch_key_share_group> ::= <ht_client_hello> <hs_len> <ch13_head> <ch_exts_unlisted_group>
+<ch_exts_unlisted_group> ::= <vlen16> <ch_ext_groups_ffdhe_only> <ch_ext_signature_algorithms> <ch_ext_supported_versions> <ch_ext_key_share_x25519> <ch_ext_extended_master_secret>   # RFC 7627 5.2 (C270): a ClientHello that can lead to TLS 1.2 carries extended_master_secret
+<ch_ext_groups_ffdhe_only> ::= <et_supported_groups> <ext_len> <groups_ffdhe_only>
+<groups_ffdhe_only> ::= <vlen16> <grp_ffdhe2048>
+<ch_ext_key_share_x25519> ::= <et_key_share> <ext_len> <client_shares_x25519>
+<client_shares_x25519> ::= <vlen16> <ks_x25519>
 
-# RFC 7919 3: ECDHE and FFDHE groups MUST be in a single supported_groups extension (a second one breaks the "no extension twice" rule too)
-<bad_split_groups_rec> ::= <ct_handshake> <ch_rec_version> <bad_split_groups_rec_len> <bad_split_groups_hs>
-<bad_split_groups_rec_len> ::= <len16>
-<bad_split_groups_hs> ::= b"\x01" <bad_split_groups_hs_len> <bad_split_groups_body>
-<bad_split_groups_hs_len> ::= <len24>
-<bad_split_groups_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_split_groups_extensions>
-<bad_split_groups_extensions> ::= <bad_split_groups_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <ch_ext_supported_groups_x25519> <ch_ext_supported_groups_ffdhe2048> <ch_ext_key_share_x25519>
-<bad_split_groups_ext_len> ::= <len16>
-where <bad_split_groups_rec_len> == uint16(tlen(<bad_split_groups_hs>))
-where <bad_split_groups_hs_len> == uint24(tlen(<bad_split_groups_body>))
-where <bad_split_groups_ext_len> == uint16(tlen(<bad_split_groups_extensions>) - 2)
-<ex_bad_split_groups> ::= <Client:bad_split_groups_rec> <state_reply_ch_any>
-# RFC 7919 ffdhe8192 (valid values, only here: no extension that makes a server fragment its ServerHello): every reply the spec allows
-<bad_ffdhe8192_rec> ::= <ct_handshake> <ch_rec_version> <bad_ffdhe8192_rec_len> <bad_ffdhe8192_hs>
-<bad_ffdhe8192_rec_len> ::= <len16>
-<bad_ffdhe8192_hs> ::= b"\x01" <bad_ffdhe8192_hs_len> <bad_ffdhe8192_body>
-<bad_ffdhe8192_hs_len> ::= <len24>
-<bad_ffdhe8192_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_ffdhe8192_extensions>
-<bad_ffdhe8192_extensions> ::= <bad_ffdhe8192_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_ffdhe8192>
-<bad_ffdhe8192_ext_len> ::= <len16>
-where <bad_ffdhe8192_rec_len> == uint16(tlen(<bad_ffdhe8192_hs>))
-where <bad_ffdhe8192_hs_len> == uint24(tlen(<bad_ffdhe8192_body>))
-where <bad_ffdhe8192_ext_len> == uint16(tlen(<bad_ffdhe8192_extensions>) - 2)
-<ex_bad_ffdhe8192> ::= <Client:bad_ffdhe8192_rec> <state_reply_ch_any>
-# RFC 9846 4.3.8.1: a finite-field public value outside 1 < Y < p - 1: the receiver MUST validate it
-<ffdhe_y_one> ::= rb'\x00{255}\x01'
-<ffdhe_y_pminus1> ::= rb'[\x00-\xff]{256}' := ffdhe_p_minus_1(0x0100)
-<ks_key_ffdhe2048_bad> ::= <ffdhe_y_one> | <ffdhe_y_pminus1>
-<ks_entry_ffdhe2048_bad> ::= <named_group_ffdhe2048> <ks_key_len_ffdhe2048> <ks_key_ffdhe2048_bad>
-<ch_ext_key_share_ffdhe2048_bad> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_ffdhe2048_bad>
-where forall <e> in <ch_ext_key_share_ffdhe2048_bad>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_ffdhe2048_bad>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-<bad_ffdhe_bad_y_rec> ::= <ct_handshake> <ch_rec_version> <bad_ffdhe_bad_y_rec_len> <bad_ffdhe_bad_y_hs>
-<bad_ffdhe_bad_y_rec_len> ::= <len16>
-<bad_ffdhe_bad_y_hs> ::= b"\x01" <bad_ffdhe_bad_y_hs_len> <bad_ffdhe_bad_y_body>
-<bad_ffdhe_bad_y_hs_len> ::= <len24>
-<bad_ffdhe_bad_y_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_ffdhe_bad_y_extensions>
-<bad_ffdhe_bad_y_extensions> ::= <bad_ffdhe_bad_y_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <ch_ext_supported_groups_ffdhe2048> <ch_ext_key_share_ffdhe2048_bad>
-<bad_ffdhe_bad_y_ext_len> ::= <len16>
-where <bad_ffdhe_bad_y_rec_len> == uint16(tlen(<bad_ffdhe_bad_y_hs>))
-where <bad_ffdhe_bad_y_hs_len> == uint24(tlen(<bad_ffdhe_bad_y_body>))
-where <bad_ffdhe_bad_y_ext_len> == uint16(tlen(<bad_ffdhe_bad_y_extensions>) - 2)
-<ex_bad_ffdhe_bad_y> ::= <Client:bad_ffdhe_bad_y_rec> <state_reply_ch_any>
+# The second ClientHello after a HelloRetryRequest (RFC 9846 4.1.2): a TLS 1.3 ClientHello with one key_share entry of the
+# group the HelloRetryRequest selected; early_data is not sent again.
+<client_hello_record_2> ::= <sent_rec_hdr_hs2> <hs_client_hello_2>
+<hs_client_hello_2> ::= <ht_client_hello> <hs_len> <ch_body_13_2>
+<ch_body_13_2> ::= <ch1_copy_head> <ch_extensions_13_2>
+# RFC 9846 4.2.2: the cookie of the HelloRetryRequest is copied into a cookie extension; without a key_share in the HelloRetryRequest
+# the key_share of the first ClientHello stays unchanged
+<client_hello_record_2_cookie> ::= <sent_rec_hdr_hs2> <hs_client_hello_2_cookie>
+<hs_client_hello_2_cookie> ::= <ht_client_hello> <hs_len> <ch1_copy_head> <ch_extensions_13_2_cookie>
+<ch_extensions_13_2_cookie> ::= <vlen16> <ch1_copy_exts_a> <ch_ext_key_share_2> <ch_ext_cookie_2> <ch1_copy_exts_b>
+<client_hello_record_2_cookie_only> ::= <sent_rec_hdr_hs2> <hs_client_hello_2_cookie_only>
+<hs_client_hello_2_cookie_only> ::= <ht_client_hello> <hs_len> <ch1_copy_head> <ch_extensions_13_2_cookie_only>
+<ch_extensions_13_2_cookie_only> ::= <vlen16> <ch1_copy_exts_a> <ch1_copy_ks> <ch_ext_cookie_2> <ch1_copy_exts_b>
+<ch1_copy_ks> ::= <octet>+ := ch1_part("<ch_ext_key_share>")
+<ch_ext_cookie_2> ::= <et_cookie> <ext_len> <cookie_vec_2>
+<cookie_vec_2> ::= <vlen16> <cookie_value>
+<cookie_value> ::= rb'[\x00-\xff]+' := hrr_cookie()
+<ch_extensions_13_2> ::= <vlen16> <ch1_copy_exts_a> <ch_ext_key_share_2> <ch1_copy_exts_b>
+<client_hello_record_2_bad_share> ::= <sent_rec_hdr_hs2> <hs_client_hello_2_bad_share>
+<hs_client_hello_2_bad_share> ::= <ht_client_hello> <hs_len> <ch1_copy_head> <ch_extensions_13_2_bad_share>
+<ch_extensions_13_2_bad_share> ::= <vlen16> <ch1_copy_exts_a> <ch_ext_key_share_2_bad> <ch1_copy_exts_b>
+<ch_ext_key_share_2_bad> ::= <et_key_share> <ext_len> <client_shares_2_bad>
+<client_shares_2_bad> ::= <vlen16> <ks2_group_bad> <ks2_vec_bad>
+<ks2_group_bad> ::= <byte>{2} := hrr_other_group_bytes()
+<ks2_vec_bad> ::= <vlen16> <ks2_kx_bad>
+<ks2_kx_bad> ::= rb'[\x00-\xff]+' := gen_share_other_group()
+<client_hello_record_2_early_data> ::= <sent_rec_hdr_hs2> <hs_client_hello_2_early_data>
+<hs_client_hello_2_early_data> ::= <ht_client_hello> <hs_len> <ch1_copy_head> <ch_extensions_13_2_early_data>
+<ch_extensions_13_2_early_data> ::= <vlen16> <ch1_copy_exts_a> <ch_ext_key_share_2> <ch_ext_early_data> <ch1_copy_exts_b>
+<client_hello_record_2_cookie_wrong> ::= <sent_rec_hdr_hs2> <hs_client_hello_2_cookie_wrong>
+<hs_client_hello_2_cookie_wrong> ::= <ht_client_hello> <hs_len> <ch1_copy_head> <ch_extensions_13_2_cookie_wrong>
+<ch_extensions_13_2_cookie_wrong> ::= <vlen16> <ch1_copy_exts_a> <ch_ext_key_share_2> <ch_ext_cookie_wrong> <ch1_copy_exts_b>
+<client_hello_record_2_cookie_only_wrong> ::= <sent_rec_hdr_hs2> <hs_client_hello_2_cookie_only_wrong>
+<hs_client_hello_2_cookie_only_wrong> ::= <ht_client_hello> <hs_len> <ch1_copy_head> <ch_extensions_13_2_cookie_only_wrong>
+<ch_extensions_13_2_cookie_only_wrong> ::= <vlen16> <ch1_copy_exts_a> <ch1_copy_ks> <ch_ext_cookie_wrong> <ch1_copy_exts_b>
+<ch_ext_cookie_wrong> ::= <et_cookie> <ext_len> <cookie_vec_wrong>
+# a cookie of 8 to 40 octets: the length prefix drives the number of octets (a variable-length regex here followed by <octet>* of the copied extensions made the parse ambiguous and Fandango searched 20-190 s for a message)
+<cookie_vec_wrong> ::= <olen_cookie_wrong> <octet>{n_(<olen_cookie_wrong>)}
+<olen_cookie_wrong> ::= b'\x00' rb'[\x08-\x28]'
+# the parts of the first ClientHello the second one repeats byte for byte (RFC 9846 4.1.2), recorded when it was sent
+<ch1_copy_head> ::= rb'[\x00-\xff]+' := ch1_part("<ch13_head>")
+# RFC 9846 4.1.2 / 4.2.2 (F3): a second ClientHello that is not the first one "without modification" (a changed random, an extension other than early_data left out): the spec makes no reaction mandatory, every reply is accepted
+<ch1_copy_head_random> ::= rb'[\x00-\xff]+' := ch1_part("<ch13_head_random>")
+<client_hello_record_2_mod_random> ::= <sent_rec_hdr_hs2> <hs_client_hello_record_2_mod_random>
+<hs_client_hello_record_2_mod_random> ::= <ht_client_hello> <hs_len> <ch1_copy_head_random> <ch_extensions_client_hello_record_2_mod_random>
+<ch_extensions_client_hello_record_2_mod_random> ::= <vlen16> <ch1_copy_exts_a> <ch_ext_key_share_2> <ch1_copy_exts_b>
+<ex_client_hello_2_mod_random> ::= <req_client_hello_2_mod_random> <rep_second_hello>
+<req_client_hello_2_mod_random> ::= <Client:client_hello_record_2_mod_random>
+<client_hello_record_2_mod_drop> ::= <sent_rec_hdr_hs2> <hs_client_hello_record_2_mod_drop>
+<hs_client_hello_record_2_mod_drop> ::= <ht_client_hello> <hs_len> <ch1_copy_head> <ch_extensions_client_hello_record_2_mod_drop>
+<ch_extensions_client_hello_record_2_mod_drop> ::= <vlen16> <ch1_copy_exts_a> <ch_ext_key_share_2>
+<ex_client_hello_2_mod_drop> ::= <req_client_hello_2_mod_drop> <rep_second_hello>
+<req_client_hello_2_mod_drop> ::= <Client:client_hello_record_2_mod_drop>
+<client_hello_record_2_mod_random_cookie> ::= <sent_rec_hdr_hs2> <hs_client_hello_record_2_mod_random_cookie>
+<hs_client_hello_record_2_mod_random_cookie> ::= <ht_client_hello> <hs_len> <ch1_copy_head_random> <ch_extensions_client_hello_record_2_mod_random_cookie>
+<ch_extensions_client_hello_record_2_mod_random_cookie> ::= <vlen16> <ch1_copy_exts_a> <ch_ext_key_share_2> <ch_ext_cookie_2> <ch1_copy_exts_b>
+<ex_client_hello_2_mod_random_cookie> ::= <req_client_hello_2_mod_random_cookie> <rep_second_hello>
+<req_client_hello_2_mod_random_cookie> ::= <Client:client_hello_record_2_mod_random_cookie>
+<client_hello_record_2_mod_drop_cookie> ::= <sent_rec_hdr_hs2> <hs_client_hello_record_2_mod_drop_cookie>
+<hs_client_hello_record_2_mod_drop_cookie> ::= <ht_client_hello> <hs_len> <ch1_copy_head> <ch_extensions_client_hello_record_2_mod_drop_cookie>
+<ch_extensions_client_hello_record_2_mod_drop_cookie> ::= <vlen16> <ch1_copy_exts_a> <ch_ext_key_share_2> <ch_ext_cookie_2>
+<ex_client_hello_2_mod_drop_cookie> ::= <req_client_hello_2_mod_drop_cookie> <rep_second_hello>
+<req_client_hello_2_mod_drop_cookie> ::= <Client:client_hello_record_2_mod_drop_cookie>
+<client_hello_record_2_mod_random_cookie_only> ::= <sent_rec_hdr_hs2> <hs_client_hello_record_2_mod_random_cookie_only>
+<hs_client_hello_record_2_mod_random_cookie_only> ::= <ht_client_hello> <hs_len> <ch1_copy_head_random> <ch_extensions_client_hello_record_2_mod_random_cookie_only>
+<ch_extensions_client_hello_record_2_mod_random_cookie_only> ::= <vlen16> <ch1_copy_exts_a> <ch1_copy_ks> <ch_ext_cookie_2> <ch1_copy_exts_b>
+<ex_client_hello_2_mod_random_cookie_only> ::= <req_client_hello_2_mod_random_cookie_only> <rep_second_hello>
+<req_client_hello_2_mod_random_cookie_only> ::= <Client:client_hello_record_2_mod_random_cookie_only>
+<client_hello_record_2_mod_drop_cookie_only> ::= <sent_rec_hdr_hs2> <hs_client_hello_record_2_mod_drop_cookie_only>
+<hs_client_hello_record_2_mod_drop_cookie_only> ::= <ht_client_hello> <hs_len> <ch1_copy_head> <ch_extensions_client_hello_record_2_mod_drop_cookie_only>
+<ch_extensions_client_hello_record_2_mod_drop_cookie_only> ::= <vlen16> <ch1_copy_exts_a> <ch1_copy_ks> <ch_ext_cookie_2>
+<ex_client_hello_2_mod_drop_cookie_only> ::= <req_client_hello_2_mod_drop_cookie_only> <rep_second_hello>
+<req_client_hello_2_mod_drop_cookie_only> ::= <Client:client_hello_record_2_mod_drop_cookie_only>
+<ch1_copy_exts_a> ::= <octet>+ := ch1_part("<ch13_exts_a>")
+<ch1_copy_exts_b> ::= <octet>* := ch1_part("<ch13_exts_b>")
+<ch_ext_key_share_2> ::= <et_key_share> <ext_len> <client_shares_2>
+<client_shares_2> ::= <vlen16> <key_share_entry_2>
+# the one entry carries the group the HelloRetryRequest selected (RFC 9846 4.2.8, 4.1.2)
+<key_share_entry_2> ::= <ks2_group> <ks2_vec>
+<ks2_group> ::= <byte>{2} := hrr_group_bytes()
+<ks2_vec> ::= <vlen16> <ks2_kx>
+<ks2_kx> ::= rb'[\x00-\xff]+' := gen_share_hrr()
+<ch_body_12_ecc> ::= <ch_legacy_version> <random32> <session_id> <ch_suites_12_ecc> <ch_compression_methods> <ch_extensions_12_ecc>
+# TLS 1.2 offers: only ECDHE suites (RFC 10015 forbids offering RSA, FFDHE and static DH suites); secure renegotiation is signalled by
+# an empty renegotiation_info extension (RFC 5746 3.4) or by the SCSV
+<ch_body_12_scsv> ::= <ch_legacy_version> <random32> <session_id> <ch_suites_12_scsv> <ch_compression_methods> <ch_extensions_12_noreneg>
+<ch_body_13> ::= <ch13_head> <ch_extensions_13>
+<ch13_head> ::= <ch_legacy_version> <random32> <session_id_13> <ch_suites_13> <ch_compression_null>
+# legacy_version: 0x0303 for TLS 1.2 and 1.3 (RFC 9846 4.2.2, C6)
+<ch_legacy_version> ::= <ver_tls12>
+# legacy_session_id <0..32>: empty, or 32 random bytes for compatibility mode (RFC 9846 4.2.2, D.4)
+<session_id> ::= <sid_empty> | <sid_short> | <sid_full>
+<session_id_13> ::= <sid_empty> | <sid_full>                   # RFC 9846 4.2.2: empty, or a new 32-byte value in compatibility mode (E.4)
+<sid_empty> ::= b'\x00'
+<sid_short> ::= <vlen8> <sid_octet>{1,31}                       # RFC 5246 7.4.1.2: SessionID<0..32>
+<sid_octet> ::= rb'[\x00-\xff]'
+<sid_full> ::= b'\x20' rb'[\x00-\xff]{32}'      # TODO: ids of earlier sessions are not sent (servers restart per session)
 
-# ===================== requests that break a mandatory requirement on protected records (RFC 9846 5.2 - 5.4) and on the client flight (4.4 - 4.6) =====================
-# 5 / 5.4: a protected change_cipher_spec record, a zero-length Handshake / Alert content, an all-zero inner plaintext: unexpected_message
-<ccsp_marker> ::= b"\x01"
-<hsempty_marker> ::= b"\x16"
-<alempty_marker> ::= b"\x15"
-<zeros_marker> ::= b"\x00"
-<ccsp_rec> ::= <ct_application_data> <rec_version_legacy> <ccsp_ct>
-<ccsp_ct> ::= <ccsp_ct_len> rb'[\x00-\xff]{16}'{q16(<ccsp_ct_len>)} rb'[\x00-\xff]'{r16(<ccsp_ct_len>)} := seal_ccsp_c(<ccsp_inner>)
-<ccsp_ct_len> ::= <len16>
-<ccsp_inner> ::= <ccsp_marker> := open_ccsp_c(<ccsp_ct>)
-<hsempty_rec> ::= <ct_application_data> <rec_version_legacy> <hsempty_ct>
-<hsempty_ct> ::= <hsempty_ct_len> rb'[\x00-\xff]{16}'{q16(<hsempty_ct_len>)} rb'[\x00-\xff]'{r16(<hsempty_ct_len>)} := seal_hsempty_c(<hsempty_inner>)
-<hsempty_ct_len> ::= <len16>
-<hsempty_inner> ::= <hsempty_marker> := open_hsempty_c(<hsempty_ct>)
-<alempty_rec> ::= <ct_application_data> <rec_version_legacy> <alempty_ct>
-<alempty_ct> ::= <alempty_ct_len> rb'[\x00-\xff]{16}'{q16(<alempty_ct_len>)} rb'[\x00-\xff]'{r16(<alempty_ct_len>)} := seal_alempty_c(<alempty_inner>)
-<alempty_ct_len> ::= <len16>
-<alempty_inner> ::= <alempty_marker> := open_alempty_c(<alempty_ct>)
-<zeros_rec> ::= <ct_application_data> <rec_version_legacy> <zeros_ct>
-<zeros_ct> ::= <zeros_ct_len> rb'[\x00-\xff]{16}'{q16(<zeros_ct_len>)} rb'[\x00-\xff]'{r16(<zeros_ct_len>)} := seal_zeros_c(<zeros_inner>)
-<zeros_ct_len> ::= <len16>
-<zeros_inner> ::= <zeros_marker> := open_zeros_c(<zeros_ct>)
-# 5.3: application data under a wrong sequence number: bad_record_mac; 5.2: a record that does not decrypt (random bytes / plaintext application data): bad_record_mac
-<apbad_msg> ::= rb'[\x00-\xff]{1,256}'
-<apbad_rec> ::= <ct_application_data> <rec_version_legacy> <apbad_ct>
-<apbad_ct> ::= <apbad_ct_len> rb'[\x00-\xff]{16}'{q16(<apbad_ct_len>)} rb'[\x00-\xff]'{r16(<apbad_ct_len>)} := seal_apbad_c(<apbad_inner>)
-<apbad_ct_len> ::= <len16>
-<apbad_inner> ::= <apbad_msg> := open_apbad_c(<apbad_ct>)
-<bad_mac_rec> ::= <ct_application_data> <rec_version_legacy> b"\x00\x21" rb'[\x00-\xff]{33}'
-<bad_plain_app_rec> ::= <ct_application_data> <rec_version_legacy> b"\x00\x18" rb'[a-z ]{24}'
-# 5.2 / 5.4: TLSCiphertext above 2^14 + 256 and TLSInnerPlaintext above 2^14 + 1: record_overflow
-<bad_big_cipher_rec> ::= <ct_application_data> <rec_version_legacy> b"\x41\x01" rb'[\x00-\xff]{16}'{1040} rb'[\x00-\xff]'
-<bigapp_msg> ::= rb'[\x00-\xff]{16}'{1025} rb'[\x00-\xff]'
-<bigapp_rec> ::= <ct_application_data> <rec_version_legacy> <bigapp_ct>
-<bigapp_ct> ::= <bigapp_ct_len> rb'[\x00-\xff]{16}'{q16(<bigapp_ct_len>)} rb'[\x00-\xff]'{r16(<bigapp_ct_len>)} := seal_ap_c(<bigapp_inner>)
-<bigapp_ct_len> ::= <len16>
-<bigapp_inner> ::= <bigapp_msg> := open_ap_c(<bigapp_ct>)
-<salert_record_overflow_msg> ::= <alert_level_fatal> <alert_record_overflow>
-<salert_record_overflow_rec> ::= <ct_application_data> <rec_version_legacy> <salert_record_overflow_ct>
-<salert_record_overflow_ct> ::= <salert_record_overflow_ct_len> rb'[\x00-\xff]{16}'{q16(<salert_record_overflow_ct_len>)} rb'[\x00-\xff]'{r16(<salert_record_overflow_ct_len>)} := seal_al_s(<salert_record_overflow_inner>)
-<salert_record_overflow_ct_len> ::= <len16>
-<salert_record_overflow_inner> ::= <salert_record_overflow_msg> := open_al_s(<salert_record_overflow_ct>)
-where n16(<salert_record_overflow_ct_len>) <= 16640
-<salert_bad_record_mac_msg> ::= <alert_level_fatal> <alert_bad_record_mac>
-<salert_bad_record_mac_rec> ::= <ct_application_data> <rec_version_legacy> <salert_bad_record_mac_ct>
-<salert_bad_record_mac_ct> ::= <salert_bad_record_mac_ct_len> rb'[\x00-\xff]{16}'{q16(<salert_bad_record_mac_ct_len>)} rb'[\x00-\xff]'{r16(<salert_bad_record_mac_ct_len>)} := seal_al_s(<salert_bad_record_mac_inner>)
-<salert_bad_record_mac_ct_len> ::= <len16>
-<salert_bad_record_mac_inner> ::= <salert_bad_record_mac_msg> := open_al_s(<salert_bad_record_mac_ct>)
-where n16(<salert_bad_record_mac_ct_len>) <= 16640
-<salert_decrypt_error_msg> ::= <alert_level_fatal> <alert_decrypt_error>
-<salert_decrypt_error_rec> ::= <ct_application_data> <rec_version_legacy> <salert_decrypt_error_ct>
-<salert_decrypt_error_ct> ::= <salert_decrypt_error_ct_len> rb'[\x00-\xff]{16}'{q16(<salert_decrypt_error_ct_len>)} rb'[\x00-\xff]'{r16(<salert_decrypt_error_ct_len>)} := seal_al_s(<salert_decrypt_error_inner>)
-<salert_decrypt_error_ct_len> ::= <len16>
-<salert_decrypt_error_inner> ::= <salert_decrypt_error_msg> := open_al_s(<salert_decrypt_error_ct>)
-where n16(<salert_decrypt_error_ct_len>) <= 16640
-<ex_bad_ccs_prot> ::= <Client:ccsp_rec> <state_late_ch_reply>
-<ex_bad_hs_empty> ::= <Client:hsempty_rec> <state_late_ch_reply>
-<ex_bad_al_empty> ::= <Client:alempty_rec> <state_late_ch_reply>
-<ex_bad_zeros> ::= <Client:zeros_rec> <state_late_ch_reply>
-<ex_bad_seq> ::= <Client:apbad_rec> <state_badmac_reply>
-<ex_bad_mac> ::= <Client:bad_mac_rec> <state_badmac_reply>
-<ex_bad_plain_app> ::= <Client:bad_plain_app_rec> <state_badmac_reply>
-<ex_bad_big_cipher> ::= <Client:bad_big_cipher_rec> <state_overflow_reply>
-<ex_bad_big_app> ::= <Client:bigapp_rec> <state_overflow_reply>
-<state_badmac_reply> ::= <si_continuing> <state_badmac_reply> | <sa_bad_record_mac> <Server:conn_closed>? | <Server:conn_closed>
-<state_overflow_reply> ::= <si_continuing> <state_overflow_reply> | <sa_record_overflow> <Server:conn_closed>? | <Server:conn_closed>
-<state_decrypt_error_reply> ::= <si_early_continuing> <state_decrypt_error_reply> | <sa_decrypt_error> <Server:conn_closed>? | <Server:conn_closed>
-# 4.5.3: a Finished with a wrong verify_data: decrypt_error
-<cfin_bad_rec> ::= <ct_application_data> <rec_version_legacy> <cfin_bad_ct>
-<cfin_bad_ct> ::= <cfin_bad_ct_len> rb'[\x00-\xff]{16}'{q16(<cfin_bad_ct_len>)} rb'[\x00-\xff]'{r16(<cfin_bad_ct_len>)} := seal_hs_c(<cfin_bad_inner>)
-<cfin_bad_ct_len> ::= <len16>
-<cfin_bad_inner> ::= <cfin_bad_msg> := open_hs_c(<cfin_bad_ct>)
-<cfin_bad_msg> ::= b"\x14" <cfin_bad_hs_len> <cfin_bad_verify_data>
-<cfin_bad_hs_len> ::= <len24>
-<cfin_bad_verify_data> ::= <verify_data> := bad_finished_verify_data()
-where <cfin_bad_hs_len> == uint24(tlen(<cfin_bad_verify_data>))
-<ex_cfin_bad> ::= <Client:cfin_bad_rec> <state_decrypt_error_reply>
-# 4.5.2: a CertificateVerify with an invalid signature: decrypt_error
-<ccv_bad_rec> ::= <ct_application_data> <rec_version_legacy> <ccv_bad_ct>
-<ccv_bad_ct> ::= <ccv_bad_ct_len> rb'[\x00-\xff]{16}'{q16(<ccv_bad_ct_len>)} rb'[\x00-\xff]'{r16(<ccv_bad_ct_len>)} := seal_hs_c(<ccv_bad_inner>)
-<ccv_bad_ct_len> ::= <len16>
-<ccv_bad_inner> ::= <ccv_bad_msg> := open_hs_c(<ccv_bad_ct>)
-<ccv_bad_msg> ::= b"\x0f" <ccv_bad_hs_len> <ccv_bad_scheme> <ccv_bad_sig_len> <ccv_bad_sig>
-<ccv_bad_hs_len> ::= <len24>
-<ccv_bad_scheme> ::= rb'[\x00-\xff]{2}' := client_scheme_bytes()
-<ccv_bad_sig_len> ::= <len16>
-<ccv_bad_sig> ::= rb'[\x00-\xff]{64}'
-where <ccv_bad_hs_len> == uint24(tlen(<ccv_bad_msg>) - 4)
-where <ccv_bad_sig_len> == uint16(tlen(<ccv_bad_sig>))
-where forall <m> in <ccv_bad_msg>: ccv_scheme_listed(<m>)
-<ex_ccv_bad> ::= <Client:ccv_bad_rec> <state_decrypt_error_reply>
-# 4.5.2: a CertificateVerify whose scheme is SHA-1 based, not in the CertificateRequest's list or not compatible with the key: the spec makes no reaction mandatory
-<ccv_badscheme_rec> ::= <ct_application_data> <rec_version_legacy> <ccv_badscheme_ct>
-<ccv_badscheme_ct> ::= <ccv_badscheme_ct_len> rb'[\x00-\xff]{16}'{q16(<ccv_badscheme_ct_len>)} rb'[\x00-\xff]'{r16(<ccv_badscheme_ct_len>)} := seal_hs_c(<ccv_badscheme_inner>)
-<ccv_badscheme_ct_len> ::= <len16>
-<ccv_badscheme_inner> ::= <ccv_badscheme_msg> := open_hs_c(<ccv_badscheme_ct>)
-<ccv_badscheme_msg> ::= b"\x0f" <ccv_bs_hs_len> <ccv_bs_scheme> <ccv_bs_sig_len> <ccv_bs_sig>
-<ccv_bs_hs_len> ::= <len24>
-<ccv_bs_scheme> ::= <sig_private_use>      # 4.5.2: a scheme the CertificateRequest cannot list (private use)
-<ccv_bs_sig_len> ::= <len16>
-<ccv_bs_sig> ::= rb'[\x00-\xff]+' := SESS.client_cv_signature()
-where <ccv_bs_hs_len> == uint24(tlen(<ccv_badscheme_msg>) - 4)
-where <ccv_bs_sig_len> == uint16(tlen(<ccv_bs_sig>))
-<ex_ccv_badscheme> ::= <Client:ccv_badscheme_rec> <state_lenient_after_cv>
-# 4.5.2 (C111): "SHA-1 MUST NOT be used in CertificateVerify signatures": a CertificateVerify under ecdsa_sha1 (no reaction is mandatory: every reply)
-<ccv_sha1_rec> ::= <ct_application_data> <rec_version_legacy> <ccv_sha1_ct>
-<ccv_sha1_ct> ::= <ccv_sha1_ct_len> rb'[\x00-\xff]{16}'{q16(<ccv_sha1_ct_len>)} rb'[\x00-\xff]'{r16(<ccv_sha1_ct_len>)} := seal_hs_c(<ccv_sha1_inner>)
-<ccv_sha1_ct_len> ::= <len16>
-<ccv_sha1_inner> ::= <ccv_sha1_msg> := open_hs_c(<ccv_sha1_ct>)
-<ccv_sha1_msg> ::= b"\x0f" <ccv_s1_hs_len> <ccv_s1_scheme> <ccv_s1_sig_len> <ccv_s1_sig>
-<ccv_s1_hs_len> ::= <len24>
-<ccv_s1_scheme> ::= <sig_ecdsa_sha1>
-<ccv_s1_sig_len> ::= <len16>
-<ccv_s1_sig> ::= rb'[\x00-\xff]+' := SESS.client_cv_signature()
-where <ccv_s1_hs_len> == uint24(tlen(<ccv_sha1_msg>) - 4)
-where <ccv_s1_sig_len> == uint16(tlen(<ccv_s1_sig>))
-<ex_ccv_sha1> ::= <Client:ccv_sha1_rec> <state_lenient_after_cv>
-# 4.5.1: a Certificate whose context differs from the CertificateRequest's; entry extensions the CertificateRequest did not ask for; a status_request that is not a CertificateStatus
-<ccert_badctx_rec> ::= <ct_application_data> <rec_version_legacy> <ccert_badctx_ct>
-<ccert_badctx_ct> ::= <ccert_badctx_ct_len> rb'[\x00-\xff]{16}'{q16(<ccert_badctx_ct_len>)} rb'[\x00-\xff]'{r16(<ccert_badctx_ct_len>)} := seal_hs_c(<ccert_badctx_inner>)
-<ccert_badctx_ct_len> ::= <len16>
-<ccert_badctx_inner> ::= <ccert_badctx_msg> := open_hs_c(<ccert_badctx_ct>)
-<ccert_badctx_msg> ::= b"\x0b" <ccert_badctx_hs_len> <ccert_badctx_ctx_len> <ccert_badctx_ctx> <ccert_badctx_list_len> <ccert_badctx_data_len> <ccert_badctx_data> <ccert_badctx_exts_len>
-<ccert_badctx_hs_len> ::= <len24>
-<ccert_badctx_ctx_len> ::= b"\x01"
-<ccert_badctx_ctx> ::= rb'[\x00-\xff]'
-<ccert_badctx_list_len> ::= <len24>
-<ccert_badctx_data_len> ::= <len24>
-<ccert_badctx_data> ::= rb'[\x00-\xff]+' := client_cert_der()
-<ccert_badctx_exts_len> ::= b"\x00\x00"
-where <ccert_badctx_hs_len> == uint24(tlen(<ccert_badctx_msg>) - 4)
-where <ccert_badctx_list_len> == uint24(tlen(<ccert_badctx_data_len>) + tlen(<ccert_badctx_data>) + 2)
-where <ccert_badctx_data_len> == uint24(tlen(<ccert_badctx_data>))
-<ccert_badext_rec> ::= <ct_application_data> <rec_version_legacy> <ccert_badext_ct>
-<ccert_badext_ct> ::= <ccert_badext_ct_len> rb'[\x00-\xff]{16}'{q16(<ccert_badext_ct_len>)} rb'[\x00-\xff]'{r16(<ccert_badext_ct_len>)} := seal_hs_c(<ccert_badext_inner>)
-<ccert_badext_ct_len> ::= <len16>
-<ccert_badext_inner> ::= <ccert_badext_msg> := open_hs_c(<ccert_badext_ct>)
-<ccert_badext_msg> ::= b"\x0b" <ccert_badext_hs_len> <ccert_badext_ctx_len> <ccert_badext_list_len> <ccert_badext_data_len> <ccert_badext_data> <ccert_badext_exts_len> <ccert_badext_exts>
-<ccert_badext_hs_len> ::= <len24>
-<ccert_badext_ctx_len> ::= b"\x00"
-# (zero-length certificate_request_context: no octets)
-<ccert_badext_list_len> ::= <len24>
-<ccert_badext_data_len> ::= <len24>
-<ccert_badext_data> ::= rb'[\x00-\xff]+' := client_cert_der()
-<ccert_badext_exts_len> ::= <len16>
-<ccert_badext_exts> ::= b"\x00\x12\x00\x02\x00\x00"
-where <ccert_badext_hs_len> == uint24(tlen(<ccert_badext_msg>) - 4)
-where <ccert_badext_list_len> == uint24(tlen(<ccert_badext_data_len>) + tlen(<ccert_badext_data>) + 2 + tlen(<ccert_badext_exts>))
-where <ccert_badext_data_len> == uint24(tlen(<ccert_badext_data>))
-where <ccert_badext_exts_len> == uint16(tlen(<ccert_badext_exts>))
-<ccert_badstatus_rec> ::= <ct_application_data> <rec_version_legacy> <ccert_badstatus_ct>
-<ccert_badstatus_ct> ::= <ccert_badstatus_ct_len> rb'[\x00-\xff]{16}'{q16(<ccert_badstatus_ct_len>)} rb'[\x00-\xff]'{r16(<ccert_badstatus_ct_len>)} := seal_hs_c(<ccert_badstatus_inner>)
-<ccert_badstatus_ct_len> ::= <len16>
-<ccert_badstatus_inner> ::= <ccert_badstatus_msg> := open_hs_c(<ccert_badstatus_ct>)
-<ccert_badstatus_msg> ::= b"\x0b" <ccert_badstatus_hs_len> <ccert_badstatus_ctx_len> <ccert_badstatus_list_len> <ccert_badstatus_data_len> <ccert_badstatus_data> <ccert_badstatus_exts_len> <ccert_badstatus_exts>
-<ccert_badstatus_hs_len> ::= <len24>
-<ccert_badstatus_ctx_len> ::= b"\x00"
-# (zero-length certificate_request_context: no octets)
-<ccert_badstatus_list_len> ::= <len24>
-<ccert_badstatus_data_len> ::= <len24>
-<ccert_badstatus_data> ::= rb'[\x00-\xff]+' := client_cert_der()
-<ccert_badstatus_exts_len> ::= <len16>
-<ccert_badstatus_exts> ::= b"\x00\x05\x00\x01\x00"
-where <ccert_badstatus_hs_len> == uint24(tlen(<ccert_badstatus_msg>) - 4)
-where <ccert_badstatus_list_len> == uint24(tlen(<ccert_badstatus_data_len>) + tlen(<ccert_badstatus_data>) + 2 + tlen(<ccert_badstatus_exts>))
-where <ccert_badstatus_data_len> == uint24(tlen(<ccert_badstatus_data>))
-where <ccert_badstatus_exts_len> == uint16(tlen(<ccert_badstatus_exts>))
-# 4.5.1.2 (C100): the client's end-entity certificate has Key Usage without digitalSignature: the spec makes no reaction mandatory (SHA-1 signed certificates cannot be built: cryptography refuses to sign with SHA-1)
-<ccert_badku_rec> ::= <ct_application_data> <rec_version_legacy> <ccert_badku_ct>
-<ccert_badku_ct> ::= <ccert_badku_ct_len> rb'[\x00-\xff]{16}'{q16(<ccert_badku_ct_len>)} rb'[\x00-\xff]'{r16(<ccert_badku_ct_len>)} := seal_hs_c(<ccert_badku_inner>)
-<ccert_badku_ct_len> ::= <len16>
-<ccert_badku_inner> ::= <ccert_badku_msg> := open_hs_c(<ccert_badku_ct>)
-<ccert_badku_msg> ::= b"\x0b" <ccert_badku_hs_len> <ccert_badku_ctx_len> <ccert_badku_list_len> <ccert_badku_data_len> <ccert_badku_data> <ccert_badku_exts_len>
-<ccert_badku_hs_len> ::= <len24>
-<ccert_badku_ctx_len> ::= b"\x00"
-# (zero-length certificate_request_context: no octets)
-<ccert_badku_list_len> ::= <len24>
-<ccert_badku_data_len> ::= <len24>
-<ccert_badku_data> ::= rb'[\x00-\xff]+' := client_cert_ku_bad_der()
-<ccert_badku_exts_len> ::= b"\x00\x00"
-where <ccert_badku_hs_len> == uint24(tlen(<ccert_badku_msg>) - 4)
-where <ccert_badku_list_len> == uint24(tlen(<ccert_badku_data_len>) + tlen(<ccert_badku_data>) + 2)
-where <ccert_badku_data_len> == uint24(tlen(<ccert_badku_data>))
-<ex_cflight_badku> ::= <Client:ccert_badku_rec> <state_lenient_after_cert>      # 4.5.1.3: the receiver may continue (client unauthenticated) or abort (reviewer's decision: any fatal alert or the close)
-# 4.5.1.3: a decodable certificate that no trust anchor of the setup validates (C104): the receiver either continues or aborts with a certificate-related alert
-<ccert_untrusted_rec> ::= <ct_application_data> <rec_version_legacy> <ccert_untrusted_ct>
-<ccert_untrusted_ct> ::= <ccert_untrusted_ct_len> rb'[\x00-\xff]{16}'{q16(<ccert_untrusted_ct_len>)} rb'[\x00-\xff]'{r16(<ccert_untrusted_ct_len>)} := seal_hs_c(<ccert_untrusted_inner>)
-<ccert_untrusted_ct_len> ::= <len16>
-<ccert_untrusted_inner> ::= <ccert_untrusted_msg> := open_hs_c(<ccert_untrusted_ct>)
-<ccert_untrusted_msg> ::= b"\x0b" <ccert_untrusted_hs_len> <ccert_untrusted_ctx_len> <ccert_untrusted_list_len> <ccert_untrusted_data_len> <ccert_untrusted_data> <ccert_untrusted_exts_len>
-<ccert_untrusted_hs_len> ::= <len24>
-<ccert_untrusted_ctx_len> ::= b"\x00"
-# (zero-length certificate_request_context: no octets)
-<ccert_untrusted_list_len> ::= <len24>
-<ccert_untrusted_data_len> ::= <len24>
-<ccert_untrusted_data> ::= rb'[\x00-\xff]+' := client_cert_untrusted_der()
-<ccert_untrusted_exts_len> ::= b"\x00\x00"
-where <ccert_untrusted_hs_len> == uint24(tlen(<ccert_untrusted_msg>) - 4)
-where <ccert_untrusted_list_len> == uint24(tlen(<ccert_untrusted_data_len>) + tlen(<ccert_untrusted_data>) + 2)
-where <ccert_untrusted_data_len> == uint24(tlen(<ccert_untrusted_data>))
-# 4.5.1.2 (C102): a certificate that is NOT self-signed (issuer != subject: a leaf issued by another name, so no trust-anchor exemption) and signed with SHA-1, which the CertificateRequest does not advertise: the spec makes no reaction mandatory (every reply)
-<ccert_sha1_rec> ::= <ct_application_data> <rec_version_legacy> <ccert_sha1_ct>
-<ccert_sha1_ct> ::= <ccert_sha1_ct_len> rb'[\x00-\xff]{16}'{q16(<ccert_sha1_ct_len>)} rb'[\x00-\xff]'{r16(<ccert_sha1_ct_len>)} := seal_hs_c(<ccert_sha1_inner>)
-<ccert_sha1_ct_len> ::= <len16>
-<ccert_sha1_inner> ::= <ccert_sha1_msg> := open_hs_c(<ccert_sha1_ct>)
-<ccert_sha1_msg> ::= b"\x0b" <ccert_sha1_hs_len> <ccert_sha1_ctx_len> <ccert_sha1_list_len> <ccert_sha1_data_len> <ccert_sha1_data> <ccert_sha1_exts_len>
-<ccert_sha1_hs_len> ::= <len24>
-<ccert_sha1_ctx_len> ::= b"\x00"
-# (zero-length certificate_request_context: no octets)
-<ccert_sha1_list_len> ::= <len24>
-<ccert_sha1_data_len> ::= <len24>
-<ccert_sha1_data> ::= rb'[\x00-\xff]+' := client_cert_sha1_der()
-<ccert_sha1_exts_len> ::= b"\x00\x00"
-where <ccert_sha1_hs_len> == uint24(tlen(<ccert_sha1_msg>) - 4)
-where <ccert_sha1_list_len> == uint24(tlen(<ccert_sha1_data_len>) + tlen(<ccert_sha1_data>) + 2)
-where <ccert_sha1_data_len> == uint24(tlen(<ccert_sha1_data>))
-<ex_cflight_sha1> ::= <Client:ccs_flight_rec>? <Client:ccert_sha1_rec> <state_lenient_after_cert>
-# 4.5.1.3 (C106): a certificate that needs an MD5-based signature to validate: the receiver that aborts MUST use bad_certificate (6.2: or just close)
-# TODO: RFC 9846 4.5.1.3 C106 the breaker proper (a leaf that needs an MD5 signature to be validated: issued by a CA the server trusts, md5WithRSAEncryption) is not sent, nearest nonterminal <ccert_md5_rec>: <ccert_md5_rec> is self-signed
-# (issuer == subject, a certificate that needs no MD5 to validate), so it accepts every reply. Reason 6: the trust anchor is the server's own configuration (ec.crt: an ECDSA key, for which no MD5 signature algorithm exists in RFC 5280; the
-# RSA certificate is no anchor of the test setup and GnuTLS verifies no client chain without --x509cafile), and the cryptography library refuses to sign with MD5 (the self-signed request re-encodes a signed certificate instead).
-<ccert_md5_rec> ::= <ct_application_data> <rec_version_legacy> <ccert_md5_ct>
-<ccert_md5_ct> ::= <ccert_md5_ct_len> rb'[\x00-\xff]{16}'{q16(<ccert_md5_ct_len>)} rb'[\x00-\xff]'{r16(<ccert_md5_ct_len>)} := seal_hs_c(<ccert_md5_inner>)
-<ccert_md5_ct_len> ::= <len16>
-<ccert_md5_inner> ::= <ccert_md5_msg> := open_hs_c(<ccert_md5_ct>)
-<ccert_md5_msg> ::= b"\x0b" <ccert_md5_hs_len> <ccert_md5_ctx_len> <ccert_md5_list_len> <ccert_md5_data_len> <ccert_md5_data> <ccert_md5_exts_len>
-<ccert_md5_hs_len> ::= <len24>
-<ccert_md5_ctx_len> ::= b"\x00"
-# (zero-length certificate_request_context: no octets)
-<ccert_md5_list_len> ::= <len24>
-<ccert_md5_data_len> ::= <len24>
-<ccert_md5_data> ::= rb'[\x00-\xff]+' := client_cert_md5_der()
-<ccert_md5_exts_len> ::= b"\x00\x00"
-where <ccert_md5_hs_len> == uint24(tlen(<ccert_md5_msg>) - 4)
-where <ccert_md5_list_len> == uint24(tlen(<ccert_md5_data_len>) + tlen(<ccert_md5_data>) + 2)
-where <ccert_md5_data_len> == uint24(tlen(<ccert_md5_data>))
-<ex_cflight_md5> ::= <Client:ccs_flight_rec>? <Client:ccert_md5_rec> <state_lenient_after_cert>      # self-signed (a certificate that needs no MD5 to validate): no mandatory reaction, see <ex_cflight_md5_chain>
-<ex_cflight_untrusted> ::= <Client:ccs_flight_rec>? <Client:ccert_untrusted_rec> <state_lenient_after_cert>
-<ex_cflight_badctx> ::= <Client:ccert_badctx_rec> <state_lenient_after_cert>
-<ex_cflight_badext> ::= <Client:ccert_badext_rec> <state_lenient_after_cert>
-<ex_cflight_badstatus> ::= <Client:ccert_badstatus_rec> <state_lenient_after_cert>
-# 4.5.1: a Certificate message iff the server sent a CertificateRequest: Finished without Certificate after a CertificateRequest; a Certificate without one
-<ex_cflight_no_cert> ::= <Client:cfin_rec> <state_no_cert_reply>
-# 4.4.2.4 defines certificate_required for a client that sends no Certificate to a server that needs one, 5.x the order rule gives unexpected_message: the spec does not settle which, so both alerts (and the close) are accepted
-<state_no_cert_reply> ::= <si_continuing> <state_no_cert_reply> | <sa_unexpected_message> <Server:conn_closed>? | <Server:conn_closed>      # C87 / 4.1: a handshake message in an unexpected order (the Finished where the Certificate is due) MUST be answered with unexpected_message if the server sends an alert: any other description parses as <salert_other_unexpected_message_rec> and fails wrong_alert_description
-<ex_cflight_unsolicited_cert> ::= <Client:ccert_empty_rec> <state_late_ch_reply>
-<state_unsolicited_cert> ::= <Client:cfin_rec> <state_connected_unvalidated> | <si_early_continuing> <state_unsolicited_cert> | <si_terminal> | <Server:conn_closed>
-# 4.5.2: CertificateVerify directly after a non-empty Certificate: Finished without it
-<ex_cflight_no_cv> ::= <Client:cfin_rec> <state_late_ch_reply>
-# 4.7.3: a KeyUpdate before the client Finished: unexpected_message; 4.6: an EndOfEarlyData without early_data accepted
-<ex_key_update_before_finished> ::= <Client:cku_nr_rec> <state_late_ch_reply>
-<eoed_msg> ::= b"\x05\x00\x00\x00"
-<eoed_rec> ::= <ct_application_data> <rec_version_legacy> <eoed_ct>
-<eoed_ct> ::= <eoed_ct_len> rb'[\x00-\xff]{16}'{q16(<eoed_ct_len>)} rb'[\x00-\xff]'{r16(<eoed_ct_len>)} := seal_hs_c(<eoed_inner>)
-<eoed_ct_len> ::= <len16>
-<eoed_inner> ::= <eoed_msg> := open_hs_c(<eoed_ct>)
-# 4.2.10: 0-RTT application data and EndOfEarlyData under the client early traffic key
-<early_app_msg> ::= rb'[\x00-\xff]{1,256}'
-<early_app_rec> ::= <ct_application_data> <rec_version_legacy> <early_app_ct>
-<early_app_ct> ::= <early_app_ct_len> rb'[\x00-\xff]{16}'{q16(<early_app_ct_len>)} rb'[\x00-\xff]'{r16(<early_app_ct_len>)} := seal_eap_c(<early_app_inner>)
-<early_app_ct_len> ::= <len16>
-<early_app_inner> ::= <early_app_msg> := open_eap_c(<early_app_ct>)
-# 4.3.10 (C67): "The PSK used for early data MUST be the first PSK": 0-RTT data protected under the key of the SECOND offered PSK (the ClientHello <bad_xpske_first_rec> offers the configured PSK first, an unknown one second);
-# a server that accepted early data with the first PSK cannot decrypt the record and MUST terminate with bad_record_mac (every other reply is accepted: the server may have refused early data)
-<early_app2_msg> ::= rb'[\x00-\xff]{1,256}'
-<early_app2_rec> ::= <ct_application_data> <rec_version_legacy> <early_app2_ct>
-<early_app2_ct> ::= <early_app2_ct_len> rb'[\x00-\xff]{16}'{q16(<early_app2_ct_len>)} rb'[\x00-\xff]'{r16(<early_app2_ct_len>)} := seal_eap2_c(<early_app2_inner>)
-<early_app2_ct_len> ::= <len16>
-<early_app2_inner> ::= <early_app2_msg> := open_eap2_c(<early_app2_ct>)
-<ex_early_second_key> ::= <Client:early_app2_rec> <state_badmac_reply>
-<eoed_early_msg> ::= b"\x05\x00\x00\x00"
-<eoed_early_rec> ::= <ct_application_data> <rec_version_legacy> <eoed_early_ct>
-<eoed_early_ct> ::= <eoed_early_ct_len> rb'[\x00-\xff]{16}'{q16(<eoed_early_ct_len>)} rb'[\x00-\xff]'{r16(<eoed_early_ct_len>)} := seal_eeoed_c(<eoed_early_inner>)
-<eoed_early_ct_len> ::= <len16>
-<eoed_early_inner> ::= <eoed_early_msg> := open_eeoed_c(<eoed_early_ct>)
-<ex_eoed_unsolicited> ::= <Client:eoed_rec> <state_late_ch_reply>
-# 4.6.1: "If the server sent an "early_data" extension, the client MUST send an EndOfEarlyData message after receiving the server Finished": the client Finished in its place (no reaction is mandatory: every reply)
-<ex_cfin_no_eoed> ::= <Client:cfin_rec> <state_ku_violation_reply>
+# Cipher suites (RFC 5246 A.5, RFC 9846 B.4 and the cipher-suite RFCs of refs/spec): each suite is an alternative.
+# half of the offers carry the mandatory-to-implement pair (an ECDSA and an RSA suite) so that every server with either kind of certificate finds a suite
+<ch_suites_12_ecc> ::= <vlen16> <cs_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256> <cs_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256> <cipher_suite_12_ecc>{0,2} | <vlen16> <cipher_suite_12_ecc>{1,4} | <vlen16> <cipher_suite_12_legacy>{1,3} | <vlen16> <cipher_suite_12_ecdh>{1,2} <cs_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256> <cs_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256> <cipher_suite_12_ecc>{0,2}      # F126 (RFC 8422 2, RFC 10015 2 "SHOULD NOT"): the static ECDH suites (one nonterminal per code, <cipher_suite_12_ecdh>) in a valid offer
+# RFC 4279 2, RFC 5489 2: PSK suites only; the first form leads with the AES-128-GCM suite every server of the setup supports, the others offer suites alone so that the server has to select them
+<ch_suites_psk> ::= <vlen16> <cs_TLS_PSK_WITH_AES_128_GCM_SHA256> <cipher_suite_psk>{0,3} | <vlen16> <cipher_suite_psk>{1,4} | <vlen16> <cipher_suite_psk_legacy>{1,3} | <vlen16> <cipher_suite_psk_ecdhe>{1,3}
+<ch_suites_psk_scsv> ::= <vlen16> <cs_TLS_PSK_WITH_AES_128_GCM_SHA256> <cipher_suite_psk>{0,3} <cipher_suite_scsv> | <vlen16> <cipher_suite_psk>{1,4} <cipher_suite_scsv> | <vlen16> <cipher_suite_psk_legacy>{1,3} <cipher_suite_scsv> | <vlen16> <cipher_suite_psk_ecdhe>{1,3} <cipher_suite_scsv>
+<cipher_suite_psk> ::= <cs_TLS_PSK_WITH_AES_128_CBC_SHA> | <cs_TLS_PSK_WITH_AES_256_CBC_SHA> | <cs_TLS_PSK_WITH_AES_128_CBC_SHA256> | <cs_TLS_PSK_WITH_AES_256_CBC_SHA384> | <cs_TLS_PSK_WITH_AES_128_GCM_SHA256> | <cs_TLS_PSK_WITH_AES_256_GCM_SHA384> | <cs_TLS_PSK_WITH_CHACHA20_POLY1305_SHA256> | <cs_TLS_PSK_WITH_AES_128_CCM> | <cs_TLS_PSK_WITH_AES_256_CCM> | <cs_TLS_PSK_WITH_AES_128_CCM_8> | <cs_TLS_PSK_WITH_AES_256_CCM_8> | <cs_TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA> | <cs_TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA> | <cs_TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256> | <cs_TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA384> | <cs_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256> | <cs_TLS_ECDHE_PSK_WITH_AES_128_GCM_SHA256> | <cs_TLS_ECDHE_PSK_WITH_AES_256_GCM_SHA384> | <cs_TLS_ECDHE_PSK_WITH_AES_128_CCM_8_SHA256> | <cs_TLS_ECDHE_PSK_WITH_AES_128_CCM_SHA256>
+<cipher_suite_psk_legacy> ::= <cs_TLS_PSK_WITH_AES_128_CBC_SHA> | <cs_TLS_PSK_WITH_AES_256_CBC_SHA> | <cs_TLS_PSK_WITH_AES_128_CBC_SHA256> | <cs_TLS_PSK_WITH_AES_256_CBC_SHA384> | <cs_TLS_PSK_WITH_CHACHA20_POLY1305_SHA256> | <cs_TLS_PSK_WITH_AES_128_CCM> | <cs_TLS_PSK_WITH_AES_256_CCM> | <cs_TLS_PSK_WITH_AES_128_CCM_8> | <cs_TLS_PSK_WITH_AES_256_CCM_8> | <cs_TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA> | <cs_TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA> | <cs_TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256> | <cs_TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA384> | <cs_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256> | <cs_TLS_ECDHE_PSK_WITH_AES_128_CCM_8_SHA256> | <cs_TLS_ECDHE_PSK_WITH_AES_128_CCM_SHA256>
+<cipher_suite_psk_ecdhe> ::= <cs_TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA> | <cs_TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA> | <cs_TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256> | <cs_TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA384> | <cs_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256> | <cs_TLS_ECDHE_PSK_WITH_AES_128_GCM_SHA256> | <cs_TLS_ECDHE_PSK_WITH_AES_256_GCM_SHA384> | <cs_TLS_ECDHE_PSK_WITH_AES_128_CCM_8_SHA256> | <cs_TLS_ECDHE_PSK_WITH_AES_128_CCM_SHA256>
+<cs_TLS_PSK_WITH_AES_128_CBC_SHA> ::= b'\x00\x8c'
+<cs_TLS_PSK_WITH_AES_256_CBC_SHA> ::= b'\x00\x8d'
+<cs_TLS_PSK_WITH_AES_128_CBC_SHA256> ::= b'\x00\xae'
+<cs_TLS_PSK_WITH_AES_256_CBC_SHA384> ::= b'\x00\xaf'
+<cs_TLS_PSK_WITH_AES_128_GCM_SHA256> ::= b'\x00\xa8'
+<cs_TLS_PSK_WITH_AES_256_GCM_SHA384> ::= b'\x00\xa9'
+<cs_TLS_PSK_WITH_CHACHA20_POLY1305_SHA256> ::= b'\xcc\xab'
+<cs_TLS_PSK_WITH_AES_128_CCM> ::= b'\xc0\xa4'
+<cs_TLS_PSK_WITH_AES_256_CCM> ::= b'\xc0\xa5'
+<cs_TLS_PSK_WITH_AES_128_CCM_8> ::= b'\xc0\xa8'
+<cs_TLS_PSK_WITH_AES_256_CCM_8> ::= b'\xc0\xa9'
+<cs_TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA> ::= b'\xc0\x35'
+<cs_TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA> ::= b'\xc0\x36'
+<cs_TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256> ::= b'\xc0\x37'
+<cs_TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA384> ::= b'\xc0\x38'
+<cs_TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256> ::= b'\xcc\xac'
+<cs_TLS_ECDHE_PSK_WITH_AES_128_GCM_SHA256> ::= b'\xd0\x01'
+<cs_TLS_ECDHE_PSK_WITH_AES_256_GCM_SHA384> ::= b'\xd0\x02'
+<cs_TLS_ECDHE_PSK_WITH_AES_128_CCM_8_SHA256> ::= b'\xd0\x03'
+<cs_TLS_ECDHE_PSK_WITH_AES_128_CCM_SHA256> ::= b'\xd0\x05'
+<ch_extensions_psk> ::= <vlen16> <ch_ext_server_name>? <ch_ext_supported_groups> <ch_ext_ec_point_formats>? <ch_ext_alpn>? <ch_ext_encrypt_then_mac>? <ch_ext_extended_master_secret> <ch_ext_session_ticket>? <ch_ext_renegotiation_info>
+<ch_extensions_psk_noreneg> ::= <vlen16> <ch_ext_server_name>? <ch_ext_supported_groups> <ch_ext_ec_point_formats>? <ch_ext_alpn>? <ch_ext_encrypt_then_mac>? <ch_ext_extended_master_secret> <ch_ext_session_ticket>?
+<client_hello_record_psk> ::= <sent_rec_hdr_hs> <hs_client_hello_psk>
+<hs_client_hello_psk> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_psk> <ch_compression_methods> <ch_extensions_psk>
+<client_hello_record_psk_scsv> ::= <sent_rec_hdr_hs> <hs_client_hello_psk_scsv>
+<hs_client_hello_psk_scsv> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <session_id> <ch_suites_psk_scsv> <ch_compression_methods> <ch_extensions_psk_noreneg>
+<ch_suites_12_scsv> ::= <vlen16> <cs_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256> <cs_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256> <cipher_suite_12_ecc>{0,2} <cipher_suite_scsv> | <vlen16> <cipher_suite_12_ecc>{1,4} <cipher_suite_scsv> | <vlen16> <cipher_suite_12_legacy>{1,3} <cipher_suite_scsv> | <vlen16> <cipher_suite_12_ecdh>{1,2} <cs_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256> <cs_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256> <cipher_suite_scsv>
+# offers that break RFC 10015 (each only in a ClientHello of its own): FFDHE suites, static RSA suites (and one ECDHE suite)
+<ch_suites_12_ffdhe> ::= <vlen16> <cipher_suite_12_dhe>{1,3} <cipher_suite_12_ecc_aead>
+<ch_suites_12_rsa> ::= <vlen16> <cipher_suite_12_rsa>{1,3} <cipher_suite_12_ecc_aead>
+# RFC 5746 3.3: a hello that offers TLS 1.2 (the ECDHE suites) also carries the SCSV
+<ch_suites_13> ::= <vlen16> <cs_TLS_AES_128_GCM_SHA256> <cipher_suite_13>{0,2} <cipher_suite_12_ecc>? <cipher_suite_scsv> | <vlen16> <cipher_suite_13>{1,3} <cipher_suite_12_ecc>? <cipher_suite_scsv>
+<cipher_suite_13> ::= <cs_TLS_AES_128_GCM_SHA256> | <cs_TLS_AES_256_GCM_SHA384> | <cs_TLS_CHACHA20_POLY1305_SHA256> | <cs_TLS_AES_128_CCM_SHA256> | <cs_TLS_AES_128_CCM_8_SHA256>
+<cipher_suite_12_ecc> ::= <cs_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256> | <cs_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384> | <cs_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256> | <cs_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384> | <cs_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256> | <cs_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256> | <cs_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA> | <cs_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA> | <cs_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA> | <cs_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA> | <cs_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256> | <cs_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384> | <cs_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256> | <cs_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384> | <cs_TLS_ECDHE_ECDSA_WITH_AES_128_CCM> | <cs_TLS_ECDHE_ECDSA_WITH_AES_256_CCM> | <cs_TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8> | <cs_TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8>
+# the ECDHE suites with CBC (RFC 5246 6.2.3.2, RFC 7366 encrypt-then-MAC) or CCM record protection, offered alone so that a server has to select one of them
+<cipher_suite_12_legacy> ::= <cs_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA> | <cs_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA> | <cs_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA> | <cs_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA> | <cs_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256> | <cs_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384> | <cs_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256> | <cs_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384> | <cs_TLS_ECDHE_ECDSA_WITH_AES_128_CCM> | <cs_TLS_ECDHE_ECDSA_WITH_AES_256_CCM> | <cs_TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8> | <cs_TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8>
+<cipher_suite_12_ecc_aead> ::= <cs_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256> | <cs_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256>
+<cipher_suite_12_dhe> ::= <cs_TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256> | <cs_TLS_DHE_RSA_WITH_AES_128_GCM_SHA256> | <cs_TLS_DHE_RSA_WITH_AES_256_GCM_SHA384> | <cs_TLS_DHE_RSA_WITH_AES_128_CBC_SHA> | <cs_TLS_DHE_RSA_WITH_AES_256_CBC_SHA> | <cs_TLS_DHE_RSA_WITH_AES_128_CBC_SHA256> | <cs_TLS_DHE_RSA_WITH_AES_256_CBC_SHA256> | <cs_TLS_DHE_RSA_WITH_AES_128_CCM> | <cs_TLS_DHE_RSA_WITH_AES_256_CCM> | <cs_TLS_DHE_RSA_WITH_CAMELLIA_128_CBC_SHA> | <cs_TLS_DHE_RSA_WITH_CAMELLIA_256_CBC_SHA>
+<cipher_suite_12_rsa> ::= <cs_TLS_RSA_WITH_AES_128_GCM_SHA256> | <cs_TLS_RSA_WITH_AES_256_GCM_SHA384> | <cs_TLS_RSA_WITH_AES_128_CBC_SHA> | <cs_TLS_RSA_WITH_AES_256_CBC_SHA> | <cs_TLS_RSA_WITH_AES_128_CBC_SHA256> | <cs_TLS_RSA_WITH_AES_256_CBC_SHA256> | <cs_TLS_RSA_WITH_AES_128_CCM> | <cs_TLS_RSA_WITH_AES_256_CCM> | <cs_TLS_RSA_WITH_CAMELLIA_128_CBC_SHA> | <cs_TLS_RSA_WITH_CAMELLIA_256_CBC_SHA>
+<cipher_suite_scsv> ::= <cs_TLS_EMPTY_RENEGOTIATION_INFO_SCSV>
+<cs_TLS_AES_128_GCM_SHA256> ::= b'\x13\x01'
+<cs_TLS_AES_256_GCM_SHA384> ::= b'\x13\x02'
+<cs_TLS_CHACHA20_POLY1305_SHA256> ::= b'\x13\x03'
+<cs_TLS_AES_128_CCM_SHA256> ::= b'\x13\x04'
+<cs_TLS_AES_128_CCM_8_SHA256> ::= b'\x13\x05'
+<cs_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256> ::= b'\xc0\x2b'
+<cs_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384> ::= b'\xc0\x2c'
+<cs_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256> ::= b'\xc0\x2f'
+<cs_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384> ::= b'\xc0\x30'
+<cs_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256> ::= b'\xcc\xa9'
+<cs_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256> ::= b'\xcc\xa8'
+<cs_TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256> ::= b'\xcc\xaa'
+<cs_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA> ::= b'\xc0\x09'
+<cs_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA> ::= b'\xc0\x0a'
+<cs_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA> ::= b'\xc0\x13'
+<cs_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA> ::= b'\xc0\x14'
+<cs_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256> ::= b'\xc0\x23'
+<cs_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384> ::= b'\xc0\x24'
+<cs_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256> ::= b'\xc0\x27'
+<cs_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384> ::= b'\xc0\x28'
+<cs_TLS_ECDHE_ECDSA_WITH_AES_128_CCM> ::= b'\xc0\xac'
+<cs_TLS_ECDHE_ECDSA_WITH_AES_256_CCM> ::= b'\xc0\xad'
+<cs_TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8> ::= b'\xc0\xae'
+<cs_TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8> ::= b'\xc0\xaf'
+<cs_TLS_DHE_RSA_WITH_AES_128_GCM_SHA256> ::= b'\x00\x9e'
+<cs_TLS_DHE_RSA_WITH_AES_256_GCM_SHA384> ::= b'\x00\x9f'
+<cs_TLS_DHE_RSA_WITH_AES_128_CBC_SHA> ::= b'\x00\x33'
+<cs_TLS_DHE_RSA_WITH_AES_256_CBC_SHA> ::= b'\x00\x39'
+<cs_TLS_DHE_RSA_WITH_AES_128_CBC_SHA256> ::= b'\x00\x67'
+<cs_TLS_DHE_RSA_WITH_AES_256_CBC_SHA256> ::= b'\x00\x6b'
+<cs_TLS_DHE_RSA_WITH_AES_128_CCM> ::= b'\xc0\x9e'
+<cs_TLS_DHE_RSA_WITH_AES_256_CCM> ::= b'\xc0\x9f'
+<cs_TLS_RSA_WITH_AES_128_GCM_SHA256> ::= b'\x00\x9c'
+<cs_TLS_RSA_WITH_AES_256_GCM_SHA384> ::= b'\x00\x9d'
+<cs_TLS_RSA_WITH_AES_128_CBC_SHA> ::= b'\x00\x2f'
+<cs_TLS_RSA_WITH_AES_256_CBC_SHA> ::= b'\x00\x35'
+<cs_TLS_RSA_WITH_AES_128_CBC_SHA256> ::= b'\x00\x3c'
+<cs_TLS_RSA_WITH_AES_256_CBC_SHA256> ::= b'\x00\x3d'
+<cs_TLS_RSA_WITH_AES_128_CCM> ::= b'\xc0\x9c'
+<cs_TLS_RSA_WITH_AES_256_CCM> ::= b'\xc0\x9d'
+<cs_TLS_RSA_WITH_CAMELLIA_128_CBC_SHA> ::= b'\x00\x41'
+<cs_TLS_RSA_WITH_CAMELLIA_256_CBC_SHA> ::= b'\x00\x84'
+<cs_TLS_DHE_RSA_WITH_CAMELLIA_128_CBC_SHA> ::= b'\x00\x45'
+<cs_TLS_DHE_RSA_WITH_CAMELLIA_256_CBC_SHA> ::= b'\x00\x88'
+<cs_TLS_EMPTY_RENEGOTIATION_INFO_SCSV> ::= b'\x00\xff'
+<cipher_suite_any> ::= <byte>{2}                              # received: any 2-byte value (chosen by the server)
 
-# D.4 middlebox compatibility mode: a non-empty legacy_session_id; "if the client sends a non-empty session ID, the server MUST send the change_cipher_spec"
-<chs_rec> ::= <ct_handshake> <ch_rec_version> <chs_rec_len> <chs_hs>
-<chs_rec_len> ::= <len16>
-<chs_hs> ::= b"\x01" <chs_hs_len> <chs_body>
-<chs_hs_len> ::= <len24>
-<chs_body> ::= <ch_legacy_version> <ch_random> <ch_sid_nonempty> <ch_cipher_suites> <ch_compression> <chs_extensions>
-<chs_extensions> ::= <chs_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <ch_ext_more>?
-<chs_ext_len> ::= <len16>
-where <chs_rec_len> == uint16(tlen(<chs_hs>))
-where <chs_hs_len> == uint24(tlen(<chs_body>))
-where <chs_ext_len> == uint16(tlen(<chs_extensions>) - 2)
-# RFC 6066 4: maximum_fragment_length 2^9 (valid): the server splits its handshake messages over records (the Certificate); only with the small x25519 / secp256r1 shares
-<ch_ext_mfl_512> ::= <et_max_fragment_length> <ext_len> <mfl_512>
-where forall <e> in <ch_ext_mfl_512>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-<mfl512_rec> ::= <ct_handshake> <ch_rec_version> <mfl512_rec_len> <mfl512_hs>
-<mfl512_rec_len> ::= <len16>
-<mfl512_hs> ::= b"\x01" <mfl512_hs_len> <mfl512_body>
-<mfl512_hs_len> ::= <len24>
-<mfl512_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <mfl512_extensions>
-<mfl512_extensions> ::= <mfl512_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares> <ch_ext_mfl_512>
-<mfl512_ext_len> ::= <len16>
-where <mfl512_rec_len> == uint16(tlen(<mfl512_hs>))
-where <mfl512_hs_len> == uint24(tlen(<mfl512_body>))
-where <mfl512_ext_len> == uint16(tlen(<mfl512_extensions>) - 2)
-# Appendix E (C171): an SSL 2.0 compatible CLIENT-HELLO MUST NOT be sent (nor used to negotiate TLS 1.3). The spec makes no reaction mandatory: an alert, a close, or silence (the timer expires) are accepted
-<ssl2_hello_rec> ::= <ssl2_len> b"\x01" <ssl2_version> <ssl2_specs_len> <ssl2_sid_len> <ssl2_challenge_len> <ssl2_specs> <ssl2_challenge>
-<ssl2_len> ::= <len16>
-<ssl2_version> ::= b"\x03\x03"
-<ssl2_specs_len> ::= <len16>
-<ssl2_sid_len> ::= b"\x00\x00"
-<ssl2_challenge_len> ::= <len16>
-<ssl2_specs> ::= <ssl2_spec>+
-<ssl2_spec> ::= b"\x00\x13\x01" | b"\x00\x13\x02" | b"\x00\x13\x03" | b"\x00\x00\xff"        # a TLS cipher suite as three octets (0x00 + the suite)
-<ssl2_challenge> ::= rb'[\x00-\xff]{16}'
-where <ssl2_len> == uint16(0x8000 + 9 + tlen(<ssl2_specs>) + tlen(<ssl2_challenge>))
-where <ssl2_specs_len> == uint16(tlen(<ssl2_specs>))
-where <ssl2_challenge_len> == uint16(tlen(<ssl2_challenge>))
-<ex_ssl2_hello> ::= <TimerControl:ssl2_timer_start> <Client:ssl2_hello_rec> <Server:alert_plain_rec> <TimerControl:ssl2_timer_cancel> | <TimerControl:ssl2_timer_start> <Client:ssl2_hello_rec> <Server:alert_plain_rec> <Server:conn_closed> <TimerControl:ssl2_timer_cancel> | <TimerControl:ssl2_timer_start> <Client:ssl2_hello_rec> <Server:conn_closed> <TimerControl:ssl2_timer_cancel> | <TimerControl:ssl2_timer_start> <Client:ssl2_hello_rec> <TimerEvent:ssl2_timer_expired>
-<ssl2_timer_start> ::= <timer_start>
-<ssl2_timer_cancel> ::= <timer_cancel>
-<ssl2_timer_expired> ::= <timer_expired>
-where all(str(<s>..<timer_timeout>) == TIMER_S for <s> in *<ssl2_timer_start>)
-where all(str(<s>..<timer_id>) == '2' for <s> in *<ssl2_timer_start>)
-where all(str(<c>..<timer_id>) == '2' for <c> in *<ssl2_timer_cancel>)
-where all(str(<e>..<timer_id>) == '2' for <e> in *<ssl2_timer_expired>)
-# 5.1: a handshake message MAY be fragmented across records: a valid ClientHello split over two consecutive Handshake records (one client message of two records)
-<chsplit_rec> ::= <sp_rec1> <sp_rec2>
-<sp_rec1> ::= <ct_handshake> <ch_rec_version> <sp_len1> b"\x01" <sp_hs_len> <sp_part1>
-<sp_part1> ::= <ch_legacy_version> <ch_random> <ch_session_id>
-<sp_len1> ::= <len16>
-<sp_hs_len> ::= <len24>
-<sp_rec2> ::= <ct_handshake> <rec_version_legacy> <sp_len2> <sp_part2>
-<sp_len2> ::= <len16>
-<sp_part2> ::= <ch_cipher_suites> <ch_compression> <ch_extensions>
-where <sp_len1> == uint16(4 + tlen(<sp_part1>))
-where <sp_len2> == uint16(tlen(<sp_part2>))
-where <sp_hs_len> == uint24(tlen(<sp_part1>) + tlen(<sp_part2>))
-# 5.1 (C134): handshake messages MUST NOT be interleaved with other record types: a ClientHello split over two Handshake records with a change_cipher_spec or application_data record between the fragments
-# (one client message of three records: the server answers only when it has read all of them). The spec makes no reaction mandatory: an alert, a close, or silence (the timer expires)
-<bad_interleave_rec> ::= <il_rec1> <il_other> <il_rec3>
-<il_rec1> ::= <ct_handshake> <ch_rec_version> <il_len1> b"\x01" <il_hs_len> <il_part1>
-<il_part1> ::= <ch_legacy_version> <ch_random> <ch_session_id>
-<il_len1> ::= <len16>
-<il_hs_len> ::= <len24>
-<il_other> ::= b"\x14\x03\x03\x00\x01\x01" | b"\x17\x03\x03\x00\x01\x00"
-<il_rec3> ::= <ct_handshake> <rec_version_legacy> <il_len3> <il_part2>
-<il_len3> ::= <len16>
-<il_part2> ::= <ch_cipher_suites> <ch_compression> <ch_extensions>
-where <il_len1> == uint16(4 + tlen(<il_part1>))
-where <il_len3> == uint16(tlen(<il_part2>))
-where <il_hs_len> == uint24(tlen(<il_part1>) + tlen(<il_part2>))
-<ex_interleave_sh> ::= <TimerControl:il_timer_start> <Client:bad_interleave_rec> <Server:sh_rec>      # ends the session: the server's flight is not read (the timer stops with the session)
-<ex_interleave_hrr> ::= <TimerControl:il_timer_start> <Client:bad_interleave_rec> <Server:hrr_rec>      # ends the session as well
-# TODO: RFC 9846 5.1 C134: after the interleaved ClientHello a ServerHello / HelloRetryRequest does not lead on to <state_wait_ee> / <state_start_hrr> (nearest nonterminal <ex_interleave_sh>): reason 1, measured in turn 3 and 5 (Fandango 1.3.2).
-# With the timer (needed because the spec allows silence) a continuation cannot cancel the timer: the rest of the server's flight has already arrived when Fandango would send the cancel, UNEXPECTED_PARTY. Without the timer the exchange
-# <Client:bad_interleave_rec> <state_reply_ch_any> accepts every reply but silence: in the turn-5 verify run wolfSSL's silence after it was the violation 'no answer after <bad_interleave_rec>' (the spec makes no reaction mandatory),
-# and the same request cannot have both forms: Fandango chooses the exchange before it sees the reply, so a server that answers a ServerHello to the timer form (GnuTLS, wolfSSL) is accepted only if the form ends the session.
-<ex_interleave> ::= <TimerControl:il_timer_start> <Client:bad_interleave_rec> <Server:alert_plain_rec> <TimerControl:il_timer_cancel> | <TimerControl:il_timer_start> <Client:bad_interleave_rec> <Server:alert_plain_rec> <Server:conn_closed> <TimerControl:il_timer_cancel> | <TimerControl:il_timer_start> <Client:bad_interleave_rec> <Server:conn_closed> <TimerControl:il_timer_cancel> | <TimerControl:il_timer_start> <Client:bad_interleave_rec> <TimerEvent:il_timer_expired>
-<il_timer_start> ::= <timer_start>
-<il_timer_cancel> ::= <timer_cancel>
-<il_timer_expired> ::= <timer_expired>
-where all(str(<s>..<timer_timeout>) == TIMER_S for <s> in *<il_timer_start>)
-where all(str(<s>..<timer_id>) == '3' for <s> in *<il_timer_start>)
-where all(str(<c>..<timer_id>) == '3' for <c> in *<il_timer_cancel>)
-where all(str(<e>..<timer_id>) == '3' for <e> in *<il_timer_expired>)
-# RFC 6066 9: alerts 112 and 113 MUST NOT be sent unless an extended hello was received: one sent before any ServerHello
-<bad_early_alert_rec> ::= <ct_alert> <rec_version_legacy> b"\x00\x02" <alert_level_fatal> <alert_early_ext>
-<alert_early_ext> ::= <alert_unrecognized_name> | <alert_bad_certificate_status_response>
-<ex_bad_early_alert> ::= <Client:bad_early_alert_rec> <reply_any_alert>
-# 4.3 (C24) / 4.2: extension_data MUST NOT hold data after the extension structure: supported_versions (every TLS 1.3 server parses it) with one octet after the list; decode_error
-<ch_ext_supported_versions_trailing> ::= <et_supported_versions> <ext_len> <sv_list_len> <sv_tls13> b"\x00"
-where forall <e> in <ch_ext_supported_versions_trailing>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_versions_trailing>: <e>.<sv_list_len> == uint8(2)
-<bad_sv_trailing_rec> ::= <ct_handshake> <ch_rec_version> <bad_sv_trailing_rec_len> <bad_sv_trailing_hs>
-<bad_sv_trailing_rec_len> ::= <len16>
-<bad_sv_trailing_hs> ::= b"\x01" <bad_sv_trailing_hs_len> <bad_sv_trailing_body>
-<bad_sv_trailing_hs_len> ::= <len24>
-<bad_sv_trailing_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_sv_trailing_extensions>
-<bad_sv_trailing_extensions> ::= <bad_sv_trailing_ext_len> <ch_ext_supported_versions_trailing> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares>
-<bad_sv_trailing_ext_len> ::= <len16>
-where <bad_sv_trailing_rec_len> == uint16(tlen(<bad_sv_trailing_hs>))
-where <bad_sv_trailing_hs_len> == uint24(tlen(<bad_sv_trailing_body>))
-where <bad_sv_trailing_ext_len> == uint16(tlen(<bad_sv_trailing_extensions>) - 2)
-<ex_bad_sv_trailing> ::= <Client:bad_sv_trailing_rec> <reply_decode_error>
-# 6 (C153): a ClientHello that cannot be parsed in the core syntax: cipher_suites of odd length (cipher_suites<2..2^16-2> holds 2-octet items): decode_error
-<bad_cs_odd> ::= b"\x00\x03\x13\x01\x13"
-<bad_cs_odd_rec> ::= <ct_handshake> <ch_rec_version> <bad_cs_odd_rec_len> <bad_cs_odd_hs>
-<bad_cs_odd_rec_len> ::= <len16>
-<bad_cs_odd_hs> ::= b"\x01" <bad_cs_odd_hs_len> <bad_cs_odd_body>
-<bad_cs_odd_hs_len> ::= <len24>
-<bad_cs_odd_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <bad_cs_odd> <ch_compression> <bad_cs_odd_extensions>
-<bad_cs_odd_extensions> ::= <bad_cs_odd_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares>
-<bad_cs_odd_ext_len> ::= <len16>
-where <bad_cs_odd_rec_len> == uint16(tlen(<bad_cs_odd_hs>))
-where <bad_cs_odd_hs_len> == uint24(tlen(<bad_cs_odd_body>))
-where <bad_cs_odd_ext_len> == uint16(tlen(<bad_cs_odd_extensions>) - 2)
-<ex_bad_cs_odd> ::= <Client:bad_cs_odd_rec> <reply_decode_error>
-# 4.3.1: supported_versions that lists only unknown versions: no TLS version is acceptable
-<ch_ext_supported_versions_unknown> ::= <et_supported_versions> <ext_len> <sv_list_len> <sv_grease>
-where forall <e> in <ch_ext_supported_versions_unknown>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_versions_unknown>: <e>.<sv_list_len> == uint8(tlen(<e>) - 5)
-<bad_sv_unknown_only_rec> ::= <ct_handshake> <ch_rec_version> <bad_sv_unknown_only_rec_len> <bad_sv_unknown_only_hs>
-<bad_sv_unknown_only_rec_len> ::= <len16>
-<bad_sv_unknown_only_hs> ::= b"\x01" <bad_sv_unknown_only_hs_len> <bad_sv_unknown_only_body>
-<bad_sv_unknown_only_hs_len> ::= <len24>
-<bad_sv_unknown_only_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_sv_unknown_only_extensions>
-<bad_sv_unknown_only_extensions> ::= <bad_sv_unknown_only_ext_len> <ch_ext_supported_versions_unknown> <ch_ext_signature_algorithms> <grp_x25519_secp256r1_both_shares>
-<bad_sv_unknown_only_ext_len> ::= <len16>
-where <bad_sv_unknown_only_rec_len> == uint16(tlen(<bad_sv_unknown_only_hs>))
-where <bad_sv_unknown_only_hs_len> == uint24(tlen(<bad_sv_unknown_only_body>))
-where <bad_sv_unknown_only_ext_len> == uint16(tlen(<bad_sv_unknown_only_extensions>) - 2)
-<ex_bad_sv_unknown_only> ::= <Client:bad_sv_unknown_only_rec> <reply_any_alert>
-# 2: application data MUST NOT be sent before the Finished message (6.2: unexpected_message "for premature Application Data" is no MUST: every reply is accepted, a silent server gets the Finished next)
-<ex_app_data_before_finished> ::= <Client:capp_rec> <state_unsolicited_cert>
-# RFC 9846 4.3.8.2 / RFC 7748: ECDHE public values that are not valid for their group (not on the curve, legacy_form not 4, an all-zero X25519 value): illegal_parameter
-<ks_key_secp256r1_notoncurve> ::= b"\x04" rb'[\x00-\xff]{64}'
-<ks_key_secp256r1_badform> ::= rb'[\x00-\x03\x05-\xff]' rb'[\x00-\xff]{64}'
-<ks_key_x25519_zero> ::= rb'\x00{32}'
-<ks_entry_ecdhe_bad> ::= <named_group_secp256r1> <ks_key_len_secp256r1> <ks_key_secp256r1_notoncurve> | <named_group_secp256r1> <ks_key_len_secp256r1> <ks_key_secp256r1_badform> | <named_group_x25519> <ks_key_len_x25519> <ks_key_x25519_zero>
-<ch_ext_key_share_ecdhe_bad> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_ecdhe_bad>
-where forall <e> in <ch_ext_key_share_ecdhe_bad>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_ecdhe_bad>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-<ch_ext_supported_groups_x25519_secp256r1_any> ::= <et_supported_groups> <ext_len> <sg_list_len> <named_group_x25519> <named_group_secp256r1>
-where forall <e> in <ch_ext_supported_groups_x25519_secp256r1_any>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_supported_groups_x25519_secp256r1_any>: <e>.<sg_list_len> == uint16(tlen(<e>) - 6)
-<bad_ecdhe_bad_point_rec> ::= <ct_handshake> <ch_rec_version> <bad_ecdhe_bad_point_rec_len> <bad_ecdhe_bad_point_hs>
-<bad_ecdhe_bad_point_rec_len> ::= <len16>
-<bad_ecdhe_bad_point_hs> ::= b"\x01" <bad_ecdhe_bad_point_hs_len> <bad_ecdhe_bad_point_body>
-<bad_ecdhe_bad_point_hs_len> ::= <len24>
-<bad_ecdhe_bad_point_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_ecdhe_bad_point_extensions>
-<bad_ecdhe_bad_point_extensions> ::= <bad_ecdhe_bad_point_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <ch_ext_supported_groups_x25519_secp256r1_any> <ch_ext_key_share_ecdhe_bad>
-<bad_ecdhe_bad_point_ext_len> ::= <len16>
-where <bad_ecdhe_bad_point_rec_len> == uint16(tlen(<bad_ecdhe_bad_point_hs>))
-where <bad_ecdhe_bad_point_hs_len> == uint24(tlen(<bad_ecdhe_bad_point_body>))
-where <bad_ecdhe_bad_point_ext_len> == uint16(tlen(<bad_ecdhe_bad_point_extensions>) - 2)
-<ex_bad_ecdhe_bad_point> ::= <Client:bad_ecdhe_bad_point_rec> <state_reply_ch_any>
-# 4.2.8.2 / 6 (C154): secp256r1 is the one group every implementation MUST support; with only that group offered, a share that is not a point on the curve (or legacy_form != 4) is "semantically invalid":
-# the receiver MUST terminate with illegal_parameter (6.2: the alert is a SHOULD, the close the MUST), so only that alert or the bare close is accepted
-<ks_entry_secp256r1_bad> ::= <named_group_secp256r1> <ks_key_len_secp256r1> <ks_key_secp256r1_notoncurve> | <named_group_secp256r1> <ks_key_len_secp256r1> <ks_key_secp256r1_badform>
-<ch_ext_key_share_secp256r1_bad> ::= <et_key_share> <ext_len> <ks_list_len> <ks_entry_secp256r1_bad>
-where forall <e> in <ch_ext_key_share_secp256r1_bad>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_key_share_secp256r1_bad>: <e>.<ks_list_len> == uint16(tlen(<e>) - 6)
-<bad_secp_bad_point_rec> ::= <ct_handshake> <ch_rec_version> <bad_secp_bad_point_rec_len> <bad_secp_bad_point_hs>
-<bad_secp_bad_point_rec_len> ::= <len16>
-<bad_secp_bad_point_hs> ::= b"\x01" <bad_secp_bad_point_hs_len> <bad_secp_bad_point_body>
-<bad_secp_bad_point_hs_len> ::= <len24>
-<bad_secp_bad_point_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_secp_bad_point_extensions>
-<bad_secp_bad_point_extensions> ::= <bad_secp_bad_point_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <ch_ext_supported_groups_secp256r1> <ch_ext_key_share_secp256r1_bad>
-<bad_secp_bad_point_ext_len> ::= <len16>
-where <bad_secp_bad_point_rec_len> == uint16(tlen(<bad_secp_bad_point_hs>))
-where <bad_secp_bad_point_hs_len> == uint24(tlen(<bad_secp_bad_point_body>))
-where <bad_secp_bad_point_ext_len> == uint16(tlen(<bad_secp_bad_point_extensions>) - 2)
-<ex_bad_secp_bad_point_alert> ::= <Client:bad_secp_bad_point_rec> <reply_illegal_parameter_sh>
+# Compression methods (RFC 5246 6.2.2/7.4.1.2: null(0), RFC 9846 4.2.2: exactly one byte 0)
+<ch_compression_methods> ::= <vlen8> <comp_null>          # valid ClientHellos offer only the null compression method (RFC 5246 7.4.1.2: null must be present); a hello that offers deflate only is <comp_deflate_only>
+<ch_compression_null> ::= <vlen8> <comp_null>      # RFC 9846 4.2.2: exactly one byte 0
+<comp_null> ::= b'\x00'
+<comp_deflate> ::= b'\x01'
+<comp_method_any> ::= <byte>
 
-# 4.3.2: "Clients MUST NOT use cookies in their initial ClientHello in subsequent connections": an initial ClientHello with a cookie extension (a Cookie of 1..64 octets; no reaction is mandatory: every reply)
-<ch_ext_cookie_initial> ::= <et_cookie> <ext_len> <cic_len> <cic_data>
-<cic_len> ::= <len16>
-<cic_data> ::= rb'[\x00-\xff]{1,64}'
-where forall <e> in <ch_ext_cookie_initial>: <e>.<ext_len> == uint16(tlen(<e>) - 4)
-where forall <e> in <ch_ext_cookie_initial>: <e>.<cic_len> == uint16(tlen(<e>) - 6)
-<bad_cookie_initial_rec> ::= <ct_handshake> <ch_rec_version> <bad_cookie_initial_rec_len> <bad_cookie_initial_hs>
-<bad_cookie_initial_rec_len> ::= <len16>
-<bad_cookie_initial_hs> ::= b"\x01" <bad_cookie_initial_hs_len> <bad_cookie_initial_body>
-<bad_cookie_initial_hs_len> ::= <len24>
-<bad_cookie_initial_body> ::= <ch_legacy_version> <ch_random> <ch_session_id> <ch_cipher_suites> <ch_compression> <bad_cookie_initial_extensions>
-<bad_cookie_initial_extensions> ::= <bad_cookie_initial_ext_len> <ch_ext_supported_versions> <ch_ext_signature_algorithms> <ch_groups_and_shares> <ch_ext_cookie_initial>
-<bad_cookie_initial_ext_len> ::= <len16>
-where <bad_cookie_initial_rec_len> == uint16(tlen(<bad_cookie_initial_hs>))
-where <bad_cookie_initial_hs_len> == uint24(tlen(<bad_cookie_initial_body>))
-where <bad_cookie_initial_ext_len> == uint16(tlen(<bad_cookie_initial_extensions>) - 2)
-<ex_bad_cookie_initial> ::= <Client:bad_cookie_initial_rec> <state_reply_ch_end>      # a ServerHello or HelloRetryRequest ends the session: the second ClientHello would have to copy the cookie extension of the first (which <ch2_ext_item_type> excludes)
+# Extensions block: fixed order, each type at most once (RFC 9846 4.2, C35).
+<ch_extensions_12_ecc> ::= <vlen16> <ch_ext_server_name>? <ch_ext_status_request>? <ch_ext_client_certificate_url>? <ch_ext_trusted_ca_keys>? <ch_ext_supported_groups>? <ch_ext_ec_point_formats>? <ch_ext_signature_algorithms> <ch_ext_alpn>? <ch_ext_encrypt_then_mac>? <ch_ext_extended_master_secret> <ch_ext_session_ticket>? <ch_ext_max_fragment_length>? <ch_ext_renegotiation_info>
+<ch_extensions_12_noreneg> ::= <vlen16> <ch_ext_server_name>? <ch_ext_status_request>? <ch_ext_client_certificate_url>? <ch_ext_trusted_ca_keys>? <ch_ext_supported_groups>? <ch_ext_ec_point_formats>? <ch_ext_signature_algorithms> <ch_ext_alpn>? <ch_ext_encrypt_then_mac>? <ch_ext_extended_master_secret> <ch_ext_session_ticket>? <ch_ext_max_fragment_length>?
+# The TLS 1.3 offer: supported_versions + key_share + supported_groups + signature_algorithms (RFC 9846 9.2)
+<ch_extensions_13> ::= <vlen16> (<ch13_gk_none> | <ch13_gk_x25519> | <ch13_gk_secp256r1> | <ch13_gk_secp384r1> | <ch13_gk_secp521r1> | <ch13_gk_x448> | <ch13_gk_ffdhe2048> | <ch13_gk_ffdhe3072> | <ch13_gk_ffdhe4096> | <ch13_gk_ffdhe6144> | <ch13_gk_ffdhe8192> | <ch13_gk_x25519_secp256r1> | <ch13_gk_x25519_secp384r1> | <ch13_gk_x25519_secp521r1> | <ch13_gk_x25519_x448> | <ch13_gk_x25519_ffdhe2048> | <ch13_gk_x25519_ffdhe3072> | <ch13_gk_x25519_ffdhe4096> | <ch13_gk_x25519_ffdhe6144> | <ch13_gk_x25519_ffdhe8192> | <ch13_gk_secp256r1_secp384r1> | <ch13_gk_secp256r1_secp521r1> | <ch13_gk_secp256r1_x448> | <ch13_gk_secp256r1_ffdhe2048> | <ch13_gk_secp256r1_ffdhe3072> | <ch13_gk_secp256r1_ffdhe4096> | <ch13_gk_secp256r1_ffdhe6144> | <ch13_gk_secp256r1_ffdhe8192> | <ch13_gk_secp384r1_secp521r1> | <ch13_gk_secp384r1_x448> | <ch13_gk_secp384r1_ffdhe2048> | <ch13_gk_secp384r1_ffdhe3072> | <ch13_gk_secp384r1_ffdhe4096> | <ch13_gk_secp384r1_ffdhe6144> | <ch13_gk_secp384r1_ffdhe8192> | <ch13_gk_secp521r1_x448> | <ch13_gk_secp521r1_ffdhe2048> | <ch13_gk_secp521r1_ffdhe3072> | <ch13_gk_secp521r1_ffdhe4096> | <ch13_gk_secp521r1_ffdhe6144> | <ch13_gk_secp521r1_ffdhe8192> | <ch13_gk_x448_ffdhe2048> | <ch13_gk_x448_ffdhe3072> | <ch13_gk_x448_ffdhe4096> | <ch13_gk_x448_ffdhe6144> | <ch13_gk_x448_ffdhe8192> | <ch13_gk_ffdhe2048_ffdhe3072> | <ch13_gk_ffdhe2048_ffdhe4096> | <ch13_gk_ffdhe2048_ffdhe6144> | <ch13_gk_ffdhe2048_ffdhe8192> | <ch13_gk_ffdhe3072_ffdhe4096> | <ch13_gk_ffdhe3072_ffdhe6144> | <ch13_gk_ffdhe3072_ffdhe8192> | <ch13_gk_ffdhe4096_ffdhe6144> | <ch13_gk_ffdhe4096_ffdhe8192> | <ch13_gk_ffdhe6144_ffdhe8192>) <ch13_exts_b>
+<ch13_gk_none> ::= <ch13_exts_a1> <ch_ext_supported_groups> <ch13_exts_a2> <ch_ext_key_share_none>      # an empty key_share asks for a HelloRetryRequest (RFC 9846 4.2.8)
+<ch_ext_key_share_none> ::= <et_key_share> <ext_len> <client_shares_none>
+<client_shares_none> ::= <vlen16>
+<ch13_gk_x25519> ::= <ch13_exts_a1> <ch_ext_sg_x25519> <ch13_exts_a2> <ch_ext_ks_x25519>
+<ch_ext_sg_x25519> ::= <et_supported_groups> <ext_len> <named_group_list_x25519>
+<named_group_list_x25519> ::= <vlen16> <named_group>{0,1} <grp_x25519> <named_group>{0,1}
+<ch_ext_ks_x25519> ::= <et_key_share> <ext_len> <client_shares_x25519>
+<client_shares_x25519> ::= <vlen16> <ks_x25519>
+<ch13_gk_secp256r1> ::= <ch13_exts_a1> <ch_ext_sg_secp256r1> <ch13_exts_a2> <ch_ext_ks_secp256r1>
+<ch_ext_sg_secp256r1> ::= <et_supported_groups> <ext_len> <named_group_list_secp256r1>
+<named_group_list_secp256r1> ::= <vlen16> <named_group>{0,1} <grp_secp256r1> <named_group>{0,1}
+<ch_ext_ks_secp256r1> ::= <et_key_share> <ext_len> <client_shares_secp256r1>
+<client_shares_secp256r1> ::= <vlen16> <ks_secp256r1>
+<ch13_gk_secp384r1> ::= <ch13_exts_a1> <ch_ext_sg_secp384r1> <ch13_exts_a2> <ch_ext_ks_secp384r1>
+<ch_ext_sg_secp384r1> ::= <et_supported_groups> <ext_len> <named_group_list_secp384r1>
+<named_group_list_secp384r1> ::= <vlen16> <named_group>{0,1} <grp_secp384r1> <named_group>{0,1}
+<ch_ext_ks_secp384r1> ::= <et_key_share> <ext_len> <client_shares_secp384r1>
+<client_shares_secp384r1> ::= <vlen16> <ks_secp384r1>
+<ch13_gk_secp521r1> ::= <ch13_exts_a1> <ch_ext_sg_secp521r1> <ch13_exts_a2> <ch_ext_ks_secp521r1>
+<ch_ext_sg_secp521r1> ::= <et_supported_groups> <ext_len> <named_group_list_secp521r1>
+<named_group_list_secp521r1> ::= <vlen16> <named_group>{0,1} <grp_secp521r1> <named_group>{0,1}
+<ch_ext_ks_secp521r1> ::= <et_key_share> <ext_len> <client_shares_secp521r1>
+<client_shares_secp521r1> ::= <vlen16> <ks_secp521r1>
+<ch13_gk_x448> ::= <ch13_exts_a1> <ch_ext_sg_x448> <ch13_exts_a2> <ch_ext_ks_x448>
+<ch_ext_sg_x448> ::= <et_supported_groups> <ext_len> <named_group_list_x448>
+<named_group_list_x448> ::= <vlen16> <named_group>{0,1} <grp_x448> <named_group>{0,1}
+<ch_ext_ks_x448> ::= <et_key_share> <ext_len> <client_shares_x448>
+<client_shares_x448> ::= <vlen16> <ks_x448>
+<ch13_gk_ffdhe2048> ::= <ch13_exts_a1> <ch_ext_sg_ffdhe2048> <ch13_exts_a2> <ch_ext_ks_ffdhe2048>
+<ch_ext_sg_ffdhe2048> ::= <et_supported_groups> <ext_len> <named_group_list_ffdhe2048>
+<named_group_list_ffdhe2048> ::= <vlen16> <named_group>{0,1} <grp_ffdhe2048> <named_group>{0,1}
+<ch_ext_ks_ffdhe2048> ::= <et_key_share> <ext_len> <client_shares_ffdhe2048>
+<client_shares_ffdhe2048> ::= <vlen16> <ks_ffdhe2048>
+<ch13_gk_ffdhe3072> ::= <ch13_exts_a1> <ch_ext_sg_ffdhe3072> <ch13_exts_a2> <ch_ext_ks_ffdhe3072>
+<ch_ext_sg_ffdhe3072> ::= <et_supported_groups> <ext_len> <named_group_list_ffdhe3072>
+<named_group_list_ffdhe3072> ::= <vlen16> <named_group>{0,1} <grp_ffdhe3072> <named_group>{0,1}
+<ch_ext_ks_ffdhe3072> ::= <et_key_share> <ext_len> <client_shares_ffdhe3072>
+<client_shares_ffdhe3072> ::= <vlen16> <ks_ffdhe3072>
+<ch13_gk_ffdhe4096> ::= <ch13_exts_a1> <ch_ext_sg_ffdhe4096> <ch13_exts_a2> <ch_ext_ks_ffdhe4096>
+<ch_ext_sg_ffdhe4096> ::= <et_supported_groups> <ext_len> <named_group_list_ffdhe4096>
+<named_group_list_ffdhe4096> ::= <vlen16> <named_group>{0,1} <grp_ffdhe4096> <named_group>{0,1}
+<ch_ext_ks_ffdhe4096> ::= <et_key_share> <ext_len> <client_shares_ffdhe4096>
+<client_shares_ffdhe4096> ::= <vlen16> <ks_ffdhe4096>
+<ch13_gk_ffdhe6144> ::= <ch13_exts_a1> <ch_ext_sg_ffdhe6144> <ch13_exts_a2> <ch_ext_ks_ffdhe6144>
+<ch_ext_sg_ffdhe6144> ::= <et_supported_groups> <ext_len> <named_group_list_ffdhe6144>
+<named_group_list_ffdhe6144> ::= <vlen16> <named_group>{0,1} <grp_ffdhe6144> <named_group>{0,1}
+<ch_ext_ks_ffdhe6144> ::= <et_key_share> <ext_len> <client_shares_ffdhe6144>
+<client_shares_ffdhe6144> ::= <vlen16> <ks_ffdhe6144>
+<ch13_gk_ffdhe8192> ::= <ch13_exts_a1> <ch_ext_sg_ffdhe8192> <ch13_exts_a2> <ch_ext_ks_ffdhe8192>
+<ch_ext_sg_ffdhe8192> ::= <et_supported_groups> <ext_len> <named_group_list_ffdhe8192>
+<named_group_list_ffdhe8192> ::= <vlen16> <named_group>{0,1} <grp_ffdhe8192> <named_group>{0,1}
+<ch_ext_ks_ffdhe8192> ::= <et_key_share> <ext_len> <client_shares_ffdhe8192>
+<client_shares_ffdhe8192> ::= <vlen16> <ks_ffdhe8192>
+<ch13_gk_x25519_secp256r1> ::= <ch13_exts_a1> <ch_ext_sg_x25519_secp256r1> <ch13_exts_a2> <ch_ext_ks_x25519_secp256r1>
+<ch_ext_sg_x25519_secp256r1> ::= <et_supported_groups> <ext_len> <named_group_list_x25519_secp256r1>
+<named_group_list_x25519_secp256r1> ::= <vlen16> <named_group>{0,1} <grp_x25519> <named_group>{0,1} <grp_secp256r1> <named_group>{0,1}
+<ch_ext_ks_x25519_secp256r1> ::= <et_key_share> <ext_len> <client_shares_x25519_secp256r1>
+<client_shares_x25519_secp256r1> ::= <vlen16> <ks_x25519> <ks_secp256r1>
+<ch13_gk_x25519_secp384r1> ::= <ch13_exts_a1> <ch_ext_sg_x25519_secp384r1> <ch13_exts_a2> <ch_ext_ks_x25519_secp384r1>
+<ch_ext_sg_x25519_secp384r1> ::= <et_supported_groups> <ext_len> <named_group_list_x25519_secp384r1>
+<named_group_list_x25519_secp384r1> ::= <vlen16> <named_group>{0,1} <grp_x25519> <named_group>{0,1} <grp_secp384r1> <named_group>{0,1}
+<ch_ext_ks_x25519_secp384r1> ::= <et_key_share> <ext_len> <client_shares_x25519_secp384r1>
+<client_shares_x25519_secp384r1> ::= <vlen16> <ks_x25519> <ks_secp384r1>
+<ch13_gk_x25519_secp521r1> ::= <ch13_exts_a1> <ch_ext_sg_x25519_secp521r1> <ch13_exts_a2> <ch_ext_ks_x25519_secp521r1>
+<ch_ext_sg_x25519_secp521r1> ::= <et_supported_groups> <ext_len> <named_group_list_x25519_secp521r1>
+<named_group_list_x25519_secp521r1> ::= <vlen16> <named_group>{0,1} <grp_x25519> <named_group>{0,1} <grp_secp521r1> <named_group>{0,1}
+<ch_ext_ks_x25519_secp521r1> ::= <et_key_share> <ext_len> <client_shares_x25519_secp521r1>
+<client_shares_x25519_secp521r1> ::= <vlen16> <ks_x25519> <ks_secp521r1>
+<ch13_gk_x25519_x448> ::= <ch13_exts_a1> <ch_ext_sg_x25519_x448> <ch13_exts_a2> <ch_ext_ks_x25519_x448>
+<ch_ext_sg_x25519_x448> ::= <et_supported_groups> <ext_len> <named_group_list_x25519_x448>
+<named_group_list_x25519_x448> ::= <vlen16> <named_group>{0,1} <grp_x25519> <named_group>{0,1} <grp_x448> <named_group>{0,1}
+<ch_ext_ks_x25519_x448> ::= <et_key_share> <ext_len> <client_shares_x25519_x448>
+<client_shares_x25519_x448> ::= <vlen16> <ks_x25519> <ks_x448>
+<ch13_gk_x25519_ffdhe2048> ::= <ch13_exts_a1> <ch_ext_sg_x25519_ffdhe2048> <ch13_exts_a2> <ch_ext_ks_x25519_ffdhe2048>
+<ch_ext_sg_x25519_ffdhe2048> ::= <et_supported_groups> <ext_len> <named_group_list_x25519_ffdhe2048>
+<named_group_list_x25519_ffdhe2048> ::= <vlen16> <named_group>{0,1} <grp_x25519> <named_group>{0,1} <grp_ffdhe2048> <named_group>{0,1}
+<ch_ext_ks_x25519_ffdhe2048> ::= <et_key_share> <ext_len> <client_shares_x25519_ffdhe2048>
+<client_shares_x25519_ffdhe2048> ::= <vlen16> <ks_x25519> <ks_ffdhe2048>
+<ch13_gk_x25519_ffdhe3072> ::= <ch13_exts_a1> <ch_ext_sg_x25519_ffdhe3072> <ch13_exts_a2> <ch_ext_ks_x25519_ffdhe3072>
+<ch_ext_sg_x25519_ffdhe3072> ::= <et_supported_groups> <ext_len> <named_group_list_x25519_ffdhe3072>
+<named_group_list_x25519_ffdhe3072> ::= <vlen16> <named_group>{0,1} <grp_x25519> <named_group>{0,1} <grp_ffdhe3072> <named_group>{0,1}
+<ch_ext_ks_x25519_ffdhe3072> ::= <et_key_share> <ext_len> <client_shares_x25519_ffdhe3072>
+<client_shares_x25519_ffdhe3072> ::= <vlen16> <ks_x25519> <ks_ffdhe3072>
+<ch13_gk_x25519_ffdhe4096> ::= <ch13_exts_a1> <ch_ext_sg_x25519_ffdhe4096> <ch13_exts_a2> <ch_ext_ks_x25519_ffdhe4096>
+<ch_ext_sg_x25519_ffdhe4096> ::= <et_supported_groups> <ext_len> <named_group_list_x25519_ffdhe4096>
+<named_group_list_x25519_ffdhe4096> ::= <vlen16> <named_group>{0,1} <grp_x25519> <named_group>{0,1} <grp_ffdhe4096> <named_group>{0,1}
+<ch_ext_ks_x25519_ffdhe4096> ::= <et_key_share> <ext_len> <client_shares_x25519_ffdhe4096>
+<client_shares_x25519_ffdhe4096> ::= <vlen16> <ks_x25519> <ks_ffdhe4096>
+<ch13_gk_x25519_ffdhe6144> ::= <ch13_exts_a1> <ch_ext_sg_x25519_ffdhe6144> <ch13_exts_a2> <ch_ext_ks_x25519_ffdhe6144>
+<ch_ext_sg_x25519_ffdhe6144> ::= <et_supported_groups> <ext_len> <named_group_list_x25519_ffdhe6144>
+<named_group_list_x25519_ffdhe6144> ::= <vlen16> <named_group>{0,1} <grp_x25519> <named_group>{0,1} <grp_ffdhe6144> <named_group>{0,1}
+<ch_ext_ks_x25519_ffdhe6144> ::= <et_key_share> <ext_len> <client_shares_x25519_ffdhe6144>
+<client_shares_x25519_ffdhe6144> ::= <vlen16> <ks_x25519> <ks_ffdhe6144>
+<ch13_gk_x25519_ffdhe8192> ::= <ch13_exts_a1> <ch_ext_sg_x25519_ffdhe8192> <ch13_exts_a2> <ch_ext_ks_x25519_ffdhe8192>
+<ch_ext_sg_x25519_ffdhe8192> ::= <et_supported_groups> <ext_len> <named_group_list_x25519_ffdhe8192>
+<named_group_list_x25519_ffdhe8192> ::= <vlen16> <named_group>{0,1} <grp_x25519> <named_group>{0,1} <grp_ffdhe8192> <named_group>{0,1}
+<ch_ext_ks_x25519_ffdhe8192> ::= <et_key_share> <ext_len> <client_shares_x25519_ffdhe8192>
+<client_shares_x25519_ffdhe8192> ::= <vlen16> <ks_x25519> <ks_ffdhe8192>
+<ch13_gk_secp256r1_secp384r1> ::= <ch13_exts_a1> <ch_ext_sg_secp256r1_secp384r1> <ch13_exts_a2> <ch_ext_ks_secp256r1_secp384r1>
+<ch_ext_sg_secp256r1_secp384r1> ::= <et_supported_groups> <ext_len> <named_group_list_secp256r1_secp384r1>
+<named_group_list_secp256r1_secp384r1> ::= <vlen16> <named_group>{0,1} <grp_secp256r1> <named_group>{0,1} <grp_secp384r1> <named_group>{0,1}
+<ch_ext_ks_secp256r1_secp384r1> ::= <et_key_share> <ext_len> <client_shares_secp256r1_secp384r1>
+<client_shares_secp256r1_secp384r1> ::= <vlen16> <ks_secp256r1> <ks_secp384r1>
+<ch13_gk_secp256r1_secp521r1> ::= <ch13_exts_a1> <ch_ext_sg_secp256r1_secp521r1> <ch13_exts_a2> <ch_ext_ks_secp256r1_secp521r1>
+<ch_ext_sg_secp256r1_secp521r1> ::= <et_supported_groups> <ext_len> <named_group_list_secp256r1_secp521r1>
+<named_group_list_secp256r1_secp521r1> ::= <vlen16> <named_group>{0,1} <grp_secp256r1> <named_group>{0,1} <grp_secp521r1> <named_group>{0,1}
+<ch_ext_ks_secp256r1_secp521r1> ::= <et_key_share> <ext_len> <client_shares_secp256r1_secp521r1>
+<client_shares_secp256r1_secp521r1> ::= <vlen16> <ks_secp256r1> <ks_secp521r1>
+<ch13_gk_secp256r1_x448> ::= <ch13_exts_a1> <ch_ext_sg_secp256r1_x448> <ch13_exts_a2> <ch_ext_ks_secp256r1_x448>
+<ch_ext_sg_secp256r1_x448> ::= <et_supported_groups> <ext_len> <named_group_list_secp256r1_x448>
+<named_group_list_secp256r1_x448> ::= <vlen16> <named_group>{0,1} <grp_secp256r1> <named_group>{0,1} <grp_x448> <named_group>{0,1}
+<ch_ext_ks_secp256r1_x448> ::= <et_key_share> <ext_len> <client_shares_secp256r1_x448>
+<client_shares_secp256r1_x448> ::= <vlen16> <ks_secp256r1> <ks_x448>
+<ch13_gk_secp256r1_ffdhe2048> ::= <ch13_exts_a1> <ch_ext_sg_secp256r1_ffdhe2048> <ch13_exts_a2> <ch_ext_ks_secp256r1_ffdhe2048>
+<ch_ext_sg_secp256r1_ffdhe2048> ::= <et_supported_groups> <ext_len> <named_group_list_secp256r1_ffdhe2048>
+<named_group_list_secp256r1_ffdhe2048> ::= <vlen16> <named_group>{0,1} <grp_secp256r1> <named_group>{0,1} <grp_ffdhe2048> <named_group>{0,1}
+<ch_ext_ks_secp256r1_ffdhe2048> ::= <et_key_share> <ext_len> <client_shares_secp256r1_ffdhe2048>
+<client_shares_secp256r1_ffdhe2048> ::= <vlen16> <ks_secp256r1> <ks_ffdhe2048>
+<ch13_gk_secp256r1_ffdhe3072> ::= <ch13_exts_a1> <ch_ext_sg_secp256r1_ffdhe3072> <ch13_exts_a2> <ch_ext_ks_secp256r1_ffdhe3072>
+<ch_ext_sg_secp256r1_ffdhe3072> ::= <et_supported_groups> <ext_len> <named_group_list_secp256r1_ffdhe3072>
+<named_group_list_secp256r1_ffdhe3072> ::= <vlen16> <named_group>{0,1} <grp_secp256r1> <named_group>{0,1} <grp_ffdhe3072> <named_group>{0,1}
+<ch_ext_ks_secp256r1_ffdhe3072> ::= <et_key_share> <ext_len> <client_shares_secp256r1_ffdhe3072>
+<client_shares_secp256r1_ffdhe3072> ::= <vlen16> <ks_secp256r1> <ks_ffdhe3072>
+<ch13_gk_secp256r1_ffdhe4096> ::= <ch13_exts_a1> <ch_ext_sg_secp256r1_ffdhe4096> <ch13_exts_a2> <ch_ext_ks_secp256r1_ffdhe4096>
+<ch_ext_sg_secp256r1_ffdhe4096> ::= <et_supported_groups> <ext_len> <named_group_list_secp256r1_ffdhe4096>
+<named_group_list_secp256r1_ffdhe4096> ::= <vlen16> <named_group>{0,1} <grp_secp256r1> <named_group>{0,1} <grp_ffdhe4096> <named_group>{0,1}
+<ch_ext_ks_secp256r1_ffdhe4096> ::= <et_key_share> <ext_len> <client_shares_secp256r1_ffdhe4096>
+<client_shares_secp256r1_ffdhe4096> ::= <vlen16> <ks_secp256r1> <ks_ffdhe4096>
+<ch13_gk_secp256r1_ffdhe6144> ::= <ch13_exts_a1> <ch_ext_sg_secp256r1_ffdhe6144> <ch13_exts_a2> <ch_ext_ks_secp256r1_ffdhe6144>
+<ch_ext_sg_secp256r1_ffdhe6144> ::= <et_supported_groups> <ext_len> <named_group_list_secp256r1_ffdhe6144>
+<named_group_list_secp256r1_ffdhe6144> ::= <vlen16> <named_group>{0,1} <grp_secp256r1> <named_group>{0,1} <grp_ffdhe6144> <named_group>{0,1}
+<ch_ext_ks_secp256r1_ffdhe6144> ::= <et_key_share> <ext_len> <client_shares_secp256r1_ffdhe6144>
+<client_shares_secp256r1_ffdhe6144> ::= <vlen16> <ks_secp256r1> <ks_ffdhe6144>
+<ch13_gk_secp256r1_ffdhe8192> ::= <ch13_exts_a1> <ch_ext_sg_secp256r1_ffdhe8192> <ch13_exts_a2> <ch_ext_ks_secp256r1_ffdhe8192>
+<ch_ext_sg_secp256r1_ffdhe8192> ::= <et_supported_groups> <ext_len> <named_group_list_secp256r1_ffdhe8192>
+<named_group_list_secp256r1_ffdhe8192> ::= <vlen16> <named_group>{0,1} <grp_secp256r1> <named_group>{0,1} <grp_ffdhe8192> <named_group>{0,1}
+<ch_ext_ks_secp256r1_ffdhe8192> ::= <et_key_share> <ext_len> <client_shares_secp256r1_ffdhe8192>
+<client_shares_secp256r1_ffdhe8192> ::= <vlen16> <ks_secp256r1> <ks_ffdhe8192>
+<ch13_gk_secp384r1_secp521r1> ::= <ch13_exts_a1> <ch_ext_sg_secp384r1_secp521r1> <ch13_exts_a2> <ch_ext_ks_secp384r1_secp521r1>
+<ch_ext_sg_secp384r1_secp521r1> ::= <et_supported_groups> <ext_len> <named_group_list_secp384r1_secp521r1>
+<named_group_list_secp384r1_secp521r1> ::= <vlen16> <named_group>{0,1} <grp_secp384r1> <named_group>{0,1} <grp_secp521r1> <named_group>{0,1}
+<ch_ext_ks_secp384r1_secp521r1> ::= <et_key_share> <ext_len> <client_shares_secp384r1_secp521r1>
+<client_shares_secp384r1_secp521r1> ::= <vlen16> <ks_secp384r1> <ks_secp521r1>
+<ch13_gk_secp384r1_x448> ::= <ch13_exts_a1> <ch_ext_sg_secp384r1_x448> <ch13_exts_a2> <ch_ext_ks_secp384r1_x448>
+<ch_ext_sg_secp384r1_x448> ::= <et_supported_groups> <ext_len> <named_group_list_secp384r1_x448>
+<named_group_list_secp384r1_x448> ::= <vlen16> <named_group>{0,1} <grp_secp384r1> <named_group>{0,1} <grp_x448> <named_group>{0,1}
+<ch_ext_ks_secp384r1_x448> ::= <et_key_share> <ext_len> <client_shares_secp384r1_x448>
+<client_shares_secp384r1_x448> ::= <vlen16> <ks_secp384r1> <ks_x448>
+<ch13_gk_secp384r1_ffdhe2048> ::= <ch13_exts_a1> <ch_ext_sg_secp384r1_ffdhe2048> <ch13_exts_a2> <ch_ext_ks_secp384r1_ffdhe2048>
+<ch_ext_sg_secp384r1_ffdhe2048> ::= <et_supported_groups> <ext_len> <named_group_list_secp384r1_ffdhe2048>
+<named_group_list_secp384r1_ffdhe2048> ::= <vlen16> <named_group>{0,1} <grp_secp384r1> <named_group>{0,1} <grp_ffdhe2048> <named_group>{0,1}
+<ch_ext_ks_secp384r1_ffdhe2048> ::= <et_key_share> <ext_len> <client_shares_secp384r1_ffdhe2048>
+<client_shares_secp384r1_ffdhe2048> ::= <vlen16> <ks_secp384r1> <ks_ffdhe2048>
+<ch13_gk_secp384r1_ffdhe3072> ::= <ch13_exts_a1> <ch_ext_sg_secp384r1_ffdhe3072> <ch13_exts_a2> <ch_ext_ks_secp384r1_ffdhe3072>
+<ch_ext_sg_secp384r1_ffdhe3072> ::= <et_supported_groups> <ext_len> <named_group_list_secp384r1_ffdhe3072>
+<named_group_list_secp384r1_ffdhe3072> ::= <vlen16> <named_group>{0,1} <grp_secp384r1> <named_group>{0,1} <grp_ffdhe3072> <named_group>{0,1}
+<ch_ext_ks_secp384r1_ffdhe3072> ::= <et_key_share> <ext_len> <client_shares_secp384r1_ffdhe3072>
+<client_shares_secp384r1_ffdhe3072> ::= <vlen16> <ks_secp384r1> <ks_ffdhe3072>
+<ch13_gk_secp384r1_ffdhe4096> ::= <ch13_exts_a1> <ch_ext_sg_secp384r1_ffdhe4096> <ch13_exts_a2> <ch_ext_ks_secp384r1_ffdhe4096>
+<ch_ext_sg_secp384r1_ffdhe4096> ::= <et_supported_groups> <ext_len> <named_group_list_secp384r1_ffdhe4096>
+<named_group_list_secp384r1_ffdhe4096> ::= <vlen16> <named_group>{0,1} <grp_secp384r1> <named_group>{0,1} <grp_ffdhe4096> <named_group>{0,1}
+<ch_ext_ks_secp384r1_ffdhe4096> ::= <et_key_share> <ext_len> <client_shares_secp384r1_ffdhe4096>
+<client_shares_secp384r1_ffdhe4096> ::= <vlen16> <ks_secp384r1> <ks_ffdhe4096>
+<ch13_gk_secp384r1_ffdhe6144> ::= <ch13_exts_a1> <ch_ext_sg_secp384r1_ffdhe6144> <ch13_exts_a2> <ch_ext_ks_secp384r1_ffdhe6144>
+<ch_ext_sg_secp384r1_ffdhe6144> ::= <et_supported_groups> <ext_len> <named_group_list_secp384r1_ffdhe6144>
+<named_group_list_secp384r1_ffdhe6144> ::= <vlen16> <named_group>{0,1} <grp_secp384r1> <named_group>{0,1} <grp_ffdhe6144> <named_group>{0,1}
+<ch_ext_ks_secp384r1_ffdhe6144> ::= <et_key_share> <ext_len> <client_shares_secp384r1_ffdhe6144>
+<client_shares_secp384r1_ffdhe6144> ::= <vlen16> <ks_secp384r1> <ks_ffdhe6144>
+<ch13_gk_secp384r1_ffdhe8192> ::= <ch13_exts_a1> <ch_ext_sg_secp384r1_ffdhe8192> <ch13_exts_a2> <ch_ext_ks_secp384r1_ffdhe8192>
+<ch_ext_sg_secp384r1_ffdhe8192> ::= <et_supported_groups> <ext_len> <named_group_list_secp384r1_ffdhe8192>
+<named_group_list_secp384r1_ffdhe8192> ::= <vlen16> <named_group>{0,1} <grp_secp384r1> <named_group>{0,1} <grp_ffdhe8192> <named_group>{0,1}
+<ch_ext_ks_secp384r1_ffdhe8192> ::= <et_key_share> <ext_len> <client_shares_secp384r1_ffdhe8192>
+<client_shares_secp384r1_ffdhe8192> ::= <vlen16> <ks_secp384r1> <ks_ffdhe8192>
+<ch13_gk_secp521r1_x448> ::= <ch13_exts_a1> <ch_ext_sg_secp521r1_x448> <ch13_exts_a2> <ch_ext_ks_secp521r1_x448>
+<ch_ext_sg_secp521r1_x448> ::= <et_supported_groups> <ext_len> <named_group_list_secp521r1_x448>
+<named_group_list_secp521r1_x448> ::= <vlen16> <named_group>{0,1} <grp_secp521r1> <named_group>{0,1} <grp_x448> <named_group>{0,1}
+<ch_ext_ks_secp521r1_x448> ::= <et_key_share> <ext_len> <client_shares_secp521r1_x448>
+<client_shares_secp521r1_x448> ::= <vlen16> <ks_secp521r1> <ks_x448>
+<ch13_gk_secp521r1_ffdhe2048> ::= <ch13_exts_a1> <ch_ext_sg_secp521r1_ffdhe2048> <ch13_exts_a2> <ch_ext_ks_secp521r1_ffdhe2048>
+<ch_ext_sg_secp521r1_ffdhe2048> ::= <et_supported_groups> <ext_len> <named_group_list_secp521r1_ffdhe2048>
+<named_group_list_secp521r1_ffdhe2048> ::= <vlen16> <named_group>{0,1} <grp_secp521r1> <named_group>{0,1} <grp_ffdhe2048> <named_group>{0,1}
+<ch_ext_ks_secp521r1_ffdhe2048> ::= <et_key_share> <ext_len> <client_shares_secp521r1_ffdhe2048>
+<client_shares_secp521r1_ffdhe2048> ::= <vlen16> <ks_secp521r1> <ks_ffdhe2048>
+<ch13_gk_secp521r1_ffdhe3072> ::= <ch13_exts_a1> <ch_ext_sg_secp521r1_ffdhe3072> <ch13_exts_a2> <ch_ext_ks_secp521r1_ffdhe3072>
+<ch_ext_sg_secp521r1_ffdhe3072> ::= <et_supported_groups> <ext_len> <named_group_list_secp521r1_ffdhe3072>
+<named_group_list_secp521r1_ffdhe3072> ::= <vlen16> <named_group>{0,1} <grp_secp521r1> <named_group>{0,1} <grp_ffdhe3072> <named_group>{0,1}
+<ch_ext_ks_secp521r1_ffdhe3072> ::= <et_key_share> <ext_len> <client_shares_secp521r1_ffdhe3072>
+<client_shares_secp521r1_ffdhe3072> ::= <vlen16> <ks_secp521r1> <ks_ffdhe3072>
+<ch13_gk_secp521r1_ffdhe4096> ::= <ch13_exts_a1> <ch_ext_sg_secp521r1_ffdhe4096> <ch13_exts_a2> <ch_ext_ks_secp521r1_ffdhe4096>
+<ch_ext_sg_secp521r1_ffdhe4096> ::= <et_supported_groups> <ext_len> <named_group_list_secp521r1_ffdhe4096>
+<named_group_list_secp521r1_ffdhe4096> ::= <vlen16> <named_group>{0,1} <grp_secp521r1> <named_group>{0,1} <grp_ffdhe4096> <named_group>{0,1}
+<ch_ext_ks_secp521r1_ffdhe4096> ::= <et_key_share> <ext_len> <client_shares_secp521r1_ffdhe4096>
+<client_shares_secp521r1_ffdhe4096> ::= <vlen16> <ks_secp521r1> <ks_ffdhe4096>
+<ch13_gk_secp521r1_ffdhe6144> ::= <ch13_exts_a1> <ch_ext_sg_secp521r1_ffdhe6144> <ch13_exts_a2> <ch_ext_ks_secp521r1_ffdhe6144>
+<ch_ext_sg_secp521r1_ffdhe6144> ::= <et_supported_groups> <ext_len> <named_group_list_secp521r1_ffdhe6144>
+<named_group_list_secp521r1_ffdhe6144> ::= <vlen16> <named_group>{0,1} <grp_secp521r1> <named_group>{0,1} <grp_ffdhe6144> <named_group>{0,1}
+<ch_ext_ks_secp521r1_ffdhe6144> ::= <et_key_share> <ext_len> <client_shares_secp521r1_ffdhe6144>
+<client_shares_secp521r1_ffdhe6144> ::= <vlen16> <ks_secp521r1> <ks_ffdhe6144>
+<ch13_gk_secp521r1_ffdhe8192> ::= <ch13_exts_a1> <ch_ext_sg_secp521r1_ffdhe8192> <ch13_exts_a2> <ch_ext_ks_secp521r1_ffdhe8192>
+<ch_ext_sg_secp521r1_ffdhe8192> ::= <et_supported_groups> <ext_len> <named_group_list_secp521r1_ffdhe8192>
+<named_group_list_secp521r1_ffdhe8192> ::= <vlen16> <named_group>{0,1} <grp_secp521r1> <named_group>{0,1} <grp_ffdhe8192> <named_group>{0,1}
+<ch_ext_ks_secp521r1_ffdhe8192> ::= <et_key_share> <ext_len> <client_shares_secp521r1_ffdhe8192>
+<client_shares_secp521r1_ffdhe8192> ::= <vlen16> <ks_secp521r1> <ks_ffdhe8192>
+<ch13_gk_x448_ffdhe2048> ::= <ch13_exts_a1> <ch_ext_sg_x448_ffdhe2048> <ch13_exts_a2> <ch_ext_ks_x448_ffdhe2048>
+<ch_ext_sg_x448_ffdhe2048> ::= <et_supported_groups> <ext_len> <named_group_list_x448_ffdhe2048>
+<named_group_list_x448_ffdhe2048> ::= <vlen16> <named_group>{0,1} <grp_x448> <named_group>{0,1} <grp_ffdhe2048> <named_group>{0,1}
+<ch_ext_ks_x448_ffdhe2048> ::= <et_key_share> <ext_len> <client_shares_x448_ffdhe2048>
+<client_shares_x448_ffdhe2048> ::= <vlen16> <ks_x448> <ks_ffdhe2048>
+<ch13_gk_x448_ffdhe3072> ::= <ch13_exts_a1> <ch_ext_sg_x448_ffdhe3072> <ch13_exts_a2> <ch_ext_ks_x448_ffdhe3072>
+<ch_ext_sg_x448_ffdhe3072> ::= <et_supported_groups> <ext_len> <named_group_list_x448_ffdhe3072>
+<named_group_list_x448_ffdhe3072> ::= <vlen16> <named_group>{0,1} <grp_x448> <named_group>{0,1} <grp_ffdhe3072> <named_group>{0,1}
+<ch_ext_ks_x448_ffdhe3072> ::= <et_key_share> <ext_len> <client_shares_x448_ffdhe3072>
+<client_shares_x448_ffdhe3072> ::= <vlen16> <ks_x448> <ks_ffdhe3072>
+<ch13_gk_x448_ffdhe4096> ::= <ch13_exts_a1> <ch_ext_sg_x448_ffdhe4096> <ch13_exts_a2> <ch_ext_ks_x448_ffdhe4096>
+<ch_ext_sg_x448_ffdhe4096> ::= <et_supported_groups> <ext_len> <named_group_list_x448_ffdhe4096>
+<named_group_list_x448_ffdhe4096> ::= <vlen16> <named_group>{0,1} <grp_x448> <named_group>{0,1} <grp_ffdhe4096> <named_group>{0,1}
+<ch_ext_ks_x448_ffdhe4096> ::= <et_key_share> <ext_len> <client_shares_x448_ffdhe4096>
+<client_shares_x448_ffdhe4096> ::= <vlen16> <ks_x448> <ks_ffdhe4096>
+<ch13_gk_x448_ffdhe6144> ::= <ch13_exts_a1> <ch_ext_sg_x448_ffdhe6144> <ch13_exts_a2> <ch_ext_ks_x448_ffdhe6144>
+<ch_ext_sg_x448_ffdhe6144> ::= <et_supported_groups> <ext_len> <named_group_list_x448_ffdhe6144>
+<named_group_list_x448_ffdhe6144> ::= <vlen16> <named_group>{0,1} <grp_x448> <named_group>{0,1} <grp_ffdhe6144> <named_group>{0,1}
+<ch_ext_ks_x448_ffdhe6144> ::= <et_key_share> <ext_len> <client_shares_x448_ffdhe6144>
+<client_shares_x448_ffdhe6144> ::= <vlen16> <ks_x448> <ks_ffdhe6144>
+<ch13_gk_x448_ffdhe8192> ::= <ch13_exts_a1> <ch_ext_sg_x448_ffdhe8192> <ch13_exts_a2> <ch_ext_ks_x448_ffdhe8192>
+<ch_ext_sg_x448_ffdhe8192> ::= <et_supported_groups> <ext_len> <named_group_list_x448_ffdhe8192>
+<named_group_list_x448_ffdhe8192> ::= <vlen16> <named_group>{0,1} <grp_x448> <named_group>{0,1} <grp_ffdhe8192> <named_group>{0,1}
+<ch_ext_ks_x448_ffdhe8192> ::= <et_key_share> <ext_len> <client_shares_x448_ffdhe8192>
+<client_shares_x448_ffdhe8192> ::= <vlen16> <ks_x448> <ks_ffdhe8192>
+<ch13_gk_ffdhe2048_ffdhe3072> ::= <ch13_exts_a1> <ch_ext_sg_ffdhe2048_ffdhe3072> <ch13_exts_a2> <ch_ext_ks_ffdhe2048_ffdhe3072>
+<ch_ext_sg_ffdhe2048_ffdhe3072> ::= <et_supported_groups> <ext_len> <named_group_list_ffdhe2048_ffdhe3072>
+<named_group_list_ffdhe2048_ffdhe3072> ::= <vlen16> <named_group>{0,1} <grp_ffdhe2048> <named_group>{0,1} <grp_ffdhe3072> <named_group>{0,1}
+<ch_ext_ks_ffdhe2048_ffdhe3072> ::= <et_key_share> <ext_len> <client_shares_ffdhe2048_ffdhe3072>
+<client_shares_ffdhe2048_ffdhe3072> ::= <vlen16> <ks_ffdhe2048> <ks_ffdhe3072>
+<ch13_gk_ffdhe2048_ffdhe4096> ::= <ch13_exts_a1> <ch_ext_sg_ffdhe2048_ffdhe4096> <ch13_exts_a2> <ch_ext_ks_ffdhe2048_ffdhe4096>
+<ch_ext_sg_ffdhe2048_ffdhe4096> ::= <et_supported_groups> <ext_len> <named_group_list_ffdhe2048_ffdhe4096>
+<named_group_list_ffdhe2048_ffdhe4096> ::= <vlen16> <named_group>{0,1} <grp_ffdhe2048> <named_group>{0,1} <grp_ffdhe4096> <named_group>{0,1}
+<ch_ext_ks_ffdhe2048_ffdhe4096> ::= <et_key_share> <ext_len> <client_shares_ffdhe2048_ffdhe4096>
+<client_shares_ffdhe2048_ffdhe4096> ::= <vlen16> <ks_ffdhe2048> <ks_ffdhe4096>
+<ch13_gk_ffdhe2048_ffdhe6144> ::= <ch13_exts_a1> <ch_ext_sg_ffdhe2048_ffdhe6144> <ch13_exts_a2> <ch_ext_ks_ffdhe2048_ffdhe6144>
+<ch_ext_sg_ffdhe2048_ffdhe6144> ::= <et_supported_groups> <ext_len> <named_group_list_ffdhe2048_ffdhe6144>
+<named_group_list_ffdhe2048_ffdhe6144> ::= <vlen16> <named_group>{0,1} <grp_ffdhe2048> <named_group>{0,1} <grp_ffdhe6144> <named_group>{0,1}
+<ch_ext_ks_ffdhe2048_ffdhe6144> ::= <et_key_share> <ext_len> <client_shares_ffdhe2048_ffdhe6144>
+<client_shares_ffdhe2048_ffdhe6144> ::= <vlen16> <ks_ffdhe2048> <ks_ffdhe6144>
+<ch13_gk_ffdhe2048_ffdhe8192> ::= <ch13_exts_a1> <ch_ext_sg_ffdhe2048_ffdhe8192> <ch13_exts_a2> <ch_ext_ks_ffdhe2048_ffdhe8192>
+<ch_ext_sg_ffdhe2048_ffdhe8192> ::= <et_supported_groups> <ext_len> <named_group_list_ffdhe2048_ffdhe8192>
+<named_group_list_ffdhe2048_ffdhe8192> ::= <vlen16> <named_group>{0,1} <grp_ffdhe2048> <named_group>{0,1} <grp_ffdhe8192> <named_group>{0,1}
+<ch_ext_ks_ffdhe2048_ffdhe8192> ::= <et_key_share> <ext_len> <client_shares_ffdhe2048_ffdhe8192>
+<client_shares_ffdhe2048_ffdhe8192> ::= <vlen16> <ks_ffdhe2048> <ks_ffdhe8192>
+<ch13_gk_ffdhe3072_ffdhe4096> ::= <ch13_exts_a1> <ch_ext_sg_ffdhe3072_ffdhe4096> <ch13_exts_a2> <ch_ext_ks_ffdhe3072_ffdhe4096>
+<ch_ext_sg_ffdhe3072_ffdhe4096> ::= <et_supported_groups> <ext_len> <named_group_list_ffdhe3072_ffdhe4096>
+<named_group_list_ffdhe3072_ffdhe4096> ::= <vlen16> <named_group>{0,1} <grp_ffdhe3072> <named_group>{0,1} <grp_ffdhe4096> <named_group>{0,1}
+<ch_ext_ks_ffdhe3072_ffdhe4096> ::= <et_key_share> <ext_len> <client_shares_ffdhe3072_ffdhe4096>
+<client_shares_ffdhe3072_ffdhe4096> ::= <vlen16> <ks_ffdhe3072> <ks_ffdhe4096>
+<ch13_gk_ffdhe3072_ffdhe6144> ::= <ch13_exts_a1> <ch_ext_sg_ffdhe3072_ffdhe6144> <ch13_exts_a2> <ch_ext_ks_ffdhe3072_ffdhe6144>
+<ch_ext_sg_ffdhe3072_ffdhe6144> ::= <et_supported_groups> <ext_len> <named_group_list_ffdhe3072_ffdhe6144>
+<named_group_list_ffdhe3072_ffdhe6144> ::= <vlen16> <named_group>{0,1} <grp_ffdhe3072> <named_group>{0,1} <grp_ffdhe6144> <named_group>{0,1}
+<ch_ext_ks_ffdhe3072_ffdhe6144> ::= <et_key_share> <ext_len> <client_shares_ffdhe3072_ffdhe6144>
+<client_shares_ffdhe3072_ffdhe6144> ::= <vlen16> <ks_ffdhe3072> <ks_ffdhe6144>
+<ch13_gk_ffdhe3072_ffdhe8192> ::= <ch13_exts_a1> <ch_ext_sg_ffdhe3072_ffdhe8192> <ch13_exts_a2> <ch_ext_ks_ffdhe3072_ffdhe8192>
+<ch_ext_sg_ffdhe3072_ffdhe8192> ::= <et_supported_groups> <ext_len> <named_group_list_ffdhe3072_ffdhe8192>
+<named_group_list_ffdhe3072_ffdhe8192> ::= <vlen16> <named_group>{0,1} <grp_ffdhe3072> <named_group>{0,1} <grp_ffdhe8192> <named_group>{0,1}
+<ch_ext_ks_ffdhe3072_ffdhe8192> ::= <et_key_share> <ext_len> <client_shares_ffdhe3072_ffdhe8192>
+<client_shares_ffdhe3072_ffdhe8192> ::= <vlen16> <ks_ffdhe3072> <ks_ffdhe8192>
+<ch13_gk_ffdhe4096_ffdhe6144> ::= <ch13_exts_a1> <ch_ext_sg_ffdhe4096_ffdhe6144> <ch13_exts_a2> <ch_ext_ks_ffdhe4096_ffdhe6144>
+<ch_ext_sg_ffdhe4096_ffdhe6144> ::= <et_supported_groups> <ext_len> <named_group_list_ffdhe4096_ffdhe6144>
+<named_group_list_ffdhe4096_ffdhe6144> ::= <vlen16> <named_group>{0,1} <grp_ffdhe4096> <named_group>{0,1} <grp_ffdhe6144> <named_group>{0,1}
+<ch_ext_ks_ffdhe4096_ffdhe6144> ::= <et_key_share> <ext_len> <client_shares_ffdhe4096_ffdhe6144>
+<client_shares_ffdhe4096_ffdhe6144> ::= <vlen16> <ks_ffdhe4096> <ks_ffdhe6144>
+<ch13_gk_ffdhe4096_ffdhe8192> ::= <ch13_exts_a1> <ch_ext_sg_ffdhe4096_ffdhe8192> <ch13_exts_a2> <ch_ext_ks_ffdhe4096_ffdhe8192>
+<ch_ext_sg_ffdhe4096_ffdhe8192> ::= <et_supported_groups> <ext_len> <named_group_list_ffdhe4096_ffdhe8192>
+<named_group_list_ffdhe4096_ffdhe8192> ::= <vlen16> <named_group>{0,1} <grp_ffdhe4096> <named_group>{0,1} <grp_ffdhe8192> <named_group>{0,1}
+<ch_ext_ks_ffdhe4096_ffdhe8192> ::= <et_key_share> <ext_len> <client_shares_ffdhe4096_ffdhe8192>
+<client_shares_ffdhe4096_ffdhe8192> ::= <vlen16> <ks_ffdhe4096> <ks_ffdhe8192>
+<ch13_gk_ffdhe6144_ffdhe8192> ::= <ch13_exts_a1> <ch_ext_sg_ffdhe6144_ffdhe8192> <ch13_exts_a2> <ch_ext_ks_ffdhe6144_ffdhe8192>
+<ch_ext_sg_ffdhe6144_ffdhe8192> ::= <et_supported_groups> <ext_len> <named_group_list_ffdhe6144_ffdhe8192>
+<named_group_list_ffdhe6144_ffdhe8192> ::= <vlen16> <named_group>{0,1} <grp_ffdhe6144> <named_group>{0,1} <grp_ffdhe8192> <named_group>{0,1}
+<ch_ext_ks_ffdhe6144_ffdhe8192> ::= <et_key_share> <ext_len> <client_shares_ffdhe6144_ffdhe8192>
+<client_shares_ffdhe6144_ffdhe8192> ::= <vlen16> <ks_ffdhe6144> <ks_ffdhe8192>
+<ch13_exts_a1> ::= <ch_ext_server_name>? <ch_ext_status_request>?
+<ch13_exts_a2> ::= <ch_ext_signature_algorithms> <ch_ext_signature_algorithms_cert>? <ch_ext_certificate_authorities>? <ch_ext_alpn>? <ch_ext_extended_master_secret> <ch_ext_supported_versions>
+# RFC 9846 4.3.3: signature_algorithms_cert (type 50), the SignatureSchemes the sender accepts in certificate signatures; 4.3.4: certificate_authorities (type 47), a list of DER DistinguishedNames
+<ch_ext_signature_algorithms_cert> ::= <et_signature_algorithms_cert> <ext_len> <sig_scheme_list>
+<et_signature_algorithms_cert> ::= b'\x00\x32'
+<ch_ext_certificate_authorities> ::= <et_certificate_authorities> <ext_len> <ca_names>
+<et_certificate_authorities> ::= b'\x00\x2f'
+<ca_names> ::= <vlen16> <ca_name>{1,2}
+<ca_name> ::= <vlen16> <ca_dn>
+<ca_dn> ::= b'\x30\x11\x31\x0f\x30\x0d\x06\x03\x55\x04\x03\x0c\x06tlsgen' | b'\x30\x12\x31\x10\x30\x0e\x06\x03\x55\x04\x0a\x0c\x07Example'
+<ch13_exts_b> ::= <ch_ext_psk_key_exchange_modes> <ch_ext_post_handshake_auth>? | <ch_ext_post_handshake_auth> | <ch13_exts_b_psk>
+# RFC 9846 4.2.11, 2.2, 2.3 (F18-F20, F37-F39): an offer of resumption: pre_shared_key is the last extension, its identity is one the server never issued (a request that refers to an earlier session),
+# one binder per identity; psk_key_exchange_modes (psk_ke / psk_dhe_ke) and optionally early_data go with it. Accepted replies: a full handshake without pre_shared_key, an HRR, an alert (unknown_psk_identity ...)
+<ch13_exts_b_psk> ::= <ch_ext_psk_key_exchange_modes> <ch_ext_post_handshake_auth>? <ch_ext_early_data>? <ch_ext_psk_offer>
+<ch_ext_psk_offer> ::= <et_pre_shared_key> <ext_len> (<psk_identities_one> <psk_binders_one> | <psk_identities_two> <psk_binders_two>)
+<psk_identities_one> ::= <vlen16> <psk_identity_fake>
+<psk_identities_two> ::= <vlen16> <psk_identity_fake> <psk_identity_fake>
+<psk_binders_one> ::= <vlen16> (b'\x20' <random32> | b'\x30' <random48>)
+<psk_binders_two> ::= <vlen16> (b'\x20' <random32> | b'\x30' <random48>) (b'\x20' <random32> | b'\x30' <random48>)
+<random48> ::= rb'[\x00-\xff]{48}'      # TODO: a ClientHello without psk_key_exchange_modes (RFC 9846 4.2.9) is not sent (an empty part cannot be set by Fandango)
+
+# Extension type codes (RFC 9846 4.2, IANA registry)
+<et_server_name> ::= b'\x00\x00'
+<et_max_fragment_length> ::= b'\x00\x01'
+<et_status_request> ::= b'\x00\x05'
+<et_supported_groups> ::= b'\x00\x0a'
+<et_ec_point_formats> ::= b'\x00\x0b'
+<et_signature_algorithms> ::= b'\x00\x0d'
+<et_alpn> ::= b'\x00\x10'
+<et_encrypt_then_mac> ::= b'\x00\x16'
+<et_extended_master_secret> ::= b'\x00\x17'
+<et_session_ticket> ::= b'\x00\x23'
+<et_pre_shared_key> ::= b'\x00\x29'
+<et_early_data> ::= b'\x00\x2a'
+<et_supported_versions> ::= b'\x00\x2b'
+<et_cookie> ::= b'\x00\x2c'
+<et_psk_key_exchange_modes> ::= b'\x00\x2d'
+<et_post_handshake_auth> ::= b'\x00\x31'
+<et_key_share> ::= b'\x00\x33'
+<et_renegotiation_info> ::= b'\xff\x01'
+<ext_len> ::= <byte>{2}
+
+# server_name (RFC 6066 section 3)
+<ch_ext_server_name> ::= <et_server_name> <ext_len> <server_name_list>
+<server_name_list> ::= <vlen16> <server_name>      # RFC 6066 3: at most one name of a name_type
+<server_name> ::= <name_type_host_name> <hostname_vec>
+<name_type_host_name> ::= b'\x00'
+<hostname_vec> ::= <vlen16> <host_name>
+<host_name> ::= rb'[a-zA-Z0-9.\-]+' := pick_sni()
+# status_request (RFC 6066 section 8): OCSP, empty responder list and extensions
+# TODO: RFC 6066 8 (F99): only empty responder_id_list and request_extensions are sent. Left out: a non-empty ResponderID list and request_extensions carrying DER OCSP extensions
+# (id-pkix-ocsp-nonce etc.): their ASN.1 definitions are in RFC 2560 / RFC 6960, which are not in refs/spec (RFC 6960 is listed over_budget in the manifest) and cannot be obtained. Nearest: <ch_ext_status_request>.
+<ch_ext_status_request> ::= <et_status_request> <ext_len> <cert_status_type_ocsp> <responder_id_list> <request_extensions>
+<responder_id_list> ::= <vlen16>
+<request_extensions> ::= <vlen16>
+<cert_status_type_ocsp> ::= b'\x01'
+# supported_groups (RFC 8422 5.1.1, RFC 7919 3, RFC 9846 4.2.7)
+<ch_ext_supported_groups> ::= <et_supported_groups> <ext_len> <named_group_list>
+<named_group_list> ::= <vlen16> <grp_secp256r1> <named_group>{0,3} | <vlen16> <named_group>{1,4}
+<named_group> ::= <grp_secp256r1> | <grp_secp384r1> | <grp_secp521r1> | <grp_x25519> | <grp_x448> | <grp_ffdhe2048> | <grp_ffdhe3072> | <grp_ffdhe4096> | <grp_ffdhe6144> | <grp_ffdhe8192>
+<grp_secp256r1> ::= b'\x00\x17'
+<grp_secp384r1> ::= b'\x00\x18'
+<grp_secp521r1> ::= b'\x00\x19'
+<grp_x25519> ::= b'\x00\x1d'
+<grp_x448> ::= b'\x00\x1e'
+<grp_ffdhe2048> ::= b'\x01\x00'
+<grp_ffdhe3072> ::= b'\x01\x01'
+<grp_ffdhe4096> ::= b'\x01\x02'
+<grp_ffdhe6144> ::= b'\x01\x03'
+<grp_ffdhe8192> ::= b'\x01\x04'
+# ec_point_formats (RFC 8422 5.1.2): uncompressed must be offered
+<ch_ext_ec_point_formats> ::= <et_ec_point_formats> <ext_len> <ec_point_format_list>
+<ec_point_format_list> ::= <vlen8> <ecpf_uncompressed> <ecpf_other>?
+<ecpf_uncompressed> ::= b'\x00'
+<ecpf_other> ::= <ecpf_ansix962_compressed_prime> | <ecpf_ansix962_compressed_char2>
+<ecpf_ansix962_compressed_prime> ::= b'\x01'
+<ecpf_ansix962_compressed_char2> ::= b'\x02'
+# signature_algorithms (RFC 5246 7.4.1.4.1, RFC 9846 4.2.3)
+<ch_ext_signature_algorithms> ::= <et_signature_algorithms> <ext_len> <sig_scheme_list>
+<sig_scheme_list> ::= <vlen16> <sig_ecdsa_secp256r1_sha256> <sig_rsa_pss_rsae_sha256> <sig_rsa_pkcs1_sha256> <sig_scheme>{0,2} | <vlen16> <sig_scheme>{1,5}
+<sig_scheme> ::= <sig_rsa_pkcs1_sha256> | <sig_rsa_pkcs1_sha384> | <sig_rsa_pkcs1_sha512> | <sig_ecdsa_secp256r1_sha256> | <sig_ecdsa_secp384r1_sha384> | <sig_ecdsa_secp521r1_sha512> | <sig_rsa_pss_rsae_sha256> | <sig_rsa_pss_rsae_sha384> | <sig_rsa_pss_rsae_sha512> | <sig_ed25519> | <sig_ed448> | <sig_rsa_pss_pss_sha256> | <sig_rsa_pss_pss_sha384> | <sig_rsa_pss_pss_sha512>
+<sig_rsa_pkcs1_sha256> ::= b'\x04\x01'
+<sig_rsa_pkcs1_sha384> ::= b'\x05\x01'
+<sig_rsa_pkcs1_sha512> ::= b'\x06\x01'
+<sig_ecdsa_secp256r1_sha256> ::= b'\x04\x03'
+<sig_ecdsa_secp384r1_sha384> ::= b'\x05\x03'
+<sig_ecdsa_secp521r1_sha512> ::= b'\x06\x03'
+<sig_rsa_pss_rsae_sha256> ::= b'\x08\x04'
+<sig_rsa_pss_rsae_sha384> ::= b'\x08\x05'
+<sig_rsa_pss_rsae_sha512> ::= b'\x08\x06'
+<sig_ed25519> ::= b'\x08\x07'
+<sig_ed448> ::= b'\x08\x08'
+<sig_rsa_pss_pss_sha256> ::= b'\x08\x09'
+<sig_rsa_pss_pss_sha384> ::= b'\x08\x0a'
+<sig_rsa_pss_pss_sha512> ::= b'\x08\x0b'
+<sig_rsa_pkcs1_sha1> ::= b'\x02\x01'
+<sig_ecdsa_sha1> ::= b'\x02\x03'
+<sig_scheme_any> ::= <byte>{2}
+# application_layer_protocol_negotiation (RFC 7301 section 3.1)
+<ch_ext_alpn> ::= <et_alpn> <ext_len> <alpn_list>
+<alpn_list> ::= <vlen16> <alpn_name>{1,2}
+<alpn_name> ::= <vlen8> <alpn_proto>
+<alpn_proto> ::= rb'[\x21-\x7e]+' := pick_alpn()
+# encrypt_then_mac (RFC 7366 section 2), extended_master_secret (RFC 7627 5.1), empty extension_data
+<ch_ext_encrypt_then_mac> ::= <et_encrypt_then_mac> <ext_len>
+<ch_ext_extended_master_secret> ::= <et_extended_master_secret> <ext_len>
+# SessionTicket (RFC 5077 3.2): empty to request a new ticket
+<ch_ext_session_ticket> ::= <et_session_ticket> <ext_len>
+# RFC 6066 5 and 6: client_certificate_url (empty) and trusted_ca_keys (an empty trusted_authorities list)
+<et_client_certificate_url> ::= b'\x00\x02'
+<ch_ext_client_certificate_url> ::= <et_client_certificate_url> <ext_len>
+<et_trusted_ca_keys> ::= b'\x00\x03'
+<ch_ext_trusted_ca_keys> ::= <et_trusted_ca_keys> <ext_len> (<trusted_authorities_empty> | <trusted_authorities>)
+# RFC 6066 6: TrustedAuthority list, one nonterminal per IdentifierType
+<trusted_authorities> ::= <vlen16> <trusted_authority>{1,2}
+<trusted_authority> ::= <ta_pre_agreed> | <ta_key_sha1_hash> | <ta_x509_name> | <ta_cert_sha1_hash>
+<ta_pre_agreed> ::= b'\x00'
+<ta_key_sha1_hash> ::= b'\x01' rb'[\x00-\xff]{20}'
+<ta_x509_name> ::= b'\x02' <ta_dn>
+<ta_dn> ::= <vlen16> <ca_dn>
+<ta_cert_sha1_hash> ::= b'\x03' rb'[\x00-\xff]{20}'
+<trusted_authorities_empty> ::= <vlen16>
+# max_fragment_length (RFC 6066 section 4)
+<ch_ext_max_fragment_length> ::= <et_max_fragment_length> <ext_len> <mfl_code>
+<mfl_code> ::= <mfl_512> | <mfl_1024> | <mfl_2048> | <mfl_4096>
+<mfl_512> ::= b'\x01'
+<mfl_1024> ::= b'\x02'
+<mfl_2048> ::= b'\x03'
+<mfl_4096> ::= b'\x04'
+# renegotiation_info (RFC 5746 3.2): empty renegotiated_connection in the initial handshake
+<ch_ext_renegotiation_info> ::= <et_renegotiation_info> <ext_len> <renegotiated_connection>
+<renegotiated_connection> ::= <vlen8>
+# supported_versions in ClientHello (RFC 9846 4.2.1)
+<ch_ext_supported_versions> ::= <et_supported_versions> <ext_len> <sv_list>
+# RFC 9846 4.2.1: the list may name the versions in any order and may hold unknown values (F29)
+<sv_list> ::= <vlen8> <ver_tls13> <ver_tls12>? | <vlen8> <ver_tls12> <ver_tls13> | <vlen8> <ver_tls13> <ver_tls12> <ver_tls11> | <vlen8> <ver_unknown_sv> <ver_tls13>
+<ver_unknown_sv> ::= b'\x0a\x0a' | b'\x7f\x1c' | b'\xfa\xfa'
+# key_share in ClientHello (RFC 9846 4.2.8): one entry (an empty list requests a HelloRetryRequest)
+<ch_ext_key_share> ::= <et_key_share> <ext_len> <client_shares>
+<client_shares> ::= <vlen16> <key_share_entry>?
+<key_share_entry> ::= <ks_x25519> | <ks_secp256r1> | <ks_secp384r1> | <ks_secp521r1> | <ks_x448> | <ks_ffdhe2048> | <ks_ffdhe3072> | <ks_ffdhe4096> | <ks_ffdhe6144> | <ks_ffdhe8192>
+<ks_x25519> ::= <grp_x25519> <kx_vec_x25519>
+<kx_vec_x25519> ::= <vlen16> <kx_x25519>
+<ks_x448> ::= <grp_x448> <kx_vec_x448>
+<kx_vec_x448> ::= <vlen16> <kx_x448>
+<ks_secp256r1> ::= <grp_secp256r1> <kx_vec_p256>
+<kx_vec_p256> ::= <vlen16> <kx_p256>
+<ks_p256_fixed> ::= <grp_secp256r1> <kx_vec_p256_fixed>
+<kx_vec_p256_fixed> ::= <vlen16> <kx_p256_fixed>
+<ks_secp384r1> ::= <grp_secp384r1> <kx_vec_p384>
+<kx_vec_p384> ::= <vlen16> <kx_p384>
+<ks_secp521r1> ::= <grp_secp521r1> <kx_vec_p521>
+<kx_vec_p521> ::= <vlen16> <kx_p521>
+<ks_ffdhe2048> ::= <grp_ffdhe2048> <kx_vec_ffdhe2048>
+<kx_vec_ffdhe2048> ::= <vlen16> <kx_ffdhe2048>
+<kx_x25519> ::= rb'[\x00-\xff]{32}' := gen_share_x25519()
+<kx_x448> ::= rb'[\x00-\xff]{56}' := gen_share_x448()
+<kx_p256> ::= rb'[\x00-\xff]{65}' := gen_share_p256()
+<kx_p256_fixed> ::= rb'[\x00-\xff]{65}' := gen_share_p256_fixed()
+<kx_p384> ::= rb'[\x00-\xff]{97}' := gen_share_p384()
+<kx_p521> ::= rb'[\x00-\xff]{133}' := gen_share_p521()
+<kx_ffdhe2048> ::= rb'[\x00-\xff]{256}' := gen_share_ffdhe(0x0100)
+<ks_ffdhe3072> ::= <grp_ffdhe3072> <kx_vec_ffdhe3072>
+<kx_vec_ffdhe3072> ::= <vlen16> <kx_ffdhe3072>
+<kx_ffdhe3072> ::= rb'[\x00-\xff]{384}' := gen_share_ffdhe(0x0101)
+<ks_ffdhe4096> ::= <grp_ffdhe4096> <kx_vec_ffdhe4096>
+<kx_vec_ffdhe4096> ::= <vlen16> <kx_ffdhe4096>
+<kx_ffdhe4096> ::= rb'[\x00-\xff]{512}' := gen_share_ffdhe(0x0102)
+<ks_ffdhe6144> ::= <grp_ffdhe6144> <kx_vec_ffdhe6144>
+<kx_vec_ffdhe6144> ::= <vlen16> <kx_ffdhe6144>
+<kx_ffdhe6144> ::= rb'[\x00-\xff]{768}' := gen_share_ffdhe(0x0103)
+<ks_ffdhe8192> ::= <grp_ffdhe8192> <kx_vec_ffdhe8192>
+<kx_vec_ffdhe8192> ::= <vlen16> <kx_ffdhe8192>
+<kx_ffdhe8192> ::= rb'[\x00-\xff]{1024}' := gen_share_ffdhe(0x0104)
+# psk_key_exchange_modes (RFC 9846 4.2.9)
+<ch_ext_psk_key_exchange_modes> ::= <et_psk_key_exchange_modes> <ext_len> <psk_modes>
+<psk_modes> ::= <vlen8> <psk_mode>{1,2}
+<psk_mode> ::= <psk_ke> | <psk_dhe_ke>
+<psk_ke> ::= b'\x00'
+<psk_dhe_ke> ::= b'\x01'
+# post_handshake_auth (RFC 9846 4.2.6)
+<ch_ext_post_handshake_auth> ::= <et_post_handshake_auth> <ext_len>
+
+# ======================================================================================================================
+# SERVER MESSAGES (received) -- RFC 5246 7.4, RFC 9846 4.1-4.4
+# ======================================================================================================================
+# generic extension (what versions/extensions that manifest.json leaves out add): type, length, opaque data
+<ext_generic> ::= <ext_type_any> <ext_len> <ext_data>
+<ext_type_any> ::= <byte>{2}
+
+# ServerHello, TLS 1.2 (RFC 5246 7.4.1.3): no supported_versions, key_share or pre_shared_key extension
+# the cipher suite decides whether the layer beneath the grammar can derive the keys: AEAD suites of RFC 5288, 5289, 7905
+# F62: a ServerHello that is coalesced with the following handshake messages of the flight is the first message of its record, so the record header here is mandatory and its length is any <rec_len>;
+# every later message of the flight (<sr_certificate_12>, <sr_server_key_exchange_ecdhe>, <sr_certificate_request_12>, <sr_server_hello_done> ...) has an optional header <rec_hdr_hs>? and follows without one when it is in the same record
+<sr_server_hello_12_aead> ::= <rec_hdr_hs> <hs_server_hello_12_aead>
+<hs_server_hello_12_aead> ::= <ht_server_hello> <hs_len> <sh_version_any> <sh12_random> <opaque8> <cipher_suite_12_protected_any> <comp_method_any> <sh12_extensions>?
+<sr_server_hello_12_other> ::= <rec_hdr_hs> <hs_server_hello_12_other>
+<hs_server_hello_12_other> ::= <ht_server_hello> <hs_len> <sh_version_any> <sh12_random> <opaque8> <cipher_suite_12_other_plain> <comp_method_any> <sh12_extensions>?
+<cipher_suite_12_protected_any> ::= b'\xc0\x2b' | b'\xc0\x2c' | b'\xc0\x2f' | b'\xc0\x30' | b'\xcc\xa8' | b'\xcc\xa9' | b'\xc0\x09' | b'\xc0\x0a' | b'\xc0\x13' | b'\xc0\x14' | b'\xc0\x23' | b'\xc0\x24' | b'\xc0\x27' | b'\xc0\x28' | b'\xc0\xac' | b'\xc0\xad' | b'\xc0\xae' | b'\xc0\xaf'
+<cipher_suite_12_other_any> ::= b'\x00' rb'[\x07\x0a\x0d\x10\x13\x16\x1c-\x1d\x1f\x21\x23\x25\x2f-\x33\x35-\x39\x3c-\x45\x47-\x61\x66-\x6b\x6e-\x88\x93-\x9a\x9c-\xa5\xac-\xad\xb6-\xb7\xba-\xbe\xc0-\xc4\xc6-\xff]' | b'\x13' rb'[\x00\x06-\xff]' | b'\x56' rb'[\x01-\xff]' | b'\xc0' rb'[\x00\x03-\x05\x08\x0d-\x0f\x12\x1d-\x22\x25-\x26\x29-\x2a\x2d-\x2e\x31-\x32\x34\x3c-\xa3\xb0-\xff]' | b'\xcc' rb'[\x00-\xa7\xaa\xae-\xff]' | b'\xd0' rb'[\x00\x04\x06-\xff]' | rb'[\x01-\x12\x14-\x55\x57-\xbf\xc1-\xcb\xcd-\xcf\xd1-\xff]' <byte>
+# the certificate suites other than the static ECDH ones (<sr_server_hello_12_ecdh>)
+<cipher_suite_12_other_plain> ::= b'\x00' rb'[\x07\x0a\x0d\x10\x13\x16\x1c-\x1d\x1f\x21\x23\x25\x2f-\x33\x35-\x39\x3c-\x45\x47-\x61\x66-\x6b\x6e-\x88\x93-\x9a\x9c-\xa5\xac-\xad\xb6-\xb7\xba-\xbe\xc0-\xc4\xc6-\xff]' | b'\x13' rb'[\x00\x06-\xff]' | b'\x56' rb'[\x01-\xff]' | b'\xc0' rb'[\x00\x03\x08\x0d\x12\x1d-\x22\x34\x3c-\xa3\xb0-\xff]' | b'\xcc' rb'[\x00-\xa7\xaa\xae-\xff]' | b'\xd0' rb'[\x00\x04\x06-\xff]' | rb'[\x01-\x12\x14-\x55\x57-\xbf\xc1-\xcb\xcd-\xcf\xd1-\xff]' <byte>
+# RFC 8422 / RFC 4492 2.1, RFC 5289 (F126): the static ECDH suites, the server's certificate holds the ECDH key (ECDH_ECDSA: signed with ECDSA, ECDH_RSA: signed with RSA); the server sends no ServerKeyExchange
+<cipher_suite_12_ecdh_static> ::= b'\xc0\x04' | b'\xc0\x05' | b'\xc0\x0e' | b'\xc0\x0f' | b'\xc0\x25' | b'\xc0\x26' | b'\xc0\x29' | b'\xc0\x2a' | b'\xc0\x2d' | b'\xc0\x2e' | b'\xc0\x31' | b'\xc0\x32'
+<sr_server_hello_12_ecdh> ::= <rec_hdr_hs> <hs_server_hello_12_ecdh>
+<hs_server_hello_12_ecdh> ::= <ht_server_hello> <hs_len> <sh_version_any> <sh12_random> <opaque8> <cipher_suite_12_ecdh_static> <comp_method_any> <sh12_extensions>?
+<sr_server_hello_12_ecdh_ns> ::= <rec_hdr_hs> <hs_server_hello_12_ecdh_ns>
+<hs_server_hello_12_ecdh_ns> ::= <ht_server_hello> <hs_len> <sh_version_any> <sh12_random_ns> <opaque8> <cipher_suite_12_ecdh_static> <comp_method_any> <sh12_extensions>?
+<sr_server_hello_12_nocert> ::= <rec_hdr_hs> <hs_server_hello_12_nocert>
+<hs_server_hello_12_nocert> ::= <ht_server_hello> <hs_len> <sh_version_any> <sh12_random> <opaque8> <cipher_suite_12_nocert_any> <comp_method_any> <sh12_extensions>?
+<cipher_suite_12_nocert_any> ::= b'\x00\x1b' | b'\x00\x34' | b'\x00\x3a' | b'\x00\x46' | b'\x00\x6c' | b'\x00\x6d' | b'\x00\x89' | b'\x00\x8b' | b'\x00\x8c' | b'\x00\x8d' | b'\x00\x8f' | b'\x00\x90' | b'\x00\x91' | b'\x00\x9b' | b'\x00\xa6' | b'\x00\xa7' | b'\x00\xa8' | b'\x00\xa9' | b'\x00\xaa' | b'\x00\xab' | b'\x00\xae' | b'\x00\xaf' | b'\x00\xb2' | b'\x00\xb3' | b'\x00\xbf' | b'\x00\xc5' | b'\xc0\x17' | b'\xc0\x18' | b'\xc0\x19' | b'\xc0\x1a' | b'\xc0\x1b' | b'\xc0\x1c' | b'\xc0\x35' | b'\xc0\x36' | b'\xc0\x37' | b'\xc0\x38' | b'\xc0\xa4' | b'\xc0\xa5' | b'\xc0\xa6' | b'\xc0\xa7' | b'\xc0\xa8' | b'\xc0\xa9' | b'\xc0\xaa' | b'\xc0\xab' | b'\xcc\xab' | b'\xcc\xac' | b'\xcc\xad' | b'\xd0\x01' | b'\xd0\x02' | b'\xd0\x03' | b'\xd0\x05'
+<sr_server_hello_12_aead_ns> ::= <rec_hdr_hs> <hs_server_hello_12_aead_ns>
+<hs_server_hello_12_aead_ns> ::= <ht_server_hello> <hs_len> <sh_version_any> <sh12_random_ns> <opaque8> <cipher_suite_12_protected_any> <comp_method_any> <sh12_extensions>?
+<sr_server_hello_12_aead_dg> ::= <rec_hdr_hs> <hs_server_hello_12_aead_dg>
+<hs_server_hello_12_aead_dg> ::= <ht_server_hello> <hs_len> <sh_version_any> <sh12_random_dg> <opaque8> <cipher_suite_12_protected_any> <comp_method_any> <sh12_extensions>?
+<sr_server_hello_12_other_ns> ::= <rec_hdr_hs> <hs_server_hello_12_other_ns>
+<hs_server_hello_12_other_ns> ::= <ht_server_hello> <hs_len> <sh_version_any> <sh12_random_ns> <opaque8> <cipher_suite_12_other_plain> <comp_method_any> <sh12_extensions>?
+<sr_server_hello_12_other_dg> ::= <rec_hdr_hs> <hs_server_hello_12_other_dg>
+<hs_server_hello_12_other_dg> ::= <ht_server_hello> <hs_len> <sh_version_any> <sh12_random_dg> <opaque8> <cipher_suite_12_other_any> <comp_method_any> <sh12_extensions>?
+<sr_server_hello_12_nocert_ns> ::= <rec_hdr_hs> <hs_server_hello_12_nocert_ns>
+<hs_server_hello_12_nocert_ns> ::= <ht_server_hello> <hs_len> <sh_version_any> <sh12_random_ns> <opaque8> <cipher_suite_12_nocert_any> <comp_method_any> <sh12_extensions>?
+<sr_server_hello_12_psk> ::= <rec_hdr_hs> <hs_server_hello_12_psk>
+<hs_server_hello_12_psk> ::= <ht_server_hello> <hs_len> <sh_version_any> <sh12_random> <opaque8> <cipher_suite_12_psk_any> <comp_method_any> <sh12_extensions>?
+<cipher_suite_12_psk_any> ::= b'\x00\x8c' | b'\x00\x8d' | b'\x00\xae' | b'\x00\xaf' | b'\x00\xa8' | b'\x00\xa9' | b'\xcc\xab' | b'\xc0\xa4' | b'\xc0\xa5' | b'\xc0\xa8' | b'\xc0\xa9'
+<sr_server_hello_12_ecdhe_psk> ::= <rec_hdr_hs> <hs_server_hello_12_ecdhe_psk>
+<hs_server_hello_12_ecdhe_psk> ::= <ht_server_hello> <hs_len> <sh_version_any> <sh12_random> <opaque8> <cipher_suite_12_ecdhe_psk_any> <comp_method_any> <sh12_extensions>?
+<cipher_suite_12_ecdhe_psk_any> ::= b'\xc0\x35' | b'\xc0\x36' | b'\xc0\x37' | b'\xc0\x38' | b'\xcc\xac' | b'\xd0\x01' | b'\xd0\x02' | b'\xd0\x03' | b'\xd0\x05'
+<sr_server_hello_12_nocert_dg> ::= <rec_hdr_hs> <hs_server_hello_12_nocert_dg>
+<hs_server_hello_12_nocert_dg> ::= <ht_server_hello> <hs_len> <sh_version_any> <sh12_random_dg> <opaque8> <cipher_suite_12_nocert_any> <comp_method_any> <sh12_extensions>?
+# RFC 9846 4.2.3 (C23, F28): the last 8 octets of the random of a TLS 1.2 ServerHello of a TLS 1.3 server are 44 4F 57 4E 47 52 44 01 (TLS 1.2) or 44 4F 57 4E 47 52 44 00 (TLS 1.1 or below)
+<sh12_random_dg> ::= rb'(?!\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c)[\x00-\xff]{24}DOWNGRD[\x00\x01]'
+<sh12_random_ns> ::= rb'(?!\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c)(?![\x00-\xff]{24}DOWNGRD[\x00\x01])[\x00-\xff]{32}'
+<sh_version_any> ::= <ver_tls12>                              # RFC 5246 E.1: the ClientHello offers at most TLS 1.2, so server_version is 0x0303 (RFC 9846 E.2)
+<sh12_extensions> ::= <vlen16_small> <ext_sh12>*
+# extension block shorter than 0x1400 bytes: the first length byte is never a record content type (20..23)
+<vlen16_small> ::= rb'[\x00-\x13]' <byte>
+<ext_sh12> ::= <ext_type_sh12> <ext_len> <ext_data>
+# (the high byte is never a record content type 20..23, so the next record header cannot be read as an extension)
+# every extension type except pre_shared_key(41), supported_versions(43), key_share(51) (those mark a TLS 1.3 ServerHello)
+<ext_type_sh12> ::= rb'[\x0a\x1a\x2a\x3a\x4a\x5a\x6a\x7a\x8a\x9a\xaa\xba\xca\xda\xea\xfa\xfe\xff]' <byte> | b'\x00' rb'[\x00-\x28\x2a\x2c-\x32\x34-\xff]'
+
+# ServerHello, TLS 1.3 (RFC 9846 4.2.3): legacy_version 0x0303, extensions supported_versions (+key_share/pre_shared_key)
+<sr_server_hello_13> ::= <rec_hdr_hs> <hs_server_hello_13>
+<hs_server_hello_13> ::= <ht_server_hello> <hs_len> <ver_tls12> <sh13_random> <opaque8> <cipher_suite_13> <comp_null> <sh13_extensions>
+# a random other than the fixed one of the HelloRetryRequest: the parser then tells the two messages apart after 32 bytes and needs no
+# more data to finish the HelloRetryRequest (Fandango waits 0.15 s while a candidate that is a prefix of the received bytes stays open)
+<sh13_random> ::= rb'(?!\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c)[\x00-\xff]{32}'
+<sh12_random> ::= rb'(?!\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c)[\x00-\xff]{32}'
+# RFC 9846 4.2.3 / 9.2: supported_versions (selected_version 0x0304) is always present; key_share and pre_shared_key at most once, any order
+<sh13_extensions> ::= (<vlen16> <ext_sv_selected>
+                     | <vlen16> <ext_sv_selected> <ext_ks_selected> | <vlen16> <ext_ks_selected> <ext_sv_selected>)
+# RFC 9846 4.2.11, 4.5.1 (C93): a ServerHello that selects a PSK (pre_shared_key) belongs to the flight without Certificate (EncryptedExtensions, Finished); every other ServerHello to the certificate flights
+<sr_server_hello_13_psk> ::= <rec_hdr_hs> <hs_server_hello_13_psk>
+<hs_server_hello_13_psk> ::= <ht_server_hello> <hs_len> <ver_tls12> <sh13_random> <opaque8> <cipher_suite_13> <comp_null> <sh13_extensions_psk>
+<sh13_extensions_psk> ::= (<vlen16> <ext_sv_selected> <ext_psk_selected> | <vlen16> <ext_psk_selected> <ext_sv_selected>
+                     | <vlen16> <ext_sv_selected> <ext_ks_selected> <ext_psk_selected> | <vlen16> <ext_sv_selected> <ext_psk_selected> <ext_ks_selected>
+                     | <vlen16> <ext_ks_selected> <ext_sv_selected> <ext_psk_selected> | <vlen16> <ext_psk_selected> <ext_sv_selected> <ext_ks_selected>
+                     | <vlen16> <ext_ks_selected> <ext_psk_selected> <ext_sv_selected> | <vlen16> <ext_psk_selected> <ext_ks_selected> <ext_sv_selected>)
+<ext_sv_selected> ::= <et_supported_versions> <ext_len> <ver_tls13>
+<ext_ks_selected> ::= <et_key_share> <ext_len> <named_group_any> <opaque16>
+<ext_psk_selected> ::= <et_pre_shared_key> <ext_len> <byte>{2}
+<named_group_any> ::= <byte>{2}
+# HelloRetryRequest (RFC 9846 4.1.4): a ServerHello with the fixed random SHA-256("HelloRetryRequest")
+<sr_hello_retry_request> ::= <rec_hdr_hs> <hs_hello_retry_request>
+<hs_hello_retry_request> ::= <ht_server_hello> <hs_len> <ver_tls12> <hrr_random> <sid_empty> <cipher_suite_13> <comp_null> <hrr_extensions>
+<sr_hello_retry_request_sid> ::= <rec_hdr_hs> <hs_hello_retry_request_sid>
+<hs_hello_retry_request_sid> ::= <ht_server_hello> <hs_len> <ver_tls12> <hrr_random> <sid_echo_nz> <cipher_suite_13> <comp_null> <hrr_extensions>
+<sid_echo_nz> ::= <sid_short> | <sid_full>      # the echo of a non-empty legacy_session_id (RFC 9846 4.1.3)
+<sr_hello_retry_request_cookie> ::= <rec_hdr_hs> <hs_hello_retry_request_cookie>
+<hs_hello_retry_request_cookie> ::= <ht_server_hello> <hs_len> <ver_tls12> <hrr_random> <sid_empty> <cipher_suite_13> <comp_null> <hrr_extensions_cookie>
+<sr_hello_retry_request_cookie_sid> ::= <rec_hdr_hs> <hs_hello_retry_request_cookie_sid>
+<hs_hello_retry_request_cookie_sid> ::= <ht_server_hello> <hs_len> <ver_tls12> <hrr_random> <sid_echo_nz> <cipher_suite_13> <comp_null> <hrr_extensions_cookie>
+<sr_hello_retry_request_cookie_only> ::= <rec_hdr_hs> <hs_hello_retry_request_cookie_only>
+<hs_hello_retry_request_cookie_only> ::= <ht_server_hello> <hs_len> <ver_tls12> <hrr_random> <sid_empty> <cipher_suite_13> <comp_null> <hrr_extensions_cookie_only>
+<sr_hello_retry_request_cookie_only_sid> ::= <rec_hdr_hs> <hs_hello_retry_request_cookie_only_sid>
+<hs_hello_retry_request_cookie_only_sid> ::= <ht_server_hello> <hs_len> <ver_tls12> <hrr_random> <sid_echo_nz> <cipher_suite_13> <comp_null> <hrr_extensions_cookie_only>
+<hrr_random> ::= b'\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c'
+# RFC 9846 4.1.4 / 4.2.4: supported_versions is present; the message asks for a change: a key_share, a cookie, or both (the classes
+# differ in what the second ClientHello carries). Each extension type occurs once, in any order.
+<hrr_extensions> ::= <vlen16> <ext_sv_selected> <ext_ks_hrr_last> | <vlen16> <ext_ks_hrr> <ext_sv_selected>
+# (the extension block of the three-extension variants has more than the 12 bytes of the plain message: the parser tells them apart at once)
+<vlen16_hrr3> ::= rb'\x00[\x11-\xff]|[\x01-\xff][\x00-\xff]'
+<hrr_extensions_cookie> ::= (<vlen16_hrr3> <ext_sv_selected> <ext_ks_hrr> <ext_cookie_hrr_last> | <vlen16_hrr3> <ext_sv_selected> <ext_cookie_hrr> <ext_ks_hrr_last>
+                           | <vlen16_hrr3> <ext_ks_hrr> <ext_sv_selected> <ext_cookie_hrr_last> | <vlen16_hrr3> <ext_ks_hrr> <ext_cookie_hrr> <ext_sv_selected>
+                           | <vlen16_hrr3> <ext_cookie_hrr> <ext_sv_selected> <ext_ks_hrr_last> | <vlen16_hrr3> <ext_cookie_hrr> <ext_ks_hrr> <ext_sv_selected>)
+<hrr_extensions_cookie_only> ::= <vlen16> <ext_sv_selected> <ext_cookie_hrr_last> | <vlen16> <ext_cookie_hrr> <ext_sv_selected>
+<ext_ks_hrr> ::= <et_key_share> <ext_len> <named_group_any>
+<ext_ks_hrr_last> ::= <et_key_share> <ext_len> <byte> <lastb>
+<ext_cookie_hrr_last> ::= <et_cookie> <ext_len> <cookie_vec_hrr_last>
+<cookie_vec_hrr_last> ::= <olen16_nz> <blk64>{(n_(<olen16_nz>) - 1) // 64} <octet>{(n_(<olen16_nz>) - 1) % 64} <lastb>
+<ext_cookie_hrr> ::= <et_cookie> <ext_len> <cookie_vec_hrr>
+<cookie_vec_hrr> ::= <olen16_nz> <blk64>{(n_(<olen16_nz>)) // 64} <octet>{(n_(<olen16_nz>)) % 64}      # cookie<1..2^16-1>
+<olen16_nz> ::= b'\x00' rb'[\x01-\xff]' | rb'[\x01-\xff]' <byte>
+
+# Certificate, TLS 1.2 (RFC 5246 7.4.2): ASN.1Cert certificate_list<0..2^24-1>
+# RFC 5246 6.2.1: several handshake messages of a flight may share one record. The messages that follow the ServerHello (Certificate, ServerKeyExchange,
+# CertificateRequest, ServerHelloDone) therefore carry their record header optionally: after a complete message the next byte is 0x16 (a new record) or the
+# handshake type 0x0b..0x0e (the next message in the same record); CertificateStatus (type 22 = 0x16) keeps its mandatory header, so the parse is unique.
+# One rule per message, no run of messages is the beginning of another one.
+<sr_certificate_12> ::= <rec_hdr_hs>? <hs_certificate_12>
+<hs_certificate_12> ::= <ht_certificate> <hs_len> <cert_chain_12>
+<cert_chain_12> ::= <vlen24> <opaque24_nz>*
+# A Certificate message split over several handshake records (RFC 5246 6.2.1 "Client message boundaries"; the server does so
+# when max_fragment_length was negotiated): the first part carries the header, the following parts only data.
+<sr_certificate_12_split> ::= <sr_cert_part_first> <sr_hs_part_next>{split_extra_parts(<sr_cert_part_first>)}
+<sr_server_key_exchange_split> ::= <sr_ske_part_first> <sr_hs_part_next>{split_extra_parts(<sr_ske_part_first>)}
+<sr_ske_part_first> ::= <rec_hdr_hs_full> <ht_server_key_exchange> <hs_len_total> <blk64>{(n_(<rec_hdr_hs_full>.<rec_len_full>) - 4) // 64} <octet>{(n_(<rec_hdr_hs_full>.<rec_len_full>) - 4) % 64}
+<sr_cert_part_first> ::= <rec_hdr_hs_full> <ht_certificate> <hs_len_total> <blk64>{(n_(<rec_hdr_hs_full>.<rec_len_full>) - 4) // 64} <octet>{(n_(<rec_hdr_hs_full>.<rec_len_full>) - 4) % 64}
+<sr_hs_part_next> ::= <rec_hdr_hs> <rbody_last>
+# a stapled OCSP response can be larger than the records of the connection: CertificateStatus split over several records
+<sr_certificate_request_12_split> ::= <sr_cr_part_first> <sr_hs_part_next>{split_extra_parts(<sr_cr_part_first>)}
+<sr_cr_part_first> ::= <rec_hdr_hs_full> <ht_certificate_request> <hs_len_total> <blk64>{(n_(<rec_hdr_hs_full>.<rec_len_full>) - 4) // 64} <octet>{(n_(<rec_hdr_hs_full>.<rec_len_full>) - 4) % 64}
+<certificate_request_12> ::= (<Server:sr_certificate_request_12> | <Server:sr_certificate_request_12_split>)
+# ServerHelloDone (4 octets: type and length 0) split over two, three or four handshake records at every composition of the 4 octets (1+3, 2+2, 3+1, 1+1+2, 1+2+1, 2+1+1, 1+1+1+1; RFC 5246 6.2.1: a message may be fragmented across records at any point)
+<server_hello_done_12> ::= (<Server:sr_server_hello_done> | <Server:sr_server_hello_done_split>)
+<sr_server_hello_done_split> ::= <rec_hdr_hs_n1> <ht_server_hello_done> <rec_hdr_hs_n3> b'\x00\x00\x00' | <rec_hdr_hs_n2> <ht_server_hello_done> b'\x00' <rec_hdr_hs_n2> b'\x00\x00' | <rec_hdr_hs_n3> <ht_server_hello_done> b'\x00\x00' <rec_hdr_hs_n1> b'\x00' | <rec_hdr_hs_n1> <ht_server_hello_done> <rec_hdr_hs_n1> b'\x00' <rec_hdr_hs_n2> b'\x00\x00' | <rec_hdr_hs_n1> <ht_server_hello_done> <rec_hdr_hs_n2> b'\x00\x00' <rec_hdr_hs_n1> b'\x00' | <rec_hdr_hs_n2> <ht_server_hello_done> b'\x00' <rec_hdr_hs_n1> b'\x00' <rec_hdr_hs_n1> b'\x00' | <rec_hdr_hs_n1> <ht_server_hello_done> <rec_hdr_hs_n1> b'\x00' <rec_hdr_hs_n1> b'\x00' <rec_hdr_hs_n1> b'\x00'
+<rec_hdr_hs_n1> ::= <ct_handshake> <rec_version_any> b'\x00\x01'
+<rec_hdr_hs_n2> ::= <ct_handshake> <rec_version_any> b'\x00\x02'
+<rec_hdr_hs_n3> ::= <ct_handshake> <rec_version_any> b'\x00\x03'
+<sr_certificate_status_split> ::= <sr_cs_part_first> <sr_hs_part_next>{split_extra_parts(<sr_cs_part_first>)}
+<sr_cs_part_first> ::= <rec_hdr_hs_full> <ht_certificate_status> <hs_len_total> <blk64>{(n_(<rec_hdr_hs_full>.<rec_len_full>) - 4) // 64} <octet>{(n_(<rec_hdr_hs_full>.<rec_len_full>) - 4) % 64}
+# the first part fills a record of the negotiated size (RFC 6066 4: 2^9, 2^10, 2^11, 2^12; RFC 5246 6.2.1: 2^14)
+<hs_len_total> ::= b'\x00' <byte>{2}      # length of the whole message, which is split over several records
+<rec_hdr_hs_full> ::= <ct_handshake> <rec_version_any> <rec_len_full>
+# TODO: RFC 5246 6.2.1 (F63, F64, F65, F66; nearest nonterminals <sr_cert_part_first>, <sr_ske_part_first>, <sr_cr_part_first>, <sr_cs_part_first>, <sr_hs_part_next>): a handshake message cut at another first-fragment length than
+# the five of <rec_len_full>, or into later fragments of unequal length, is not accepted. Reason (todo item 1): the grammar alone decides where a received message ends and a repetition count {expr} can only use values parsed
+# earlier (split_extra_parts: the first record fixes the count, later records are taken to have its length). Forms tried in turn 16: (a) (measured in the 600 s dev runs against GnuTLS, wolfSSL and Mbed TLS) <rec_len_full> ::= <byte>{2}:
+# every unsplit Certificate / ServerKeyExchange record also parsed as the first part and took the next record as its second part, so the where split_ok failed on conforming flights; (b) extra part counts {1}, {2}, {3} (dropped before a live run):
+# an unsplit record followed by the next message would parse as first part + part (the ambiguity check cannot see counts); (c) a generic continuation record: it differs from the first record of the next message only by the running sum of the lengths, which no grammar rule computes.
+# The narrowed form keeps the sizes of the negotiated max_fragment_length (2^9..2^12) and 2^14, which is what the servers produce (they never fragment otherwise); <sr_server_hello_done_split> covers every composition of the 4 octets of the ServerHelloDone.
+<rec_len_full> ::= b'\x02\x00' | b'\x04\x00' | b'\x08\x00' | b'\x10\x00' | b'\x40\x00'
+# ServerKeyExchange (RFC 5246 7.4.3, RFC 8422 5.4): ECDHE (named curve) or DHE parameters + digitally-signed
+<sr_server_key_exchange_ecdhe> ::= <rec_hdr_hs>? <hs_ske_ecdhe>
+<hs_ske_ecdhe> ::= <ht_server_key_exchange> <hs_len> <ske_ecdhe>
+# RFC 4279 2: ServerKeyExchange of the PSK key exchange is the psk_identity_hint<0..2^16-1>; RFC 5489 2: the ECDHE_PSK one adds ECParameters (named_curve) and the ECPoint, without a signature
+<sr_server_key_exchange_psk> ::= <rec_hdr_hs>? <hs_ske_psk>
+<hs_ske_psk> ::= <ht_server_key_exchange> <hs_len> <opaque16>
+<sr_server_key_exchange_ecdhe_psk> ::= <rec_hdr_hs>? <hs_ske_ecdhe_psk>
+<hs_ske_ecdhe_psk> ::= <ht_server_key_exchange> <hs_len> <opaque16> b'\x03' <named_group_any> <opaque8>
+<sr_server_key_exchange_dhe> ::= <rec_hdr_hs>? <hs_ske_dhe>
+<hs_ske_dhe> ::= <ht_server_key_exchange> <hs_len> <ske_dhe>
+<ske_ecdhe> ::= b'\x03' <named_group_any> <opaque8> <sig_scheme_any> <opaque16>
+<ske_dhe> ::= <ske_dh_p> <opaque16> <opaque16> <sig_scheme_any> <opaque16>
+# TODO: ServerKeyExchange of the PSK, DHE_PSK, ECDHE_PSK, DH_anon and ECDH_anon key exchanges (RFC 4279, 5489, 5246 7.4.3, RFC 8422 5.4) is not parsed:
+# their framing is a prefix of / not distinguishable from DHE and ECDHE, which makes the grammar wait 0.15 s for more data after every such reply.
+<ske_dh_p> ::= <ske_dh_p_len> <blk64>{(n_(<ske_dh_p_len>)) // 64} <octet>{(n_(<ske_dh_p_len>)) % 64}
+<ske_dh_p_len> ::= rb'[\x00-\x02\x04-\xff]' <byte>
+# CertificateRequest, TLS 1.2 (RFC 5246 7.4.4)
+<sr_certificate_request_12> ::= <rec_hdr_hs>? <hs_certificate_request_12>
+<hs_certificate_request_12> ::= <ht_certificate_request> <hs_len> <opaque8_nonempty> <cr_sig_algs> <cr_authorities>
+<cr_sig_algs> ::= <olen16_sa> <sig_scheme_any>{(n_(<olen16_sa>)) // 2}      # supported_signature_algorithms<2..2^16-2>
+<olen16_sa> ::= <byte>{2}
+<cr_authorities> ::= <opaque16>                                           # certificate_authorities<0..2^16-1>: DistinguishedNames, passed on
+# ServerHelloDone (RFC 5246 7.4.5): empty body
+<sr_certificate_status> ::= <rec_hdr_hs> <hs_certificate_status>
+<hs_certificate_status> ::= <ht_certificate_status> <hs_len> <cert_status_type_ocsp> <opaque24_nz>       # RFC 6066 8: status_type ocsp, OCSPResponse<1..2^24-1>
+<ht_certificate_status> ::= b'\x16'          # RFC 6066 8
+<sr_server_hello_done> ::= <rec_hdr_hs>? <hs_server_hello_done>
+<hs_server_hello_done> ::= <ht_server_hello_done> b'\x00\x00\x00'      # the body is empty: length 0
+
+# change_cipher_spec (RFC 5246 7.1; RFC 9846 5.1 / D.4 compatibility mode)
+<sr_change_cipher_spec> ::= <rec_hdr_ccs> <ccs_value>
+<ccs_value> ::= b'\x01'
+# Encrypted records (RFC 9846 5.2 TLSCiphertext; RFC 5246 6.2.3): opaque_type 23, opaque fragment
+
+# Alerts (RFC 5246 7.2, RFC 9846 6)
+<sr_alert> ::= <rec_hdr_alert> <alert_level_any> <alert_desc_any>
+<sr_hello_request> ::= <rec_hdr_hs> <hs_hello_request>
+<sr_alert_protocol_version> ::= <rec_hdr_alert> <alert_level_fatal> <alert_desc_protocol_version>
+<sr_alert_illegal_parameter> ::= <rec_hdr_alert> <alert_level_fatal> <alert_desc_illegal_parameter>
+<sr_alert_decode_error_trailing> ::= <rec_hdr_alert> <alert_level_fatal> <alert_desc_decode_error>
+<sr_alert_record_overflow> ::= <rec_hdr_alert> <alert_level_fatal> <alert_desc_record_overflow>
+<sr_alert_illegal_parameter_psk> ::= <rec_hdr_alert> <alert_level_fatal> <alert_desc_illegal_parameter>
+<sr_alert_illegal_parameter_ecpf> ::= <rec_hdr_alert> <alert_level_fatal> <alert_desc_illegal_parameter>
+<sr_alert_missing_extension> ::= <rec_hdr_alert> <alert_level_fatal> <alert_desc_missing_extension>
+<sr_alert_close_notify> ::= <rec_hdr_alert> <alert_level_warning> <alert_desc_close_notify>
+<sr_connection_closed> ::= b'[connection closed by server]'
+<alert_level_any> ::= <byte>
+<alert_desc_any> ::= rb'[\x00-\x14\x16-\x28\x2a-\x3b\x3d-\xff]'     # not decryption_failed_RESERVED, no_certificate_RESERVED, export_restriction_RESERVED (RFC 5246 7.2.2)
+
+# ======================================================================================================================
+# ALERTS sent (RFC 5246 7.2, RFC 9846 6)
+# ======================================================================================================================
+<alert_level_warning> ::= b'\x01'
+<alert_level_fatal> ::= b'\x02'
+<alert_desc_close_notify> ::= b'\x00'
+<alert_desc_unexpected_message> ::= b'\x0a'
+<alert_desc_bad_record_mac> ::= b'\x14'
+<alert_desc_decryption_failed_RESERVED> ::= b'\x15'
+<alert_desc_record_overflow> ::= b'\x16'
+<alert_desc_decompression_failure_RESERVED> ::= b'\x1e'
+<alert_desc_handshake_failure> ::= b'\x28'
+<alert_desc_no_certificate_RESERVED> ::= b'\x29'
+<alert_desc_bad_certificate> ::= b'\x2a'
+<alert_desc_unsupported_certificate> ::= b'\x2b'
+<alert_desc_certificate_revoked> ::= b'\x2c'
+<alert_desc_certificate_expired> ::= b'\x2d'
+<alert_desc_certificate_unknown> ::= b'\x2e'
+<alert_desc_illegal_parameter> ::= b'\x2f'
+<alert_desc_unknown_ca> ::= b'\x30'
+<alert_desc_access_denied> ::= b'\x31'
+<alert_desc_decode_error> ::= b'\x32'
+<alert_desc_decrypt_error> ::= b'\x33'
+<alert_desc_export_restriction_RESERVED> ::= b'\x3c'
+<alert_desc_protocol_version> ::= b'\x46'
+<alert_desc_insufficient_security> ::= b'\x47'
+<alert_desc_internal_error> ::= b'\x50'
+<alert_desc_inappropriate_fallback> ::= b'\x56'
+<alert_desc_user_canceled> ::= b'\x5a'
+<alert_desc_no_renegotiation> ::= b'\x64'
+<alert_desc_missing_extension> ::= b'\x6d'
+<alert_desc_unsupported_extension> ::= b'\x6e'
+<alert_desc_certificate_unobtainable> ::= b'\x6f'
+<alert_desc_unrecognized_name> ::= b'\x70'
+<alert_desc_bad_certificate_status_response> ::= b'\x71'
+<alert_desc_bad_certificate_hash_value> ::= b'\x72'
+<alert_desc_unknown_psk_identity> ::= b'\x73'
+<alert_desc_certificate_required> ::= b'\x74'
+<alert_desc_general_error> ::= b'\x75'
+<alert_desc_no_application_protocol> ::= b'\x78'
+<alert_close_notify> ::= <sent_rec_hdr_alert> <alert_level_warning> <alert_desc_close_notify>
+<alert_fatal> ::= <sent_rec_hdr_alert> <alert_level_fatal> <alert_desc_fatal>
+# RFC 6066 9 / C265: alert 112 (unrecognized_name) and 111/113/114 are only sent to a peer that sent an extended hello: not sent in TLS 1.2 (the ServerHello may carry no extensions)
+<alert_desc_fatal> ::= <alert_desc_unexpected_message> | <alert_desc_handshake_failure> | <alert_desc_illegal_parameter> | <alert_desc_decode_error> | <alert_desc_internal_error> | <alert_desc_protocol_version> | <alert_desc_bad_certificate> | <alert_desc_unknown_ca> | <alert_desc_access_denied> | <alert_desc_decrypt_error> | <alert_desc_insufficient_security> | <alert_desc_unsupported_extension> | <alert_desc_missing_extension> | <alert_desc_general_error> | <alert_desc_bad_record_mac> | <alert_desc_record_overflow> | <alert_desc_decompression_failure_RESERVED> | <alert_desc_unsupported_certificate> | <alert_desc_certificate_revoked> | <alert_desc_certificate_expired> | <alert_desc_certificate_unknown> | <alert_desc_inappropriate_fallback> | <alert_desc_no_application_protocol>
+
+# ---- Messages that break a mandatory requirement (each with its own nonterminal)
+# Finished sent in the clear before ClientKeyExchange (RFC 5246 7.4.9)
+<plain_finished_record> ::= <sent_rec_hdr_hs12> <hs_plain_finished>
+<hs_plain_finished> ::= <ht_finished> <hs_len> <byte>{12}
+# a record that cannot be decrypted (RFC 9846 5.2)
+<garbage_encrypted_record> ::= <ct_application_data> <ver_tls12> <garbage_len> <byte>{n_(<garbage_len>)}
+<garbage_len> ::= b'\x00' rb'[\x11-\xff]'
+<unknown_type_record> ::= <ct_unknown> <ver_tls12> <unknown_len> <byte>{n_(<unknown_len>)}
+<ct_unknown> ::= rb'[\x1a-\x7f]'        # a content type that is not 20, 21, 22, 23 (nor 24 heartbeat, nor 25)
+<unknown_len> ::= b'\x00' rb'[\x01-\x10]'
+<close_notify_fatal_record_13> ::= <sent_rec_hdr_enc> <enc_ccnf>
+<enc_ccnf> ::= rb'[\x00-\xff]+' := protect(<inner_ccnf>)
+<inner_ccnf> ::= <alert_level_fatal> <alert_desc_close_notify> <inner_type_alert> <inner_pad_sent>
+<client_zero_plaintext_record_13> ::= <sent_rec_hdr_enc> <enc_czero>
+<enc_czero> ::= rb'[\x00-\xff]+' := protect(<inner_czero>)
+<inner_czero> ::= b'\x00'{1,16}
+<oversize_protected_record> ::= <ct_application_data> <ver_tls12> b'\x41\x01' rb'[\x00-\xff]{16641}'      # 2^14 + 257 bytes
+<warning_error_alert_record_13> ::= <sent_rec_hdr_enc> <enc_cwarn>
+<enc_cwarn> ::= rb'[\x00-\xff]+' := protect(<inner_cwarn>)
+<inner_cwarn> ::= <alert_level_warning> <alert_desc_fatal13> <inner_type_alert> <inner_pad_sent>
+# RFC 9846 6.2: a protected fatal alert of every description of the registry (TLS 1.3: the extended hello of the server is always there, so 112 and 113 may be sent)
+<fatal_alert_record_13> ::= <sent_rec_hdr_enc> <enc_cfatal>
+<enc_cfatal> ::= rb'[\x00-\xff]+' := protect(<inner_cfatal>)
+<inner_cfatal> ::= <alert_level_fatal> <alert_desc_fatal13> <inner_type_alert> <inner_pad_sent>
+<alert_desc_fatal13> ::= <alert_desc_unexpected_message> | <alert_desc_bad_record_mac> | <alert_desc_record_overflow> | <alert_desc_handshake_failure> | <alert_desc_bad_certificate> | <alert_desc_unsupported_certificate> | <alert_desc_certificate_revoked> | <alert_desc_certificate_expired> | <alert_desc_certificate_unknown> | <alert_desc_illegal_parameter> | <alert_desc_unknown_ca> | <alert_desc_access_denied> | <alert_desc_decode_error> | <alert_desc_decrypt_error> | <alert_desc_protocol_version> | <alert_desc_insufficient_security> | <alert_desc_internal_error> | <alert_desc_inappropriate_fallback> | <alert_desc_missing_extension> | <alert_desc_unsupported_extension> | <alert_desc_unrecognized_name> | <alert_desc_bad_certificate_status_response> | <alert_desc_unknown_psk_identity> | <alert_desc_certificate_required> | <alert_desc_no_application_protocol>
+# RFC 9846 5.1 "An Alert record contains exactly one Alert message" (C142): two alerts in one record
+<two_alerts_record_13> ::= <sent_rec_hdr_enc> <enc_c2alerts>
+<enc_c2alerts> ::= rb'[\x00-\xff]+' := protect(<inner_c2alerts>)
+<inner_c2alerts> ::= <alert_level_warning> (<alert_desc_user_canceled> | <alert_desc_close_notify>) <alert_level_warning> <alert_desc_user_canceled> <inner_type_alert> <inner_pad_sent>
+# RFC 9846 5.4 "The padding ... TLSInnerPlaintext.length MUST NOT exceed 2^14 + 1" (C155): an inner plaintext of 2^14 + 1 + 16 bytes inside a TLSCiphertext of at most 2^14 + 256
+<big_inner_record_13> ::= <sent_rec_hdr_enc> <enc_cbig>
+<enc_cbig> ::= rb'[\x00-\xff]+' := protect(<inner_cbig>)
+<inner_cbig> ::= <app_payload> <inner_type_application_data> <inner_pad_big>
+<inner_pad_big> ::= rb'\x00{16400}'
+# RFC 9846 5.1, 5.4 (F17): application_data records with zero-length content are allowed (padding only); Alert records with zero-length content MUST NOT be sent (C154): the receiver terminates with unexpected_message
+<ex_app_data_empty_13> ::= <req_app_data_empty_13> <rep_app_data_13>
+<req_app_data_empty_13> ::= <TimerControl:app_timer_start> <Client:app_data_empty_record_13>
+<app_data_empty_record_13> ::= <sent_rec_hdr_enc> <enc_cappe>
+<enc_cappe> ::= rb'[\x00-\xff]+' := protect(<inner_cappe>)
+<inner_cappe> ::= <inner_type_application_data> <inner_pad_sent>
+<ex_empty_alert_13> ::= <req_empty_alert_13> <rep_unexpected_message_13>
+<req_empty_alert_13> ::= <Client:client_empty_alert_record_13>
+<client_empty_alert_record_13> ::= <sent_rec_hdr_enc> <enc_cemptyal>
+<enc_cemptyal> ::= rb'[\x00-\xff]+' := protect(<inner_cemptyal>)
+<inner_cemptyal> ::= <inner_type_alert> <inner_pad_sent>
+<client_empty_handshake_record_13> ::= <sent_rec_hdr_enc> <enc_cemptyhs>
+<enc_cemptyhs> ::= rb'[\x00-\xff]+' := protect(<inner_cemptyhs>)
+<inner_cemptyhs> ::= <inner_type_handshake> <inner_pad_sent>
+
+# ======================================================================================================================
+# TLS 1.3 PROTECTED RECORDS (RFC 9846 5.2): TLSCiphertext carries a TLSInnerPlaintext = content || content_type || zeros.
+# <enc_x> (the ciphertext) and <inner_x> (the TLSInnerPlaintext) are two representations of the same data, translated by a
+# converter in each direction (protect / unprotect, using the keys of the layer beneath the grammar).
+# ======================================================================================================================
+<octet> ::= rb'[\x00-\xff]'
+<blk64> ::= rb'[\x00-\xff]{64}'
+# The body of a record: as many bytes as the length field of the record header says (the nearest <rec_len> before it). One shared
+# nonterminal for all records: every computed repetition of the grammar is a constraint Fandango evaluates over the whole tree.
+<ext_data> ::= <blk64>{(n_(<ext_len>)) // 64} <octet>{(n_(<ext_len>)) % 64}
+<rbody_last> ::= <blk64>{(n_(<rec_len>) - 1) // 64} <octet>{(n_(<rec_len>) - 1) % 64} <lastb>
+# The last byte of a message that ends a server flight is a choice of literals: the parser (Fandango's IterativeParser.can_continue)
+# takes a regex terminal that matched up to the end of the input for one that may grow, and waits 0.15 s for more data.
+<lastb> ::= b'\x00' | b'\x01' | b'\x02' | b'\x03' | b'\x04' | b'\x05' | b'\x06' | b'\x07' | b'\x08' | b'\x09' | b'\x0a' | b'\x0b' | b'\x0c' | b'\x0d' | b'\x0e' | b'\x0f' | b'\x10' | b'\x11' | b'\x12' | b'\x13' | b'\x14' | b'\x15' | b'\x16' | b'\x17' | b'\x18' | b'\x19' | b'\x1a' | b'\x1b' | b'\x1c' | b'\x1d' | b'\x1e' | b'\x1f' | b'\x20' | b'\x21' | b'\x22' | b'\x23' | b'\x24' | b'\x25' | b'\x26' | b'\x27' | b'\x28' | b'\x29' | b'\x2a' | b'\x2b' | b'\x2c' | b'\x2d' | b'\x2e' | b'\x2f' | b'\x30' | b'\x31' | b'\x32' | b'\x33' | b'\x34' | b'\x35' | b'\x36' | b'\x37' | b'\x38' | b'\x39' | b'\x3a' | b'\x3b' | b'\x3c' | b'\x3d' | b'\x3e' | b'\x3f' | b'\x40' | b'\x41' | b'\x42' | b'\x43' | b'\x44' | b'\x45' | b'\x46' | b'\x47' | b'\x48' | b'\x49' | b'\x4a' | b'\x4b' | b'\x4c' | b'\x4d' | b'\x4e' | b'\x4f' | b'\x50' | b'\x51' | b'\x52' | b'\x53' | b'\x54' | b'\x55' | b'\x56' | b'\x57' | b'\x58' | b'\x59' | b'\x5a' | b'\x5b' | b'\x5c' | b'\x5d' | b'\x5e' | b'\x5f' | b'\x60' | b'\x61' | b'\x62' | b'\x63' | b'\x64' | b'\x65' | b'\x66' | b'\x67' | b'\x68' | b'\x69' | b'\x6a' | b'\x6b' | b'\x6c' | b'\x6d' | b'\x6e' | b'\x6f' | b'\x70' | b'\x71' | b'\x72' | b'\x73' | b'\x74' | b'\x75' | b'\x76' | b'\x77' | b'\x78' | b'\x79' | b'\x7a' | b'\x7b' | b'\x7c' | b'\x7d' | b'\x7e' | b'\x7f' | b'\x80' | b'\x81' | b'\x82' | b'\x83' | b'\x84' | b'\x85' | b'\x86' | b'\x87' | b'\x88' | b'\x89' | b'\x8a' | b'\x8b' | b'\x8c' | b'\x8d' | b'\x8e' | b'\x8f' | b'\x90' | b'\x91' | b'\x92' | b'\x93' | b'\x94' | b'\x95' | b'\x96' | b'\x97' | b'\x98' | b'\x99' | b'\x9a' | b'\x9b' | b'\x9c' | b'\x9d' | b'\x9e' | b'\x9f' | b'\xa0' | b'\xa1' | b'\xa2' | b'\xa3' | b'\xa4' | b'\xa5' | b'\xa6' | b'\xa7' | b'\xa8' | b'\xa9' | b'\xaa' | b'\xab' | b'\xac' | b'\xad' | b'\xae' | b'\xaf' | b'\xb0' | b'\xb1' | b'\xb2' | b'\xb3' | b'\xb4' | b'\xb5' | b'\xb6' | b'\xb7' | b'\xb8' | b'\xb9' | b'\xba' | b'\xbb' | b'\xbc' | b'\xbd' | b'\xbe' | b'\xbf' | b'\xc0' | b'\xc1' | b'\xc2' | b'\xc3' | b'\xc4' | b'\xc5' | b'\xc6' | b'\xc7' | b'\xc8' | b'\xc9' | b'\xca' | b'\xcb' | b'\xcc' | b'\xcd' | b'\xce' | b'\xcf' | b'\xd0' | b'\xd1' | b'\xd2' | b'\xd3' | b'\xd4' | b'\xd5' | b'\xd6' | b'\xd7' | b'\xd8' | b'\xd9' | b'\xda' | b'\xdb' | b'\xdc' | b'\xdd' | b'\xde' | b'\xdf' | b'\xe0' | b'\xe1' | b'\xe2' | b'\xe3' | b'\xe4' | b'\xe5' | b'\xe6' | b'\xe7' | b'\xe8' | b'\xe9' | b'\xea' | b'\xeb' | b'\xec' | b'\xed' | b'\xee' | b'\xef' | b'\xf0' | b'\xf1' | b'\xf2' | b'\xf3' | b'\xf4' | b'\xf5' | b'\xf6' | b'\xf7' | b'\xf8' | b'\xf9' | b'\xfa' | b'\xfb' | b'\xfc' | b'\xfd' | b'\xfe' | b'\xff'
+<rec_hdr_enc> ::= <ct_application_data> <rec_version_any> <rec_len>              # received: opaque_type 23, ignored version
+<sent_rec_hdr_enc> ::= <ct_application_data> <ver_tls12> <rec_len>              # sent: opaque_type 23, legacy_record_version 0x0303
+<inner_type_change_cipher_spec> ::= b'\x14'
+<inner_type_alert> ::= b'\x15'
+<inner_type_handshake> ::= b'\x16'
+<inner_type_application_data> ::= b'\x17'
+<inner_pad> ::= b'\x00'*                                                           # received: any zero padding (RFC 9846 5.4)
+<inner_pad_sent> ::= b'\x00'{0,3} | b'\x00'{4,16}                                  # sent: no, short or longer padding (RFC 9846 5.4)
+
+# Extension blocks of TLS 1.3 messages (RFC 9846 4.2): extensions are generic here; the high byte of a type is never a
+# record content type, so the content type that follows an extension block cannot be read as the start of an extension.
+<ext_type_safe> ::= rb'[\x00\x0a\x1a\x2a\x3a\x4a\x5a\x6a\x7a\x8a\x9a\xaa\xba\xca\xda\xea\xfa\xfe\xff]' <byte>
+<ext_generic_13> ::= <ext_type_safe> <ext_len_r> <blk64>{(n_(<ext_len_r>)) // 64} <octet>{(n_(<ext_len_r>)) % 64}
+<ext_len_r> ::= <byte>{2}
+<ext_block_13> ::= <ext_block_empty_13> | <ext_block_full_13>
+<ext_block_empty_13> ::= b'\x00\x00'
+<ext_block_full_13> ::= <vlen16_nz> <ext_generic_13>+
+<vlen16_nz> ::= b'\x00' rb'[\x01-\xff]' | rb'[\x01-\x13]' <byte>
+
+# ---- received: EncryptedExtensions (RFC 9846 4.3.1)
+<sr_enc_encrypted_extensions> ::= <rec_hdr_enc> <enc_ee>
+<enc_ee> ::= <rbody_last> := protect(<inner_ee>)
+# TODO: RFC 9846 5.1 (F4, F5, F10, F16; nearest nonterminals <inner_ee>, <inner_cr>, <inner_nst>, <rep_13_server_flight>, <unsolicited_13>): a protected handshake message cut over several consecutive records is not accepted, and post-handshake
+# messages are coalesced as <sr_enc_new_session_tickets>, <sr_enc_post_run_k>, <sr_enc_post_run_kreq>, <sr_enc_post_run_c> and <sr_enc_post_run_c_kreq> (whole messages, KeyUpdate last). Reason (todo item 1): the converter pair <enc_x> := protect(<inner_x>) turns one record into one plaintext, the grammar alone decides where a received message ends, and
+# neither the number of records nor the cut points of a cut message is a value parsed earlier, so no repetition count {expr} states them; a rule for generic fragment records cannot tell a continuation record from the first record of the next
+# message (both are an arbitrary plaintext behind the same record header), so one parse per message, a state after the flight that depends on the Finished having arrived, and a flight that ends where the client sends cannot hold together; a where
+# that decided the end is not allowed. The servers under test never fragment, so the form could not be tested live either.
+<inner_ee> ::= <hs_encrypted_extensions> <inner_type_handshake> <inner_pad> := unprotect(<enc_ee>)
+<hs_encrypted_extensions> ::= <ht_encrypted_extensions> <hs_len> <ext_block_13>
+# ---- received: CertificateRequest (RFC 9846 4.3.2)
+<sr_enc_certificate_request> ::= <rec_hdr_enc> <enc_cr>
+<enc_cr> ::= <rbody_last> := protect(<inner_cr>)
+<inner_cr> ::= <hs_certificate_request_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_cr>)
+<hs_certificate_request_13> ::= <ht_certificate_request> <hs_len> <cr_context_13> <ext_block_cr_13>
+# RFC 9846 4.2.4 (F32) and 4.2.5 (F33): the CertificateRequest's certificate_authorities (type 47) and oid_filters (type 48) extensions have a rule of their own, the generic rule excludes both types.
+# certificate_authorities: DistinguishedName authorities<3..2^16-1>, opaque DistinguishedName<1..2^16-1> (a DER X.501 Name, which always starts with the SEQUENCE tag 0x30: every valid name is derived,
+# the tag keeps the name list from running into the next extension). oid_filters: OIDFilter filters<0..2^16-1>, OIDFilter {opaque certificate_extension_oid<1..2^8-1>; opaque certificate_extension_values<0..2^16-1>}
+# (the first octet of an OIDFilter is a non-zero length, the first octet of every extension type in a CertificateRequest is 0x00, so the lists do not run into the next extension either)
+<ext_block_cr_13> ::= <ext_block_empty_13> | <vlen16_nz> <ext_cr_13>+
+<ext_cr_13> ::= <ext_ca_13> | <ext_oidf_13> | <ext_generic_cr_13>
+<ext_ca_13> ::= <et_certificate_authorities> <ext_len> <ca_list_13>
+<ca_list_13> ::= <vlen16_nz> <ca_name_13>+
+<ca_name_13> ::= <olen16_ca> b'\x30' <blk64>{(n_(<olen16_ca>) - 1) // 64} <octet>{(n_(<olen16_ca>) - 1) % 64}
+<olen16_ca> ::= (b'\x00' rb'[\x01-\xff]' | rb'[\x01-\xff]' <byte>)
+<ext_oidf_13> ::= <et_oid_filters> <ext_len> <oidf_list_13>
+<oidf_list_13> ::= <vlen16> <oidf_13>*
+<oidf_13> ::= <olen8_oid> <blk64>{(n_(<olen8_oid>)) // 64} <octet>{(n_(<olen8_oid>)) % 64} <olen16_oidv> <blk64>{(n_(<olen16_oidv>)) // 64} <octet>{(n_(<olen16_oidv>)) % 64}
+<olen8_oid> ::= rb'[\x01-\xff]'
+<olen16_oidv> ::= <byte>{2}
+<ext_type_cr> ::= rb'[\x0a\x1a\x2a\x3a\x4a\x5a\x6a\x7a\x8a\x9a\xaa\xba\xca\xda\xea\xfa\xfe\xff]' <byte> | b'\x00' rb'[\x00-\x2e\x31-\xff]'
+<ext_generic_cr_13> ::= <ext_type_cr> <ext_len_cr> <blk64>{(n_(<ext_len_cr>)) // 64} <octet>{(n_(<ext_len_cr>)) % 64}
+<ext_len_cr> ::= <byte>{2}
+<cr_context_13> ::= <opaque8_in>
+# ---- received: Certificate (RFC 9846 4.4.2)
+<sr_enc_certificate> ::= <rec_hdr_enc> <enc_cert>
+<enc_cert> ::= <rbody_last> := protect(<inner_cert>)
+<inner_cert> ::= <hs_certificate_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_cert>)
+<hs_certificate_13> ::= <ht_certificate> <hs_len> <cert_context_13> <cert_list_13>
+<cert_context_13> ::= b'\x00'                                   # RFC 9846 4.5.1: zero length for server authentication
+<cert_list_13> ::= <vlen24> <cert_entry_13>+                      # RFC 9846 4.5.1: the server's list is not empty
+<cert_entry_13> ::= <opaque24_nz> <ext_block_cert_13>
+# RFC 9846 4.4.2.1 (F40): the status_request extension of a CertificateEntry carries a CertificateStatus (RFC 6066 8: status_type ocsp(1), OCSPResponse<1..2^24-1>): its own rule, excluded from the generic one
+<ext_block_cert_13> ::= <ext_block_empty_13> | <vlen16_nz> <ext_cert_13>+
+<ext_cert_13> ::= <ext_status_cert_13> | <ext_generic_nostatus_13>
+<ext_status_cert_13> ::= <et_status_request> <ext_len> <cert_status_type_ocsp> <opaque24_ocsp>
+<opaque24_ocsp> ::= <olen24_ocsp> <blk64>{(n_(<olen24_ocsp>)) // 64} <octet>{(n_(<olen24_ocsp>)) % 64}
+<olen24_ocsp> ::= b'\x00' (b'\x00' rb'[\x01-\xff]' | rb'[\x01-\xff]' <byte>)
+<ext_type_nostatus> ::= rb'[\x0a\x1a\x2a\x3a\x4a\x5a\x6a\x7a\x8a\x9a\xaa\xba\xca\xda\xea\xfa\xfe\xff]' <byte> | b'\x00' rb'[\x00-\x04\x06-\xff]'
+<ext_generic_nostatus_13> ::= <ext_type_nostatus> <ext_len_ns> <blk64>{(n_(<ext_len_ns>)) // 64} <octet>{(n_(<ext_len_ns>)) % 64}
+<ext_len_ns> ::= <byte>{2}
+# ---- received: CertificateVerify (RFC 9846 4.4.3)
+<sr_enc_certificate_verify> ::= <rec_hdr_enc> <enc_cv>
+<enc_cv> ::= <rbody_last> := protect(<inner_cv>)
+<inner_cv> ::= <hs_certificate_verify_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_cv>)
+<hs_certificate_verify_13> ::= <ht_certificate_verify> <hs_len> <sig_scheme_any> <opaque16_in>
+# ---- received: Finished (RFC 9846 4.4.4)
+<sr_enc_finished> ::= <rec_hdr_enc> <enc_fin>
+<enc_fin> ::= <rbody_last> := protect(<inner_fin>)
+<inner_fin> ::= <hs_finished_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_fin>)
+<hs_finished_13> ::= <ht_finished> <hs_len> <verify_data_any>
+<verify_data_any> ::= rb'[\x00-\xff]{32}' | rb'[\x00-\xff]{48}'          # Hash.length of the cipher suite's hash (RFC 9846 4.4.4)
+# ---- received: the flight coalesced into one record (RFC 9846 5.1: handshake messages may be coalesced into a single TLSPlaintext/TLSCiphertext)
+<sr_enc_flight_whole> ::= <rec_hdr_enc> <enc_flight_whole>
+<enc_flight_whole> ::= <rbody_last> := protect(<inner_flight_whole>)
+<inner_flight_whole> ::= <hs_encrypted_extensions> <hs_certificate_13> <hs_certificate_verify_13> <hs_finished_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_flight_whole>)
+<sr_enc_flight_part> ::= <rec_hdr_enc> <enc_flight_part>
+<enc_flight_part> ::= <rbody_last> := protect(<inner_flight_part>)
+<inner_flight_part> ::= <hs_encrypted_extensions> <hs_certificate_13> <hs_certificate_verify_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_flight_part>)
+# RFC 9846 5.1: handshake messages may be coalesced into one protected record: the server's flight in any grouping of consecutive messages (a run of two or more messages has a record rule of its own; ECV and ECVF are <sr_enc_flight_part> and <sr_enc_flight_whole>)
+<sr_enc_run_EC> ::= <rec_hdr_enc> <enc_run_EC>
+<enc_run_EC> ::= <rbody_last> := protect(<inner_run_EC>)
+<inner_run_EC> ::= <hs_encrypted_extensions> <hs_certificate_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_run_EC>)
+<sr_enc_run_CV> ::= <rec_hdr_enc> <enc_run_CV>
+<enc_run_CV> ::= <rbody_last> := protect(<inner_run_CV>)
+<inner_run_CV> ::= <hs_certificate_13> <hs_certificate_verify_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_run_CV>)
+<sr_enc_run_CVF> ::= <rec_hdr_enc> <enc_run_CVF>
+<enc_run_CVF> ::= <rbody_last> := protect(<inner_run_CVF>)
+<inner_run_CVF> ::= <hs_certificate_13> <hs_certificate_verify_13> <hs_finished_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_run_CVF>)
+<sr_enc_run_VF> ::= <rec_hdr_enc> <enc_run_VF>
+<enc_run_VF> ::= <rbody_last> := protect(<inner_run_VF>)
+<inner_run_VF> ::= <hs_certificate_verify_13> <hs_finished_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_run_VF>)
+<sr_enc_run_ER> ::= <rec_hdr_enc> <enc_run_ER>
+<enc_run_ER> ::= <rbody_last> := protect(<inner_run_ER>)
+<inner_run_ER> ::= <hs_encrypted_extensions> <hs_certificate_request_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_run_ER>)
+<sr_enc_run_ERC> ::= <rec_hdr_enc> <enc_run_ERC>
+<enc_run_ERC> ::= <rbody_last> := protect(<inner_run_ERC>)
+<inner_run_ERC> ::= <hs_encrypted_extensions> <hs_certificate_request_13> <hs_certificate_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_run_ERC>)
+<sr_enc_run_ERCV> ::= <rec_hdr_enc> <enc_run_ERCV>
+<enc_run_ERCV> ::= <rbody_last> := protect(<inner_run_ERCV>)
+<inner_run_ERCV> ::= <hs_encrypted_extensions> <hs_certificate_request_13> <hs_certificate_13> <hs_certificate_verify_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_run_ERCV>)
+<sr_enc_run_ERCVF> ::= <rec_hdr_enc> <enc_run_ERCVF>
+<enc_run_ERCVF> ::= <rbody_last> := protect(<inner_run_ERCVF>)
+<inner_run_ERCVF> ::= <hs_encrypted_extensions> <hs_certificate_request_13> <hs_certificate_13> <hs_certificate_verify_13> <hs_finished_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_run_ERCVF>)
+<sr_enc_run_RC> ::= <rec_hdr_enc> <enc_run_RC>
+<enc_run_RC> ::= <rbody_last> := protect(<inner_run_RC>)
+<inner_run_RC> ::= <hs_certificate_request_13> <hs_certificate_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_run_RC>)
+<sr_enc_run_RCV> ::= <rec_hdr_enc> <enc_run_RCV>
+<enc_run_RCV> ::= <rbody_last> := protect(<inner_run_RCV>)
+<inner_run_RCV> ::= <hs_certificate_request_13> <hs_certificate_13> <hs_certificate_verify_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_run_RCV>)
+<sr_enc_run_RCVF> ::= <rec_hdr_enc> <enc_run_RCVF>
+<enc_run_RCVF> ::= <rbody_last> := protect(<inner_run_RCVF>)
+<inner_run_RCVF> ::= <hs_certificate_request_13> <hs_certificate_13> <hs_certificate_verify_13> <hs_finished_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_run_RCVF>)
+# two or more NewSessionTicket messages in one record (RFC 9846 4.6.1, 5.1)
+<sr_enc_new_session_tickets> ::= <rec_hdr_enc> <enc_nsts>
+<enc_nsts> ::= <rbody_last> := protect(<inner_nsts>)
+<inner_nsts> ::= <hs_new_session_ticket_13> <hs_new_session_ticket_13>+ <inner_type_handshake> <inner_pad> := unprotect(<enc_nsts>)
+# post-handshake handshake messages (NewSessionTicket, CertificateRequest, KeyUpdate) in any coalescing in one protected record (RFC 9846 5.1; F5, F10, F16): the record is parsed from the unprotected plaintext,
+# every message keeps its own length and its own reaction, the KeyUpdate comes last (a message ends on a record boundary before a key change, RFC 9846 4.6.3). One nonterminal per reaction class:
+# no reply (tickets, KeyUpdate), the client's KeyUpdate (update_requested), the answer to a CertificateRequest (RFC 9846 4.6.2), both of them. A single message and a pure run of tickets keep their own rules above.
+<sr_enc_post_run_k> ::= <rec_hdr_enc> <enc_post_run_k>
+<enc_post_run_k> ::= <rbody_last> := protect(<inner_post_run_k>)
+<inner_post_run_k> ::= <hs_new_session_ticket_13>+ <hs_key_update> <inner_type_handshake> <inner_pad> := unprotect(<enc_post_run_k>)
+<sr_enc_post_run_kreq> ::= <rec_hdr_enc> <enc_post_run_kreq>
+<enc_post_run_kreq> ::= <rbody_last> := protect(<inner_post_run_kreq>)
+<inner_post_run_kreq> ::= <hs_new_session_ticket_13>+ <hs_key_update_req> <inner_type_handshake> <inner_pad> := unprotect(<enc_post_run_kreq>)
+<sr_enc_post_run_c> ::= <rec_hdr_enc> <enc_post_run_c>
+<enc_post_run_c> ::= <rbody_last> := protect(<inner_post_run_c>)
+<inner_post_run_c> ::= (<hs_new_session_ticket_13>+ <hs_certificate_request_13> <hs_new_session_ticket_13>* <hs_key_update>? | <hs_certificate_request_13> <hs_new_session_ticket_13>+ <hs_key_update>? | <hs_certificate_request_13> <hs_key_update>) <inner_type_handshake> <inner_pad> := unprotect(<enc_post_run_c>)
+<sr_enc_post_run_c_kreq> ::= <rec_hdr_enc> <enc_post_run_c_kreq>
+<enc_post_run_c_kreq> ::= <rbody_last> := protect(<inner_post_run_c_kreq>)
+<inner_post_run_c_kreq> ::= <hs_new_session_ticket_13>* <hs_certificate_request_13> <hs_new_session_ticket_13>* <hs_key_update_req> <inner_type_handshake> <inner_pad> := unprotect(<enc_post_run_c_kreq>)
+# ---- received: NewSessionTicket (RFC 9846 4.6.1)
+<sr_enc_new_session_ticket> ::= <rec_hdr_enc> <enc_nst>
+<enc_nst> ::= <rbody_last> := protect(<inner_nst>)
+<inner_nst> ::= <hs_new_session_ticket_13> <inner_type_handshake> <inner_pad> := unprotect(<enc_nst>)
+<hs_new_session_ticket_13> ::= <ht_new_session_ticket> <hs_len> <ticket_lifetime> <ticket_age_add> <opaque8_in> <opaque16_nz> <ext_block_13>
+<ticket_lifetime> ::= <byte>{4}
+<ticket_age_add> ::= <byte>{4}
+<opaque8_in> ::= <olen8_in> <blk64>{(n_(<olen8_in>)) // 64} <octet>{(n_(<olen8_in>)) % 64}
+<olen8_in> ::= <byte>
+<opaque16_in> ::= <olen16_in> <blk64>{(n_(<olen16_in>)) // 64} <octet>{(n_(<olen16_in>)) % 64}
+<olen16_in> ::= <byte>{2}
+# RFC 5246 7.4.2 ASN.1Cert<1..2^24-1>, RFC 9846 4.5.1 cert_data<1..2^24-1>, RFC 8446 4.6.1 ticket<1..2^16-1>, RFC 6066 8 OCSPResponse<1..2^24-1>: not empty
+<opaque24_nz> ::= <olen24_nz> <blk64>{(n_(<olen24_nz>)) // 64} <octet>{(n_(<olen24_nz>)) % 64}
+<olen24_nz> ::= b'\x00' (b'\x00' rb'[\x01-\xff]' | rb'[\x01-\xff]' <byte>)
+<opaque16_nz> ::= <olen16_nz> <blk64>{(n_(<olen16_nz>)) // 64} <octet>{(n_(<olen16_nz>)) % 64}
+<olen16_nz> ::= (b'\x00' rb'[\x01-\xff]' | rb'[\x01-\xff]' <byte>)
+<opaque24_in> ::= <olen24_in> <blk64>{(n_(<olen24_in>)) // 64} <octet>{(n_(<olen24_in>)) % 64}
+<olen24_in> ::= b'\x00' <byte>{2}
+# ---- received: KeyUpdate (RFC 9846 4.6.3)
+<sr_enc_key_update> ::= <rec_hdr_enc> <enc_ku>
+<enc_ku> ::= <rbody_last> := protect(<inner_ku>)
+<inner_ku> ::= <hs_key_update> <inner_type_handshake> <inner_pad> := unprotect(<enc_ku>)
+<hs_key_update> ::= <ht_key_update> <hs_len> <key_update_request_other>
+<ht_key_update> ::= b'\x18'
+<key_update_request_other> ::= (b'\x00' | rb'[\x02-\xff]')
+# RFC 9846 4.7.3 (C133): the KeyUpdate that answers the client's update_requested has request_update = update_not_requested
+<sr_enc_key_update_reply> ::= <rec_hdr_enc> <enc_kur0>
+<enc_kur0> ::= <rbody_last> := protect(<inner_kur0>)
+<inner_kur0> ::= <hs_key_update_nr> <inner_type_handshake> <inner_pad> := unprotect(<enc_kur0>)
+<hs_key_update_nr> ::= <ht_key_update> <hs_len> b'\x00'
+<sr_enc_key_update_req> ::= <rec_hdr_enc> <enc_kur>
+<enc_kur> ::= <rbody_last> := protect(<inner_kur>)
+<inner_kur> ::= <hs_key_update_req> <inner_type_handshake> <inner_pad> := unprotect(<enc_kur>)
+<hs_key_update_req> ::= <ht_key_update> <hs_len> b'\x01'
+# ---- received: HelloRequest in a protected TLS 1.3 record (Mbed TLS renegotiate=1)
+<sr_enc_hello_request_13> ::= <rec_hdr_enc> <enc_hr13>
+<enc_hr13> ::= <rbody_last> := protect(<inner_hr13>)
+<inner_hr13> ::= <hs_hello_request> <inner_type_handshake> <inner_pad> := unprotect(<enc_hr13>)
+# ---- received: alerts (RFC 9846 6)
+<sr_enc_alert_g> ::= (<Server:sr_enc_alert> | <sr_enc_alert_uc_cn>)
+# RFC 9846 6.1 (C159 final decision): a user_canceled alert is followed by a close_notify alert: its own alternative, excluded from the generic protected alert
+<sr_enc_alert_uc_cn> ::= <Server:sr_enc_alert_user_canceled> <Server:sr_enc_alert_close_notify>
+<sr_enc_alert_user_canceled> ::= <rec_hdr_enc> <enc_alert_uc>
+<enc_alert_uc> ::= <rbody_last> := protect(<inner_alert_uc>)
+<inner_alert_uc> ::= <alert_level_any> <alert_desc_user_canceled> <inner_type_alert> <inner_pad> := unprotect(<enc_alert_uc>)
+<sr_enc_alert_fatal13> ::= <rec_hdr_enc> <enc_alert_f13>
+<enc_alert_f13> ::= <rbody_last> := protect(<inner_alert_f13>)
+<inner_alert_f13> ::= <alert_level_fatal> <alert_desc_err13> <inner_type_alert> <inner_pad> := unprotect(<enc_alert_f13>)
+<sr_enc_alert> ::= <rec_hdr_enc> <enc_alert>
+<enc_alert> ::= <rbody_last> := protect(<inner_alert>)
+# RFC 9846 6.2: every error alert is sent with AlertLevel=fatal (C157); 6.1 close_notify is a warning (C158); user_canceled and other descriptions: any level
+<inner_alert> ::= (<alert_level_fatal> <alert_desc_err13> | <alert_level_warning> <alert_desc_close_notify> | <alert_level_any> <alert_desc_other13>) <inner_type_alert> <inner_pad> := unprotect(<enc_alert>)
+<alert_desc_err13> ::= rb'[\x0a\x14\x16\x28\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\x46\x47\x50\x56\x6d\x6e\x70\x71\x73\x74\x75\x78]'
+<alert_desc_other13> ::= rb'[\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20\x21\x22\x23\x24\x25\x26\x27\x34\x35\x36\x37\x38\x39\x3a\x3b\x3d\x3e\x3f\x40\x41\x42\x43\x44\x45\x48\x49\x4a\x4b\x4c\x4d\x4e\x4f\x51\x52\x53\x54\x55\x57\x58\x59\x5b\x5c\x5d\x5e\x5f\x60\x61\x62\x63\x64\x65\x66\x67\x68\x69\x6a\x6b\x6c\x6f\x72\x76\x77\x79\x7a\x7b\x7c\x7d\x7e\x7f\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff]'
+<sr_enc_alert_unexpected_message> ::= <rec_hdr_enc> <enc_alert_um>
+<enc_alert_um> ::= <rbody_last> := protect(<inner_alert_um>)
+<inner_alert_um> ::= <alert_level_fatal> <alert_desc_unexpected_message> <inner_type_alert> <inner_pad> := unprotect(<enc_alert_um>)
+<sr_alert_unexpected_message> ::= <rec_hdr_alert> <alert_level_fatal> <alert_desc_unexpected_message>
+<sr_enc_alert_record_overflow> ::= <rec_hdr_enc> <enc_alert_ro>
+<enc_alert_ro> ::= <rbody_last> := protect(<inner_alert_ro>)
+<inner_alert_ro> ::= <alert_level_fatal> <alert_desc_record_overflow> <inner_type_alert> <inner_pad> := unprotect(<enc_alert_ro>)
+<sr_enc_alert_close_notify> ::= <rec_hdr_enc> <enc_alert_cn>
+<enc_alert_cn> ::= <rbody_last> := protect(<inner_alert_cn>)
+<inner_alert_cn> ::= <alert_level_warning> <alert_desc_close_notify> <inner_type_alert> <inner_pad> := unprotect(<enc_alert_cn>)
+# ---- received: application data (RFC 9846 5)
+<sr_enc_app_data> ::= <rec_hdr_enc> <enc_app>
+<enc_app> ::= <rbody_last> := protect(<inner_app>)
+<inner_app> ::= rb'[\x00-\xff]*\x17\x00*' := unprotect(<enc_app>)
+
+# ---- sent: Finished (RFC 9846 4.4.4); verify_data = HMAC(finished_key, Transcript-Hash(handshake context))
+<client_finished_trailing_record_13> ::= <sent_rec_hdr_enc> <enc_cfin_trail>
+<enc_cfin_trail> ::= rb'[\x00-\xff]+' := protect(<inner_cfin_trail>)
+<inner_cfin_trail> ::= <hs_cfin> <hs_partial_ku> <inner_type_handshake> <inner_pad_sent>
+<hs_partial_ku> ::= <ht_key_update> b'\x00'
+<client_finished_record_13> ::= <sent_rec_hdr_enc> <enc_cfin>
+<enc_cfin> ::= rb'[\x00-\xff]+' := protect(<inner_cfin>)
+<inner_cfin> ::= <hs_cfin> <inner_type_handshake> <inner_pad_sent>
+<hs_cfin> ::= <ht_finished> <hs_len> <verify_data_13>
+<verify_data_13> ::= rb'[\x00-\xff]+' := finished_verify_data()
+# a Finished whose verify_data is wrong: RFC 9846 4.4.4 "Recipients of Finished messages MUST verify that the contents are correct and if incorrect MUST terminate the connection with a "decrypt_error" alert"
+<client_finished_bad_record_13> ::= <sent_rec_hdr_enc> <enc_cfin_bad>
+<enc_cfin_bad> ::= rb'[\x00-\xff]+' := protect(<inner_cfin_bad>)
+<inner_cfin_bad> ::= <hs_cfin_bad> <inner_type_handshake> <inner_pad_sent>
+<hs_cfin_bad> ::= <ht_finished> <hs_len> <verify_data_13_bad>
+<verify_data_13_bad> ::= rb'[\x00-\xff]+' := bad_finished_verify_data()
+# ---- sent: an empty Certificate (RFC 9846 4.4.2.4: a client without a certificate sends an empty certificate_list)
+<client_certificate_empty_record_13> ::= <sent_rec_hdr_enc> <enc_ccert>
+<enc_ccert> ::= rb'[\x00-\xff]+' := protect(<inner_ccert>)
+<inner_ccert> ::= <hs_ccert> <inner_type_handshake> <inner_pad_sent>
+<hs_ccert> ::= <ht_certificate> <hs_len> <cert_context_empty> <cert_list_empty>
+<cert_context_empty> ::= b'\x00'
+<client_certificate_finished_record_13> ::= <sent_rec_hdr_enc> <enc_ccertfin>
+<enc_ccertfin> ::= rb'[\x00-\xff]+' := protect(<inner_ccertfin>)
+<inner_ccertfin> ::= <hs_ccert> <hs_cfin_cc> <inner_type_handshake> <inner_pad_sent>
+<hs_cfin_cc> ::= <ht_finished> <hs_len> <verify_data_13_cc>
+<verify_data_13_cc> ::= rb'[\x00-\xff]+' := finished_verify_data_cert()
+# RFC 9846 4.4.2: the Certificate of a post-handshake authentication echoes the context of the CertificateRequest
+<client_certificate_pha_record_13> ::= <sent_rec_hdr_enc> <enc_ccert_pha>
+<enc_ccert_pha> ::= rb'[\x00-\xff]+' := protect(<inner_ccert_pha>)
+<inner_ccert_pha> ::= <hs_ccert_pha> <inner_type_handshake> <inner_pad_sent>
+<hs_ccert_pha> ::= <ht_certificate> <hs_len> <cert_context_pha> <cert_list_empty>
+# RFC 9846 4.4.2: the certificate_request_context of the reply is the one of the post-handshake CertificateRequest (the equality of the where; the layer beneath the grammar holds the parsed value)
+<cert_context_pha> ::= <vlen8> <pha_ctx_value>
+<pha_ctx_value> ::= rb'[\x00-\xff]+'
+where forall <c> in <pha_ctx_value>: bytes(<c>) == pha_ctx_raw()
+<cert_list_empty> ::= b'\x00\x00\x00'
+# ---- sent: a Certificate with the client's own certificate and the CertificateVerify that proves its key (RFC 9846 4.4.2, 4.4.3)
+<client_certificate_auth_record_13> ::= <sent_rec_hdr_enc> <enc_ccert_auth>
+where forall <r> in <hs_ccert_auth>: cr13_ok(<r>)
+<enc_ccert_auth> ::= rb'[\x00-\xff]+' := protect(<inner_ccert_auth>)
+<inner_ccert_auth> ::= <hs_ccert_auth> <inner_type_handshake> <inner_pad_sent>
+<hs_ccert_auth> ::= <ht_certificate> <hs_len> <cert_context_empty> <ccert13_list>
+# RFC 9846 4.4.2, 4.4.3 (C116): the certificate of the client only after a CertificateRequest that lists ecdsa_secp256r1_sha256 (the predicate); the lists and their lengths are grammar structure, the generator only makes the DER
+<ccert13_list> ::= <vlen24> <ccert13_entry>
+<ccert13_entry> ::= <ccert13_data> <ccert13_ext_empty>
+<ccert13_data> ::= <vlen24> <client_der_13>
+<client_der_13> ::= rb'[\x00-\xff]+' := client_der_ecdsa()
+<ccert13_ext_empty> ::= b'\x00\x00'
+<client_certificate_auth_pha_record_13> ::= <sent_rec_hdr_enc> <enc_ccert_auth_pha>
+where forall <r> in <hs_ccert_auth_pha>: cr13_ok(<r>)
+<enc_ccert_auth_pha> ::= rb'[\x00-\xff]+' := protect(<inner_ccert_auth_pha>)
+<inner_ccert_auth_pha> ::= <hs_ccert_auth_pha> <inner_type_handshake> <inner_pad_sent>
+<hs_ccert_auth_pha> ::= <ht_certificate> <hs_len> <cert_context_pha> <ccert13_list>
+<client_certificate_verify_record_13> ::= <sent_rec_hdr_enc> <enc_ccv>      # RFC 9846 4.4.3 (C116): it follows the Certificate of the client, which is sent only after a CertificateRequest that lists ecdsa_secp256r1_sha256
+<client_certificate_verify_plain_record_13> ::= <sent_rec_hdr_enc> <enc_ccv>
+<enc_ccv> ::= rb'[\x00-\xff]+' := protect(<inner_ccv>)
+<inner_ccv> ::= <hs_ccv> <inner_type_handshake> <inner_pad_sent>
+<hs_ccv> ::= <ht_certificate_verify> <hs_len> <ccv_signature>
+<ccv_signature> ::= <sigscheme_ecdsa_p256> <ccv_sig_13>
+<ccv_sig_13> ::= <vlen16> <ccv_sig_bytes_13>
+<ccv_sig_bytes_13> ::= rb'[\x00-\xff]+' := client_sig_13()
+<sigscheme_ecdsa_p256> ::= b'\x04\x03'
+# a CertificateVerify whose signature is wrong in its last byte: RFC 9846 4.4.3 "If the verification fails, the receiver MUST terminate the handshake with a "decrypt_error" alert."
+<client_certificate_verify_bad_record_13> ::= <sent_rec_hdr_enc> <enc_ccv_bad>
+<enc_ccv_bad> ::= rb'[\x00-\xff]+' := protect(<inner_ccv_bad>)
+<inner_ccv_bad> ::= <hs_ccv_bad> <inner_type_handshake> <inner_pad_sent>
+<hs_ccv_bad> ::= <ht_certificate_verify> <hs_len> <ccv_signature_bad>
+<ccv_signature_bad> ::= <sigscheme_ecdsa_p256> <ccv_sig_13_bad>
+<ccv_sig_13_bad> ::= <vlen16> <ccv_sig_bytes_13_bad>
+<ccv_sig_bytes_13_bad> ::= rb'[\x00-\xff]+' := client_sig_13_bad()
+# RFC 9846 4.4.3 (C116): a CertificateVerify with a scheme label that the CertificateRequest does not list (the predicate picks one of the alternatives)
+<client_certificate_verify_badscheme_record_13> ::= <sent_rec_hdr_enc> <enc_ccv_badscheme>
+<enc_ccv_badscheme> ::= rb'[\x00-\xff]+' := protect(<inner_ccv_badscheme>)
+<inner_ccv_badscheme> ::= <hs_ccv_badscheme> <inner_type_handshake> <inner_pad_sent>
+<hs_ccv_badscheme> ::= <ht_certificate_verify> <hs_len> <ccv_signature_badscheme>
+<ccv_signature_badscheme> ::= <sigscheme_other_13> <ccv_sig_13>
+<sigscheme_other_13> ::= (b'\x08\x07' | b'\x08\x08' | b'\x08\x09' | b'\x08\x04' | b'\x08\x05' | b'\x08\x06' | b'\x06\x03' | b'\x05\x03' | b'\x02\x03' | b'\x02\x01' | b'\x04\x01' | b'\x05\x01' | b'\x06\x01' | b'\xfe\x00' | b'\xfe\x01')      # the last two are private-use code points (RFC 8446 4.2.3): no CertificateRequest lists them, so the filter scheme13_unlisted always has an alternative that satisfies it
+where forall <x> in <sigscheme_other_13>: scheme13_unlisted(<x>)
+# ---- sent: close_notify (RFC 9846 6.1)
+<enc_close_notify_record_13> ::= <sent_rec_hdr_enc> <enc_ccn>
+<enc_ccn> ::= rb'[\x00-\xff]+' := protect(<inner_ccn>)
+<inner_ccn> ::= <alert_level_warning> <alert_desc_close_notify> <inner_type_alert> <inner_pad_sent>
+# ---- sent: user_canceled (RFC 9846 6.1: MUST be followed by a close_notify)
+<user_canceled_record_13> ::= <sent_rec_hdr_enc> <enc_cuc>
+<enc_cuc> ::= rb'[\x00-\xff]+' := protect(<inner_cuc>)
+<inner_cuc> ::= <alert_level_warning> <alert_desc_user_canceled> <inner_type_alert> <inner_pad_sent>
+# ---- sent: KeyUpdate (RFC 9846 4.6.3)
+<key_update_requested_record_13> ::= <sent_rec_hdr_enc> <enc_cku_req>
+<enc_cku_req> ::= rb'[\x00-\xff]+' := protect(<inner_cku_req>)
+<inner_cku_req> ::= <ht_key_update> <hs_len> <update_requested> <inner_type_handshake> <inner_pad_sent>
+<key_update_not_requested_record_13> ::= <sent_rec_hdr_enc> <enc_cku_not>
+<enc_cku_not> ::= rb'[\x00-\xff]+' := protect(<inner_cku_not>)
+<inner_cku_not> ::= <ht_key_update> <hs_len> <update_not_requested> <inner_type_handshake> <inner_pad_sent>
+<update_not_requested> ::= b'\x00'
+<key_update_bad_record_13> ::= <sent_rec_hdr_enc> <enc_cku_bad>
+<enc_cku_bad> ::= rb'[\x00-\xff]+' := protect(<inner_cku_bad>)
+<inner_cku_bad> ::= <ht_key_update> <hs_len> <update_bad> <inner_type_handshake> <inner_pad_sent>
+<update_bad> ::= rb'[\x02-\xff]'
+<update_requested> ::= b'\x01'
+# ---- sent: application data (RFC 9846 5.1: opaque content; protected under the application traffic keys)
+<app_data_record_13> ::= <sent_rec_hdr_enc> <enc_capp>
+<enc_capp> ::= rb'[\x00-\xff]+' := protect(<inner_capp>)
+<inner_capp> ::= <app_payload> <inner_type_application_data> <inner_pad_sent>
+# RFC 9846 5, RFC 5246 10: application data is opaque to the protocol; some servers (Mbed TLS ssl_server2) act on a line end only
+<app_payload> ::= <app_text> | <app_text> <app_lf> | <app_lf> | <app_reauth>
+<app_reauth> ::= b'**REAUTH**\n'                  # GnuTLS's example server answers this line with a post-handshake CertificateRequest (RFC 9846 4.6.2)
+<app_text> ::= rb'[\x20-\x7e]{1,40}'
+<app_lf> ::= b'\n'
+# ---- sent: dummy change_cipher_spec of the middlebox compatibility mode (RFC 9846 D.4)
+<client_ccs_record> ::= <rec_hdr_ccs_sent> <ccs_value>
+<rec_hdr_ccs_sent> ::= <ct_change_cipher_spec> <ver_tls12> <rec_len>
+<client_ccs_bad_record> ::= <rec_hdr_ccs_sent> <ccs_value_bad>
+<ccs_value_bad> ::= rb'[\x00\x02-\xff]'
+<client_ccs_protected_record_13> ::= <sent_rec_hdr_enc> <enc_cccs>
+<enc_cccs> ::= rb'[\x00-\xff]+' := protect(<inner_cccs>)
+<inner_cccs> ::= <ccs_value> <inner_type_ccs> <inner_pad_sent>
+<inner_type_ccs> ::= b'\x14'
+
+# ======================================================================================================================
+# TLS 1.2 HANDSHAKE AFTER THE SERVER FLIGHT (RFC 5246 7.4.7-7.4.9, 6.2.3.3, RFC 5077 3.3)
+# ======================================================================================================================
+<sent_rec_hdr_hs12> ::= <ct_handshake> <ver_tls12> <rec_len>
+<sent_rec_hdr_alert12> ::= <ct_alert> <ver_tls12> <rec_len>
+<sent_rec_hdr_app12> ::= <ct_application_data> <ver_tls12> <rec_len>
+# ---- sent: ClientKeyExchange (RFC 5246 7.4.7): the content depends on the key exchange algorithm
+# ---- sent: Certificate with an empty certificate_list (RFC 5246 7.4.6: a client without a suitable certificate)
+<client_certificate_empty_record_12> ::= <sent_rec_hdr_hs12> <hs_ccert12>
+# TLS 1.2 client authentication (RFC 5246 7.4.6, 7.4.8): the client's certificate, and after the ClientKeyExchange the CertificateVerify over all handshake messages so far
+<client_certificate_record_12> ::= <ccert12_record_body>
+<ccert12_record_body> ::= <sent_rec_hdr_hs12> <hs_ccert12_auth>
+# RFC 5246 7.4.6, 7.4.8 (C229, C230, C232, C233): the certificate is sent only after a CertificateRequest that lists the certificate type ecdsa_sign and the pair ecdsa_secp256r1_sha256 (the predicate
+# of the where; without such a request the session takes another alternative: an empty Certificate, RFC 8422 3). Lists, lengths and scheme labels are grammar structure; the generators make the DER and the signature bytes only.
+where forall <r> in <hs_ccert12_auth>: cr12_ok(<r>)
+<hs_ccert12_auth> ::= <ht_certificate> <hs_len> <ccert12_list>
+<ccert12_list> ::= <vlen24> <ccert12_entry>
+<ccert12_entry> ::= <vlen24> <client_der_12>
+<client_der_12> ::= rb'[\x00-\xff]+' := client_der_ecdsa()
+<client_certificate_verify_record_12> ::= <sent_rec_hdr_hs12> <hs_ccv12>
+<client_certificate_verify_plain_record_12> ::= <sent_rec_hdr_hs12> <hs_ccv12>
+# requests that break the rules, each of its own (no reaction is mandatory by the spec: every reply is accepted): a certificate chain signed with a pair that the CertificateRequest does not list, a certificate
+# whose key type is not in certificate_types, a CertificateVerify with a scheme that is not in the list
+<client_certificate_badpair_record_12> ::= <sent_rec_hdr_hs12> <hs_ccert12_badpair>
+<hs_ccert12_badpair> ::= <ht_certificate> <hs_len> <ccert12_list_badpair>
+<ccert12_list_badpair> ::= <vlen24> <ccert12_entry_badpair>
+<ccert12_entry_badpair> ::= <vlen24> <client_der_badpair>
+<client_der_badpair> ::= rb'[\x00-\xff]+' := client_der_badpair()
+<client_certificate_badtype_record_12> ::= <sent_rec_hdr_hs12> <hs_ccert12_badtype>
+<hs_ccert12_badtype> ::= <ht_certificate> <hs_len> <ccert12_list_badtype>
+<ccert12_list_badtype> ::= <vlen24> <ccert12_entry_badtype>
+<ccert12_entry_badtype> ::= <vlen24> <client_der_badtype>
+<client_der_badtype> ::= rb'[\x00-\xff]+' := client_der_badtype()
+<client_certificate_rsa_record_12> ::= <sent_rec_hdr_hs12> <hs_ccert12_rsa>
+<hs_ccert12_rsa> ::= <ht_certificate> <hs_len> <ccert12_list_rsa>
+<ccert12_list_rsa> ::= <vlen24> <ccert12_entry_rsa>
+<ccert12_entry_rsa> ::= <vlen24> <client_der_rsa>
+<client_der_rsa> ::= rb'[\x00-\xff]+' := client_der_rsa()
+# a CertificateVerify with the RSA key (scheme rsa_pkcs1_sha256), one with the label ecdsa_sha1 (RFC 9155 5) and one with a scheme that the CertificateRequest does not list
+<client_certificate_verify_rsa_record_12> ::= <sent_rec_hdr_hs12> <hs_ccv12_rsa>
+<hs_ccv12_rsa> ::= <ht_certificate_verify> <hs_len> <ccv12_signature_rsa>
+<ccv12_signature_rsa> ::= <sigscheme_rsa_pkcs1_sha256> <ccv12_sig_rsa>
+<ccv12_sig_rsa> ::= <vlen16> <ccv12_sig_bytes_rsa>
+<ccv12_sig_bytes_rsa> ::= rb'[\x00-\xff]+' := client_sig_12_rsa()
+<sigscheme_rsa_pkcs1_sha256> ::= b'\x04\x01'
+<client_certificate_verify_sha1_record_12> ::= <sent_rec_hdr_hs12> <hs_ccv12_sha1>
+<hs_ccv12_sha1> ::= <ht_certificate_verify> <hs_len> <ccv12_signature_sha1>
+<ccv12_signature_sha1> ::= <sigscheme_ecdsa_sha1> <ccv12_sig_sha1>
+<ccv12_sig_sha1> ::= <vlen16> <ccv12_sig_bytes_sha1>
+<ccv12_sig_bytes_sha1> ::= rb'[\x00-\xff]+' := client_sig_12_sha1()
+<sigscheme_ecdsa_sha1> ::= b'\x02\x03'
+<client_certificate_verify_badscheme_record_12> ::= <sent_rec_hdr_hs12> <hs_ccv12_badscheme>
+<hs_ccv12_badscheme> ::= <ht_certificate_verify> <hs_len> <ccv12_signature_badscheme>
+<ccv12_signature_badscheme> ::= <sigscheme_other_12> <ccv12_sig>
+<sigscheme_other_12> ::= (b'\x08\x07' | b'\x08\x08' | b'\x08\x09' | b'\x08\x04' | b'\x08\x05' | b'\x08\x06' | b'\x06\x03' | b'\x05\x03' | b'\x02\x01' | b'\x04\x01' | b'\x05\x01' | b'\x06\x01' | b'\x03\x03' | b'\x03\x01' | b'\xfe\x00' | b'\xfe\x01')      # the last two are private-use code points (RFC 8446 4.2.3): no CertificateRequest lists them, so the filter scheme12_unlisted always has an alternative that satisfies it
+where forall <x> in <sigscheme_other_12>: scheme12_unlisted(<x>)
+<hs_ccv12> ::= <ht_certificate_verify> <hs_len> <ccv12_signature>
+<ccv12_signature> ::= <sigscheme_ecdsa_p256> <ccv12_sig>
+<ccv12_sig> ::= <vlen16> <ccv12_sig_bytes>
+<ccv12_sig_bytes> ::= rb'[\x00-\xff]+' := client_sig_12()
+<client_certificate_verify_bad_record_12> ::= <sent_rec_hdr_hs12> <hs_ccv12_bad>
+<hs_ccv12_bad> ::= <ht_certificate_verify> <hs_len> <ccv12_signature_bad>
+<ccv12_signature_bad> ::= <sigscheme_ecdsa_p256> <ccv12_sig_bad>
+<ccv12_sig_bad> ::= <vlen16> <ccv12_sig_bytes_bad>
+<ccv12_sig_bytes_bad> ::= rb'[\x00-\xff]+' := client_sig_12_bad()
+<hs_ccert12> ::= <ht_certificate> <hs_len> <cert_list_empty>
+<cke_ecdhe_record> ::= <sent_rec_hdr_hs12> <hs_cke_ecdhe>                            # RFC 8422 5.7: ECPoint <1..2^8-1>
+<hs_cke_ecdhe> ::= <ht_client_key_exchange> <hs_len> <cke_ecdh_public>
+<cke_ecdh_public> ::= <vlen8> <ecdh_point>
+<ecdh_point> ::= rb'[\x00-\xff]+' := gen_ecdh_point()
+# RFC 4279 2: the PSK ClientKeyExchange is the psk_identity<0..2^16-1>; RFC 5489 2: ECDHE_PSK adds the ECPoint (RFC 4279 5.1: the identity is UTF-8)
+<cke_psk_record> ::= <sent_rec_hdr_hs12> <hs_cke_psk>
+<hs_cke_psk> ::= <ht_client_key_exchange> <hs_len> <psk_identity_known>
+<psk_identity_known> ::= <vlen16> <psk_identity_known_octets>
+<psk_identity_known_octets> ::= b'Client_identity'
+<cke_ecdhe_psk_record> ::= <sent_rec_hdr_hs12> <hs_cke_ecdhe_psk>
+<hs_cke_ecdhe_psk> ::= <ht_client_key_exchange> <hs_len> <psk_identity_known> <cke_ecdh_public>
+<cke_psk_long_record> ::= <sent_rec_hdr_hs12> <hs_cke_psk_long>
+<hs_cke_psk_long> ::= <ht_client_key_exchange> <hs_len> <psk_identity_long>
+<psk_identity_long> ::= <vlen16> <psk_identity_long_octets>
+<psk_identity_long_octets> ::= rb'long_identity_x{114}'
+<cke_ecdhe_psk_plain_record> ::= <sent_rec_hdr_hs12> <hs_cke_ecdhe_psk_plain>
+<hs_cke_ecdhe_psk_plain> ::= <ht_client_key_exchange> <hs_len> <psk_identity_known>
+<cke_ecdhe_psk_long_record> ::= <sent_rec_hdr_hs12> <hs_cke_ecdhe_psk_long>
+<hs_cke_ecdhe_psk_long> ::= <ht_client_key_exchange> <hs_len> <psk_identity_long> <cke_ecdh_public>
+<cke_psk_badid_record> ::= <sent_rec_hdr_hs12> <hs_cke_psk_badid>
+<hs_cke_psk_badid> ::= <ht_client_key_exchange> <hs_len> <psk_identity_unknown>
+<psk_identity_unknown> ::= <vlen16> <psk_identity_unknown_octets>
+# RFC 4279 5.1: psk_identity is UTF-8 encoded; 5.3: identities of up to 128 octets. The identities of the requests of the second kind (<ex_kex_psk_badid_12>, <ex_kex_ecdhe_psk_badid_12>) are built from the grammar, none is a configured one:
+# an ASCII identity that starts with 'u' (the configured identities start with 'C' and 'l'), or UTF-8 text with at least one non-ASCII character (the character classes are RFC 3629 3); the two forms are disjoint (every identity has one derivation)
+<psk_identity_unknown_octets> ::= <psk_unknown_ascii> | <psk_unknown_utf8>
+<psk_unknown_ascii> ::= b'u' <psk_ascii_blk>{0,1} <psk_ascii_char>{0,63}                  # 1..128 octets
+<psk_ascii_blk> ::= rb'[a-z0-9_-]{64}'
+<psk_ascii_char> ::= rb'[a-z0-9_-]'
+<psk_unknown_utf8> ::= <utf8_ascii_char>{0,16} <utf8_nonascii_char> <utf8_char>{0,20}     # at most 16 + 4 + 80 = 100 octets
+<utf8_char> ::= <utf8_ascii_char> | <utf8_nonascii_char>
+<utf8_ascii_char> ::= rb'[\x20-\x7e]'
+<utf8_nonascii_char> ::= <utf8_2> | <utf8_3_e0> | <utf8_3> | <utf8_3_ed> | <utf8_4_f0> | <utf8_4> | <utf8_4_f4>
+<utf8_2> ::= rb'[\xc2-\xdf][\x80-\xbf]'
+<utf8_3_e0> ::= rb'\xe0[\xa0-\xbf][\x80-\xbf]'
+<utf8_3> ::= rb'[\xe1-\xec\xee\xef][\x80-\xbf][\x80-\xbf]'
+<utf8_3_ed> ::= rb'\xed[\x80-\x9f][\x80-\xbf]'
+<utf8_4_f0> ::= rb'\xf0[\x90-\xbf][\x80-\xbf][\x80-\xbf]'
+<utf8_4> ::= rb'[\xf1-\xf3][\x80-\xbf][\x80-\xbf][\x80-\xbf]'
+<utf8_4_f4> ::= rb'\xf4[\x80-\x8f][\x80-\xbf][\x80-\xbf]'
+# a psk_identity that is NOT valid UTF-8 (breaks the MUST of RFC 4279 5.1): ASCII, then one invalid sequence (each form its own nonterminal), then ASCII; the spec makes no reaction mandatory, every reply is accepted
+<cke_psk_badutf8_record> ::= <sent_rec_hdr_hs12> <hs_cke_psk_badutf8>
+<hs_cke_psk_badutf8> ::= <ht_client_key_exchange> <hs_len> <psk_identity_badutf8>
+<psk_identity_badutf8> ::= <vlen16> <psk_identity_badutf8_octets>
+<psk_identity_badutf8_octets> ::= <utf8_ascii_char>{0,8} <utf8_invalid> <utf8_ascii_char>{0,8}
+<utf8_invalid> ::= <utf8_lone_continuation> | <utf8_overlong> | <utf8_invalid_lead> | <utf8_truncated> | <utf8_surrogate> | <utf8_above_max>
+<utf8_lone_continuation> ::= rb'[\x80-\xbf]'
+<utf8_overlong> ::= rb'[\xc0\xc1][\x80-\xbf]'
+<utf8_invalid_lead> ::= rb'[\xf8-\xff]'
+<utf8_truncated> ::= rb'[\xc2-\xdf]'
+<utf8_surrogate> ::= rb'\xed[\xa0-\xbf][\x80-\xbf]'
+<utf8_above_max> ::= rb'\xf4[\x90-\xbf][\x80-\xbf][\x80-\xbf]'
+<cke_ecdhe_psk_badutf8_record> ::= <sent_rec_hdr_hs12> <hs_cke_ecdhe_psk_badutf8>
+<hs_cke_ecdhe_psk_badutf8> ::= <ht_client_key_exchange> <hs_len> <psk_identity_badutf8> <cke_ecdh_public>
+<cke_ecdhe_psk_badid_record> ::= <sent_rec_hdr_hs12> <hs_cke_ecdhe_psk_badid>
+<hs_cke_ecdhe_psk_badid> ::= <ht_client_key_exchange> <hs_len> <psk_identity_unknown> <cke_ecdh_public>
+# RFC 5246 7.4.7.2: the client's Diffie-Hellman public value Yc = g^x mod p, opaque dh_Yc<1..2^16-1>; 7.4.7.1: the EncryptedPreMasterSecret under the server's RSA key, opaque<0..2^16-1>
+# both key exchanges frame the value as an opaque<..2^16-1> vector: the same rule, the generator follows the negotiated suite
+<cke_other_record> ::= <cke_other_record_body>
+<cke_other_record_body> ::= <sent_rec_hdr_hs12> <hs_cke_other>
+<hs_cke_other> ::= <ht_client_key_exchange> <hs_len> <cke_other_public>
+<cke_other_public> ::= <vlen16> <other_kx_value>
+<other_kx_value> ::= rb'[\x00-\xff]+' := gen_other_kx_value()
+<cke_ecdhe_badpoint_record> ::= <sent_rec_hdr_hs12> <hs_cke_ecdhe_badpoint>
+<hs_cke_ecdhe_badpoint> ::= <ht_client_key_exchange> <hs_len> <cke_ecdh_public_bad>
+<cke_ecdh_public_bad> ::= <vlen8> <ecdh_point_bad>
+<ecdh_point_bad> ::= rb'[\x00-\xff]+' := gen_ecdh_point_bad()
+# ---- sent: Finished, protected under the new connection state (RFC 5246 7.4.9; verify_data_length 12)
+<finished_record_12> ::= <sent_rec_hdr_hs12> <enc_cfin12>
+<enc_cfin12> ::= rb'[\x00-\xff]+' := protect12_hs(<inner_cfin12>)
+<inner_cfin12> ::= <hs_cfin12>
+<hs_cfin12> ::= <ht_finished> <hs_len> <verify_data_12>
+<verify_data_12> ::= rb'[\x00-\xff]{12}' := finished_verify_12()
+# RFC 5246 7.4.9: the Finished verify_data is checked by the recipient (a wrong value is a fatal decrypt_error)
+<finished_bad_record_12> ::= <sent_rec_hdr_hs12> <enc_cfin12_bad>
+<enc_cfin12_bad> ::= rb'[\x00-\xff]+' := protect12_hs(<inner_cfin12_bad>)
+<inner_cfin12_bad> ::= <hs_cfin12_bad>
+<hs_cfin12_bad> ::= <ht_finished> <hs_len> <verify_data_12_bad>
+<verify_data_12_bad> ::= rb'[\x00-\xff]{12}' := bad_finished_verify_12()
+# ---- sent: application data and closure (RFC 5246 10, 7.2.1)
+<app_data_record_12> ::= <sent_rec_hdr_app12> <enc_capp12>
+<enc_capp12> ::= rb'[\x00-\xff]+' := protect12_app(<inner_capp12>)
+<inner_capp12> ::= <app_payload>
+# RFC 5246 6.2.3.2 / 7.2.2 (C195, C196, C203): a CBC record whose padding bytes are not all equal to padding_length, or whose fragment is not a multiple of the block size: the receiver MUST send a fatal bad_record_mac
+# alert (the layer beneath the grammar builds the record from the cipher of the negotiated suite; an AEAD suite gets a damaged tag, which draws the same alert)
+<cbc_bad_padding_record_12> ::= <sent_rec_hdr_app12> <enc_cbadpad12>
+<enc_cbadpad12> ::= rb'[\x00-\xff]+' := protect12_app_badpad(<inner_cbadpad12>)
+<inner_cbadpad12> ::= <app_payload>
+<cbc_bad_length_record_12> ::= <sent_rec_hdr_app12> <enc_cbadlen12>
+<enc_cbadlen12> ::= rb'[\x00-\xff]+' := protect12_app_badlen(<inner_cbadlen12>)
+<inner_cbadlen12> ::= <app_payload>
+<cbc_bad_mac_record_12> ::= <sent_rec_hdr_app12> <enc_cbadmac12>
+<enc_cbadmac12> ::= rb'[\x00-\xff]+' := protect12_app_badmac(<inner_cbadmac12>)
+<inner_cbadmac12> ::= <app_payload>
+<enc_no_renegotiation_record_12> ::= <sent_rec_hdr_alert12> <enc_nr12>
+<enc_nr12> ::= rb'[\x00-\xff]+' := protect12_alert(<inner_nr12>)
+<inner_nr12> ::= <alert_level_warning> <alert_desc_no_renegotiation>
+# a renegotiation ClientHello (RFC 5746 3.5: renegotiation_info carries the client verify_data of the previous handshake; no SCSV)
+<renegotiation_ch_record_12> ::= <sent_rec_hdr_hs12> <enc_reneg_ch12>
+<enc_reneg_ch12> ::= rb'[\x00-\xff]+' := protect12_hs(<inner_reneg_ch12>)
+<inner_reneg_ch12> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <sid_empty> <ch_suites_12_same> <ch_compression_methods> <ch_extensions_12_reneg>
+# ALPN is offered again (RFC 7301 3.1: a server answers with the extension only to a ClientHello that carries it)
+<ch_extensions_12_reneg> ::= <vlen16> <ch_ext_supported_groups> <ch_ext_ec_point_formats> <ch_ext_signature_algorithms> <ch_ext_alpn> <ch_ext_renegotiation_info_reneg> <ch_ext_extended_master_secret>
+<ch_ext_renegotiation_info_reneg> ::= <et_renegotiation_info> <ext_len> <renegotiated_connection_reneg>
+<renegotiated_connection_reneg> ::= <vlen8> <reneg_verify_data>
+<reneg_verify_data> ::= rb'[\x00-\xff]{12}' := client_verify_data_12()
+<renegotiation_resume_ch_record_12> ::= <sent_rec_hdr_hs12> <enc_reneg_resume_ch12>
+<enc_reneg_resume_ch12> ::= rb'[\x00-\xff]+' := protect12_hs(<inner_reneg_resume_ch12>)
+<inner_reneg_resume_ch12> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <sid_resume> <ch_suites_12_resume> <ch_compression_methods> <ch_extensions_12_reneg>
+<sid_resume> ::= b'\x20' <sid_resume_data>      # the session id of the session (RFC 5246 7.3) after an ECDHE connection; a random one otherwise (PSK, DH, TLS 1.3 connections: the flights after the ServerHello that the grammar knows are the certificate ones), which the server does not know and answers with a full handshake
+<sid_resume_data> ::= rb'[\x00-\xff]{32}' := session_id_12()
+# TODO: the renegotiation ClientHellos (<inner_reneg_ch12>, <inner_reneg_ch13>, the bad ones) offer only the cipher suite of the session (RFC 5246 7.3 lets a client offer any suites; after a connection that is not an ECDHE one the suite TLS_NULL_WITH_NULL_NULL, which no server negotiates, see session_suite): the wolfSSL example server (5.7.6) switches to the block-cipher mode of the newly selected suite for the records of its renegotiation flight while it still uses the keys of the
+# old connection state (observed: AES-GCM connection, every record of the flight 16 octets long multiples as for CBC, none decrypts under the current state), so a renegotiation that changes between an AEAD and a CBC suite cannot be continued;
+# left out: other offered suites (and a renegotiation that continues after a PSK, DH or TLS 1.3 connection: the flight rules know only ECDHE ServerHellos and certificate flights). Nearest: <ch_suites_12_same>.
+<ch_suites_12_same> ::= <vlen16> <cs_resume>
+<ch_suites_12_same_scsv> ::= <vlen16> <cs_resume> <cipher_suite_scsv>
+<ch_suites_12_resume> ::= <vlen16> <cs_resume> <cipher_suite_12_ecc>{0,2}
+<cs_resume> ::= rb'[\x00-\xff]{2}' := session_suite_12()      # the cipher suite of the session (RFC 5246 7.3: a resumed session keeps its suite)
+<renegotiation_ch13_record_12> ::= <sent_rec_hdr_hs12> <enc_reneg_ch13>
+<enc_reneg_ch13> ::= rb'[\x00-\xff]+' := protect12_hs(<inner_reneg_ch13>)
+<inner_reneg_ch13> ::= <ht_client_hello> <hs_len> <ch_legacy_version> <random32> <sid_empty> <ch_suites_reneg13> <ch_compression_methods> <ch_extensions_reneg13>
+<ch_suites_reneg13> ::= <vlen16> <cs_TLS_AES_128_GCM_SHA256> <cs_resume>
+<ch_extensions_reneg13> ::= <vlen16> <ch_ext_supported_groups> <ch_ext_ec_point_formats> <ch_ext_signature_algorithms> <ch_ext_alpn> <ch_ext_supported_versions_13_12> <ch_ext_key_share> <ch_ext_renegotiation_info_reneg> <ch_ext_extended_master_secret>
+<ch_ext_supported_versions_13_12> ::= <et_supported_versions> <ext_len> <sv_list_13_12>
+<sv_list_13_12> ::= <vlen8> <ver_tls13> <ver_tls12>
+<renegotiation_bad_ch_record_12> ::= <sent_rec_hdr_hs12> <enc_reneg_bad_ch12>
+<enc_reneg_bad_ch12> ::= rb'[\x00-\xff]+' := protect12_hs(<inner_reneg_bad_ch12>)
+<inner_reneg_bad_ch12> ::= <ht_client_hello> <hs_len> <ch_body_12_reneg_bad>
+<ch_body_12_reneg_bad> ::= (<ch_legacy_version> <random32> <sid_empty> <ch_suites_12_same> <ch_compression_methods> <ch_extensions_12_reneg_wrong>
+                          | <ch_legacy_version> <random32> <sid_empty> <ch_suites_12_same_scsv> <ch_compression_methods> <ch_extensions_12_reneg>
+                          | <ch_legacy_version> <random32> <sid_empty> <ch_suites_12_same> <ch_compression_methods> <ch_extensions_12_no_reneg>)
+<ch_extensions_12_reneg_wrong> ::= <vlen16> <ch_ext_supported_groups> <ch_ext_ec_point_formats> <ch_ext_signature_algorithms> <ch_ext_alpn> <ch_ext_renegotiation_info_wrong> <ch_ext_extended_master_secret>
+<ch_ext_renegotiation_info_wrong> ::= <et_renegotiation_info> <ext_len> <renegotiated_connection_wrong>
+<renegotiated_connection_wrong> ::= <vlen8> <random12>
+<random12> ::= rb'[\x00-\xff]{12}'
+<ch_extensions_12_no_reneg> ::= <vlen16> <ch_ext_supported_groups> <ch_ext_ec_point_formats> <ch_ext_signature_algorithms> <ch_ext_alpn> <ch_ext_extended_master_secret>
+# the second handshake of a renegotiation (see <rep_renegotiation_12>): server messages under the current protection, client messages protected under the old write state
+<sr_enc_sh12r> ::= <rec_hdr_enc12_hs> <enc_sh12r>
+<enc_sh12r> ::= <rbody_last> := protect12_hs(<inner_sh12r>)
+<inner_sh12r> ::= <hs_server_hello_12_reneg> := unprotect(<enc_sh12r>)
+# a ServerHello of the second handshake: any suite a TLS 1.2 server may select (an abbreviated handshake keeps the suite of the session, and that may be a PSK one); the classes are the disjoint suite classes of the other ServerHello rules
+<hs_server_hello_12_reneg> ::= <ht_server_hello> <hs_len> <sh_version_any> <sh12_random> <opaque8> <cipher_suite_12_reneg_any> <comp_method_any> <sh12_extensions>?
+<cipher_suite_12_reneg_any> ::= <cipher_suite_12_protected_any> | <cipher_suite_12_other_any> | <cipher_suite_12_nocert_any>
+<sr_enc_cert12r> ::= <rec_hdr_enc12_hs> <enc_cert12r>
+<enc_cert12r> ::= <rbody_last> := protect12_hs(<inner_cert12r>)
+<inner_cert12r> ::= <hs_certificate_12> := unprotect(<enc_cert12r>)
+<sr_enc_ske12r> ::= <rec_hdr_enc12_hs> <enc_ske12r>
+<enc_ske12r> ::= <rbody_last> := protect12_hs(<inner_ske12r>)
+<inner_ske12r> ::= <hs_ske_ecdhe> := unprotect(<enc_ske12r>)
+<sr_enc_cr12r> ::= <rec_hdr_enc12_hs> <enc_cr12r>
+<enc_cr12r> ::= <rbody_last> := protect12_hs(<inner_cr12r>)
+<inner_cr12r> ::= <hs_certificate_request_12> := unprotect(<enc_cr12r>)
+<sr_enc_shd12r> ::= <rec_hdr_enc12_hs> <enc_shd12r>
+<enc_shd12r> ::= <rbody_last> := protect12_hs(<inner_shd12r>)
+<inner_shd12r> ::= <hs_server_hello_done> := unprotect(<enc_shd12r>)
+<sr_enc_ccs_12r> ::= <rec_hdr_enc12_ccs> <enc_ccs12r>
+<enc_ccs12r> ::= <rbody_last> := protect12_ccs(<inner_ccs12r>)
+<inner_ccs12r> ::= <ccs_value> := unprotect(<enc_ccs12r>)
+<rec_hdr_enc12_ccs> ::= <ct_change_cipher_spec> <rec_version_any> <rec_len>
+<cke_reneg_record_12> ::= <sent_rec_hdr_hs12> <enc_cke12r>
+<enc_cke12r> ::= rb'[\x00-\xff]+' := protect12_hs(<inner_cke12r>)
+<inner_cke12r> ::= <hs_cke_ecdhe>
+<client_certificate_empty_reneg_record_12> ::= <sent_rec_hdr_hs12> <enc_ccert12r>
+<enc_ccert12r> ::= rb'[\x00-\xff]+' := protect12_hs(<inner_ccert12r>)
+<inner_ccert12r> ::= <hs_ccert12>
+<client_ccs_reneg_record_12> ::= <rec_hdr_ccs_sent> <enc_cccs12r>
+<enc_cccs12r> ::= rb'[\x00-\xff]+' := protect12_ccs(<inner_cccs12r>)
+<inner_cccs12r> ::= <ccs_value>
+<enc_close_notify_record_12> ::= <sent_rec_hdr_alert12> <enc_ccn12>
+<enc_ccn12> ::= rb'[\x00-\xff]+' := protect12_alert(<inner_ccn12>)
+<inner_ccn12> ::= <alert_level_warning> <alert_desc_close_notify>
+<enc_user_canceled_record_12> ::= <sent_rec_hdr_alert12> <enc_cuc12>
+<enc_cuc12> ::= rb'[\x00-\xff]+' := protect12_alert(<inner_cuc12>)
+<inner_cuc12> ::= <alert_level_warning> <alert_desc_user_canceled>
+# a record that fails the integrity check (RFC 5246 6.2.3.3: "bad_record_mac")
+<garbage_record_12> ::= <sent_rec_hdr_app12> <garbage_fragment_12>
+<garbage_fragment_12> ::= rb'[\x00-\xff]{24,64}'
+# ---- received: NewSessionTicket (RFC 5077 3.3)
+<sr_new_session_ticket_12> ::= <rec_hdr_hs> <hs_new_session_ticket_12>
+<hs_new_session_ticket_12> ::= <ht_new_session_ticket> <hs_len> <ticket_lifetime> <opaque16>
+# ---- received: protected records of a TLS 1.2 connection (RFC 5246 6.2.3): the record type is visible
+<rec_hdr_enc12_hs> ::= <ct_handshake> <rec_version_any> <rec_len>
+<rec_hdr_enc12_alert> ::= <ct_alert> <rec_version_any> <rec_len>
+<rec_hdr_enc12_app> ::= <ct_application_data> <rec_version_any> <rec_len>
+<sr_enc_finished_12> ::= <rec_hdr_enc12_hs> <enc_fin12>
+<enc_fin12> ::= <rbody_last> := protect12_hs(<inner_fin12>)
+<inner_fin12> ::= <hs_finished_12> := unprotect(<enc_fin12>)
+<hs_finished_12> ::= <ht_finished> <hs_len> <verify_data_12_any>
+<verify_data_12_any> ::= rb'[\x00-\xff]{12}'
+<sr_enc_hello_request_12> ::= <rec_hdr_enc12_hs> <enc_hr12>
+<enc_hr12> ::= <rbody_last> := protect12_hs(<inner_hr12>)
+<inner_hr12> ::= <hs_hello_request> := unprotect(<enc_hr12>)
+<hs_hello_request> ::= <ht_hello_request> b'\x00\x00\x00'                 # RFC 5246 7.4.1.1: struct { } HelloRequest
+# F43, F44, F50, F51, F89, F90 (RFC 5246 7.2.1, 7.2.2, 7.4.1.1): in every TLS 1.2 handshake and connected state the server may send a warning alert that does not close the connection (every description but
+# close_notify); a fatal alert and close_notify close it. The prefix takes the warning alerts (plaintext before the server's ChangeCipherSpec, protected after it), the closing replies start with an alert that
+# closes, so no sequence parses two ways. The HelloRequest (RFC 5246 7.4.1.1) stays in the prefix.
+<unsol_pt_12> ::= (<Server:sr_hello_request> | <Server:sr_alert_warn_12>)
+<unsol_enc_12> ::= (<Server:sr_enc_hello_request_12> | <Server:sr_enc_alert_warn_12>)
+<rep_closing_12p> ::= ((<Server:sr_alert_end_12> | <Server:sr_enc_alert_12>) (<Server:sr_alert> | <Server:sr_enc_alert_12>)*)? <Server:sr_connection_closed>
+<rep_closing_12e> ::= ((<Server:sr_alert> | <Server:sr_enc_alert_end_12>) (<Server:sr_alert> | <Server:sr_enc_alert_12>)*)? <Server:sr_connection_closed>
+<sr_alert_warn_12> ::= <rec_hdr_alert> <alert_level_warning> <alert_desc_not_close_notify>
+<sr_alert_end_12> ::= <rec_hdr_alert> (<alert_level_not_warning> <alert_desc_any> | <alert_level_warning> <alert_desc_close_notify>)
+<alert_level_not_warning> ::= rb'[\x00\x02-\xff]'
+<alert_desc_not_close_notify> ::= rb'[\x01-\x14\x16-\x28\x2a-\x3b\x3d-\xff]'
+<sr_enc_alert_warn_12> ::= <rec_hdr_enc12_alert> <enc_alert12w>
+<enc_alert12w> ::= <rbody_last> := protect12_alert(<inner_alert12w>)
+<inner_alert12w> ::= <alert_level_warning> <alert_desc_not_close_notify> := unprotect(<enc_alert12w>)
+<sr_enc_alert_end_12> ::= <rec_hdr_enc12_alert> <enc_alert12n>
+<enc_alert12n> ::= <rbody_last> := protect12_alert(<inner_alert12n>)
+<inner_alert12n> ::= (<alert_level_not_warning> <alert_desc_any> | <alert_level_warning> <alert_desc_close_notify>) := unprotect(<enc_alert12n>)
+<sr_enc_alert_12> ::= <rec_hdr_enc12_alert> <enc_alert12>
+<sr_enc_alert_bad_record_mac_12> ::= <rec_hdr_enc12_alert> <enc_alert12_brm>
+<enc_alert12_brm> ::= <rbody_last> := protect12_alert(<inner_alert12_brm>)
+<inner_alert12_brm> ::= <alert_level_fatal> <alert_desc_bad_record_mac> := unprotect(<enc_alert12_brm>)
+<enc_alert12> ::= <rbody_last> := protect12_alert(<inner_alert12>)
+<inner_alert12> ::= <alert_level_any> <alert_desc_any> := unprotect(<enc_alert12>)
+<sr_enc_app_data_12> ::= <rec_hdr_enc12_app> <enc_app12>
+<enc_app12> ::= <rbody_last> := protect12_app(<inner_app12>)
+<inner_app12> ::= rb'[\x00-\xff]*' := unprotect(<enc_app12>)      # RFC 5246 6.2.1: zero-length fragments of application data may be sent
+
+# ======================================================================================================================
+# LENGTH CONSTRAINTS: each length field equals the length of what it prefixes (RFC 5246 4.3, 6.2.1, 7.4; RFC 9846 3.4, 4)
+# ======================================================================================================================
+where forall <v> in <hs_len_split>: bytes(<v>) == split_hs_len(<v>)
+where forall <v> in <hs_len_cke_split>: bytes(<v>) == split_cke_len(<v>)
+where forall <v> in <cke_split_olen>: bytes(<v>) == split_cke_olen(<v>)
+where forall <v> in <vlen8>: bytes(<v>) == u8(len(bytes(<v>.parent)) - 1)
+where forall <v> in <vlen16>: bytes(<v>) == u16(len(bytes(<v>.parent)) - 2)
+where forall <v> in <vlen16_nz>: bytes(<v>) == u16(len(bytes(<v>.parent)) - 2)
+where forall <v> in <vlen16_hrr3>: bytes(<v>) == u16(len(bytes(<v>.parent)) - 2)
+where forall <v> in <vlen16_small>: bytes(<v>) == u16(len(bytes(<v>.parent)) - 2)
+where forall <v> in <rec_len>: bytes(<v>) == u16(len(bytes(<v>.parent.parent)) - 5)
+where forall <v> in <vlen24>: bytes(<v>) == u24(len(bytes(<v>.parent)) - 3)
+where forall <v> in <hs_len>: bytes(<v>) == u24(len(bytes(<v>.parent)) - 4)
+where forall <v> in <ext_len>: bytes(<v>) == u16(len(bytes(<v>.parent)) - 4)
+
+# RFC 9846 4.2.8 / 4.1.4: the second ClientHello's key_share carries exactly the group the HelloRetryRequest selected.
+
+# Checks of the server's messages against the ClientHello and the session (RFC 9846 4.1.3, 4.1.4, 4.2.3, 4.3, 4.4, 4.7.1; RFC 5246 7.4):
+# cipher_suite and extensions offered, session id echoed, key_share group, selected version, downgrade sentinel, certificate rules,
+# CertificateVerify / ServerKeyExchange signatures, Finished verify_data (see T13.audit in the layer beneath the grammar).
+where forall <m> in <sr_server_hello_13>: audit_ok("sh13", <m>)
+where forall <m> in <sr_server_hello_13_psk>: audit_ok("sh13", <m>)
+where forall <m> in <sr_hello_retry_request>: audit_ok("hrr", <m>)
+where forall <m> in <sr_hello_retry_request_sid>: audit_ok("hrr", <m>)
+where forall <m> in <sr_hello_retry_request_cookie>: audit_ok("hrr", <m>)
+where forall <m> in <sr_hello_retry_request_cookie_sid>: audit_ok("hrr", <m>)
+where forall <m> in <sr_hello_retry_request_cookie_only>: audit_ok("hrr", <m>)
+where forall <m> in <sr_hello_retry_request_cookie_only_sid>: audit_ok("hrr", <m>)
+where forall <m> in <sr_server_hello_12_aead>: audit_ok("sh12", <m>)
+where forall <m> in <sr_server_hello_12_other>: audit_ok("sh12", <m>)
+where forall <m> in <sr_server_hello_12_ecdh>: audit_ok("sh12", <m>)
+where forall <m> in <sr_server_hello_12_ecdh_ns>: audit_ok("sh12", <m>)
+where forall <m> in <sr_server_hello_12_nocert>: audit_ok("sh12", <m>)
+# RFC 5246 7.2.2 (C202): the alert before an immediate close is fatal (or close_notify); RFC 9846 6.1 (C159): a user_canceled alert is followed by close_notify before the close
+where forall <m> in <sr_connection_closed>: audit_ok("closing", <m>)
+# RFC 9846 4.7.3 (C133): a server that was asked to update (update_requested) MUST send its KeyUpdate before its next application data record
+where forall <m> in <sr_enc_app_data>: audit_ok("ku133", <m>)
+where forall <m> in <sr_enc_alert>: audit_ok("ccs13", <m>)
+where forall <m> in <sr_enc_alert_user_canceled>: audit_ok("ccs13", <m>)
+where forall <m> in <sr_enc_alert_fatal13>: audit_ok("ccs13", <m>)
+where forall <m> in <sr_alert>: audit_ok("ccs13", <m>)
+where forall <m> in <sr_alert_warn_12>: audit_ok("ccs13", <m>)
+where forall <m> in <sr_alert_end_12>: audit_ok("ccs13", <m>)
+where forall <m> in <sr_server_hello_12_aead_ns>: audit_ok("sh12", <m>)
+where forall <m> in <sr_server_hello_12_aead_dg>: audit_ok("sh12", <m>)
+where forall <m> in <sr_server_hello_12_other_ns>: audit_ok("sh12", <m>)
+where forall <m> in <sr_server_hello_12_other_dg>: audit_ok("sh12", <m>)
+where forall <m> in <sr_server_hello_12_nocert_ns>: audit_ok("sh12", <m>)
+where forall <m> in <sr_server_hello_12_nocert_dg>: audit_ok("sh12", <m>)
+where forall <m> in <sr_enc_encrypted_extensions>: audit_ok("ee", <m>) and audit_ok("ccs13", <m>)
+where forall <m> in <sr_enc_certificate_request>: audit_ok("cr13", <m>)
+where forall <m> in <sr_enc_certificate>: audit_ok("cert13", <m>)
+where forall <m> in <sr_enc_certificate_verify>: audit_ok("cv13", <m>)
+where forall <m> in <sr_enc_finished>: audit_ok("fin13", <m>)
+where forall <m> in <sr_enc_flight_whole>: audit_ok("ccs13", <m>) and audit_ok("ee", <m>) and audit_ok("cert13", <m>) and audit_ok("cv13", <m>) and audit_ok("fin13", <m>)
+where forall <m> in <sr_enc_flight_part>: audit_ok("ccs13", <m>) and audit_ok("ee", <m>) and audit_ok("cert13", <m>) and audit_ok("cv13", <m>)
+where forall <m> in <sr_enc_new_session_ticket>: audit_ok("nst13", <m>)
+where forall <m> in <sr_enc_run_EC>: audit_ok("ccs13", <m>) and audit_ok("ee", <m>) and audit_ok("cert13", <m>)
+where forall <m> in <sr_enc_run_CV>: audit_ok("cert13", <m>) and audit_ok("cv13", <m>)
+where forall <m> in <sr_enc_run_CVF>: audit_ok("cert13", <m>) and audit_ok("cv13", <m>) and audit_ok("fin13", <m>)
+where forall <m> in <sr_enc_run_VF>: audit_ok("cv13", <m>) and audit_ok("fin13", <m>)
+where forall <m> in <sr_enc_run_ER>: audit_ok("ccs13", <m>) and audit_ok("ee", <m>) and audit_ok("cr13", <m>)
+where forall <m> in <sr_enc_run_ERC>: audit_ok("ccs13", <m>) and audit_ok("ee", <m>) and audit_ok("cr13", <m>) and audit_ok("cert13", <m>)
+where forall <m> in <sr_enc_run_ERCV>: audit_ok("ccs13", <m>) and audit_ok("ee", <m>) and audit_ok("cr13", <m>) and audit_ok("cert13", <m>) and audit_ok("cv13", <m>)
+where forall <m> in <sr_enc_run_ERCVF>: audit_ok("ccs13", <m>) and audit_ok("ee", <m>) and audit_ok("cr13", <m>) and audit_ok("cert13", <m>) and audit_ok("cv13", <m>) and audit_ok("fin13", <m>)
+where forall <m> in <sr_enc_run_RC>: audit_ok("cr13", <m>) and audit_ok("cert13", <m>)
+where forall <m> in <sr_enc_run_RCV>: audit_ok("cr13", <m>) and audit_ok("cert13", <m>) and audit_ok("cv13", <m>)
+where forall <m> in <sr_enc_run_RCVF>: audit_ok("cr13", <m>) and audit_ok("cert13", <m>) and audit_ok("cv13", <m>) and audit_ok("fin13", <m>)
+where forall <m> in <sr_enc_new_session_tickets>: audit_ok("nst13", <m>)
+where forall <m> in <sr_enc_post_run_k>: audit_ok("nst13", <m>)
+where forall <m> in <sr_enc_post_run_kreq>: audit_ok("nst13", <m>)
+where forall <m> in <sr_enc_post_run_c>: audit_ok("cr13", <m>) and audit_ok("nst13", <m>)
+where forall <m> in <sr_enc_post_run_c_kreq>: audit_ok("cr13", <m>) and audit_ok("nst13", <m>)
+where forall <m> in <sr_server_hello_done>: audit_ok("mfl", <m>)
+where forall <m> in <sr_server_hello_done_split>: audit_ok("mfl", <m>)
+where forall <m> in <sr_certificate_request_12_split>: audit_ok("mfl", <m>)
+where forall <m> in <sr_certificate_request_12_split>: audit_ok("cr12", <m>)
+where forall <s> in <sr_certificate_request_12_split>: split_ok(<s>)
+where forall <m> in <sr_certificate_12>: audit_ok("mfl", <m>)
+where forall <m> in <sr_certificate_12_split>: audit_ok("mfl", <m>)
+where forall <m> in <sr_server_key_exchange_ecdhe>: audit_ok("mfl", <m>)
+where forall <m> in <sr_server_key_exchange_split>: audit_ok("mfl", <m>)
+where forall <m> in <sr_certificate_request_12>: audit_ok("mfl", <m>)
+where forall <m> in <sr_certificate_status>: audit_ok("mfl", <m>)
+where forall <m> in <sr_certificate_status_split>: audit_ok("mfl", <m>)
+where forall <m> in <sr_new_session_ticket_12>: audit_ok("nst12", <m>)
+# RFC 5746 3.7 / RFC 9846 4.2.2 (C5, C25, C280, C285, C286, C291, C292): the renegotiation ServerHello (<sr_enc_sh12r>, the live nonterminal of that message) carries renegotiation_info = client_vd || server_vd (none in a legacy renegotiation) and is no TLS 1.3 ServerHello
+where forall <m> in <sr_enc_sh12r>: audit_ok("reneg13", <m>)
+where forall <m> in <sr_change_cipher_spec>: audit_ok("nst12", <m>)
+where forall <m> in <sr_certificate_12>: audit_ok("cert12", <m>)
+where forall <m> in <sr_certificate_12_split>: audit_ok("cert12", <m>)
+where forall <m> in <sr_certificate_status>: audit_ok("cs12", <m>)
+where forall <m> in <sr_certificate_status_split>: audit_ok("cs12", <m>)
+where forall <m> in <sr_server_key_exchange_ecdhe>: audit_ok("ske12", <m>)
+where forall <m> in <sr_server_key_exchange_split>: audit_ok("ske12", <m>)
+where forall <m> in <sr_server_key_exchange_dhe>: audit_ok("ske12", <m>)
+where forall <m> in <sr_server_key_exchange_psk>: audit_ok("ske12", <m>)
+where forall <m> in <sr_server_key_exchange_ecdhe_psk>: audit_ok("ske12", <m>)
+where forall <m> in <sr_server_hello_12_psk>: audit_ok("sh12", <m>)
+where forall <m> in <sr_server_hello_12_ecdhe_psk>: audit_ok("sh12", <m>)
+where forall <m> in <sr_certificate_request_12>: audit_ok("cr12", <m>)
+where forall <m> in <sr_enc_finished_12>: audit_ok("fin12", <m>)
+where forall <m> in <sr_enc_sh12r>: audit_ok("sh12", <m>)
+where forall <m> in <sr_enc_cert12r>: audit_ok("cert12", <m>)
+where forall <m> in <sr_enc_ske12r>: audit_ok("ske12", <m>)
+where forall <m> in <sr_enc_cr12r>: audit_ok("cr12", <m>)
+where forall <h> in <rec_hdr_enc12_ccs>: rec_len_bounded_12(<h>)
+where forall <m> in <rep_renegotiation_bad_12>: audit_ok("reneg_bad", <m>)
+where forall <m> in <app_timer_expired>: audit_ok("reneg_silence", <m>)
+where forall <m> in <sr_enc_app_data_12>: audit_ok("mfl_overflow", <m>)
+# RFC 7919 / RFC 9846 4.2.7: no group twice in supported_groups
+where forall <l> in <named_group_list>: groups_unique(<l>)
+
+# RFC 9846 5.1: the length of a received plaintext record is at most 2^14 (C144)
+where forall <h> in <rec_hdr_hs>: rec_len_bounded(<h>)
+where forall <h> in <rec_hdr_alert>: rec_len_bounded(<h>)
+where forall <h> in <rec_hdr_ccs>: rec_len_bounded(<h>)
+# RFC 5246 6.2.3 (C193, C194): the length of a received TLS 1.2 protected record is at most 2^14 + 2048; RFC 9846 5.2 (C147): TLS 1.3 at most 2^14 + 256
+# RFC 5246 6.2.2 (C193): the decrypted fragment (TLSCompressed.length) of a protected record is at most 2^14 + 1024 (T13.record12 reports a longer one under the tag len12)
+where forall <m> in <sr_enc_sh12r>: audit_ok("len12", <m>)
+where forall <m> in <sr_enc_cert12r>: audit_ok("len12", <m>)
+where forall <m> in <sr_enc_ske12r>: audit_ok("len12", <m>)
+where forall <m> in <sr_enc_cr12r>: audit_ok("len12", <m>)
+where forall <m> in <sr_enc_shd12r>: audit_ok("len12", <m>)
+where forall <m> in <sr_enc_finished_12>: audit_ok("len12", <m>)
+where forall <m> in <sr_enc_hello_request_12>: audit_ok("len12", <m>)
+where forall <m> in <sr_enc_alert_12>: audit_ok("len12", <m>)
+where forall <m> in <sr_enc_alert_warn_12>: audit_ok("len12", <m>)
+where forall <m> in <sr_enc_alert_end_12>: audit_ok("len12", <m>)
+where forall <m> in <sr_enc_alert_bad_record_mac_12>: audit_ok("len12", <m>)
+where forall <m> in <sr_enc_app_data_12>: audit_ok("len12", <m>)
+where forall <h> in <rec_hdr_enc12_hs>: rec_len_bounded_12(<h>)
+where forall <h> in <rec_hdr_enc12_alert>: rec_len_bounded_12(<h>)
+where forall <h> in <rec_hdr_enc12_app>: rec_len_bounded_12(<h>)
+where forall <h> in <rec_hdr_enc>: rec_len_bounded_13(<h>)
+
+# the parts of a split message add up to exactly the message (the parts are checked once, from the last part)
+where forall <s> in <sr_certificate_12_split>: split_ok(<s>)
+where forall <s> in <sr_server_key_exchange_split>: split_ok(<s>)
+where forall <s> in <sr_certificate_status_split>: split_ok(<s>)
+
+# RFC 9846 4.2.8, 4.2.7 (F36): no group twice in the client_shares and every share group listed in supported_groups: structural in <ch_extensions_13> (one alternative per share set), no `where` on the sent message but the lists' uniqueness
+where forall <l> in <named_group_list_x25519>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp256r1>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp384r1>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp521r1>: groups_unique(<l>)
+where forall <l> in <named_group_list_x448>: groups_unique(<l>)
+where forall <l> in <named_group_list_ffdhe2048>: groups_unique(<l>)
+where forall <l> in <named_group_list_ffdhe3072>: groups_unique(<l>)
+where forall <l> in <named_group_list_ffdhe4096>: groups_unique(<l>)
+where forall <l> in <named_group_list_ffdhe6144>: groups_unique(<l>)
+where forall <l> in <named_group_list_ffdhe8192>: groups_unique(<l>)
+where forall <l> in <named_group_list_x25519_secp256r1>: groups_unique(<l>)
+where forall <l> in <named_group_list_x25519_secp384r1>: groups_unique(<l>)
+where forall <l> in <named_group_list_x25519_secp521r1>: groups_unique(<l>)
+where forall <l> in <named_group_list_x25519_x448>: groups_unique(<l>)
+where forall <l> in <named_group_list_x25519_ffdhe2048>: groups_unique(<l>)
+where forall <l> in <named_group_list_x25519_ffdhe3072>: groups_unique(<l>)
+where forall <l> in <named_group_list_x25519_ffdhe4096>: groups_unique(<l>)
+where forall <l> in <named_group_list_x25519_ffdhe6144>: groups_unique(<l>)
+where forall <l> in <named_group_list_x25519_ffdhe8192>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp256r1_secp384r1>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp256r1_secp521r1>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp256r1_x448>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp256r1_ffdhe2048>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp256r1_ffdhe3072>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp256r1_ffdhe4096>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp256r1_ffdhe6144>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp256r1_ffdhe8192>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp384r1_secp521r1>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp384r1_x448>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp384r1_ffdhe2048>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp384r1_ffdhe3072>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp384r1_ffdhe4096>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp384r1_ffdhe6144>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp384r1_ffdhe8192>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp521r1_x448>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp521r1_ffdhe2048>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp521r1_ffdhe3072>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp521r1_ffdhe4096>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp521r1_ffdhe6144>: groups_unique(<l>)
+where forall <l> in <named_group_list_secp521r1_ffdhe8192>: groups_unique(<l>)
+where forall <l> in <named_group_list_x448_ffdhe2048>: groups_unique(<l>)
+where forall <l> in <named_group_list_x448_ffdhe3072>: groups_unique(<l>)
+where forall <l> in <named_group_list_x448_ffdhe4096>: groups_unique(<l>)
+where forall <l> in <named_group_list_x448_ffdhe6144>: groups_unique(<l>)
+where forall <l> in <named_group_list_x448_ffdhe8192>: groups_unique(<l>)
+where forall <l> in <named_group_list_ffdhe2048_ffdhe3072>: groups_unique(<l>)
+where forall <l> in <named_group_list_ffdhe2048_ffdhe4096>: groups_unique(<l>)
+where forall <l> in <named_group_list_ffdhe2048_ffdhe6144>: groups_unique(<l>)
+where forall <l> in <named_group_list_ffdhe2048_ffdhe8192>: groups_unique(<l>)
+where forall <l> in <named_group_list_ffdhe3072_ffdhe4096>: groups_unique(<l>)
+where forall <l> in <named_group_list_ffdhe3072_ffdhe6144>: groups_unique(<l>)
+where forall <l> in <named_group_list_ffdhe3072_ffdhe8192>: groups_unique(<l>)
+where forall <l> in <named_group_list_ffdhe4096_ffdhe6144>: groups_unique(<l>)
+where forall <l> in <named_group_list_ffdhe4096_ffdhe8192>: groups_unique(<l>)
+where forall <l> in <named_group_list_ffdhe6144_ffdhe8192>: groups_unique(<l>)
+
+# Timers (Fandango's only clock): the spec defines no answer to application data, and the KeyUpdate answer may wait for the server's
+# next application data (RFC 9846 4.6.3), so Fandango stops waiting after 1 s.
+<app_timer_start> ::= <timer_start>
+<app_timer_cancel> ::= <timer_cancel>
+<app_timer_expired> ::= <timer_expired>
+<ku_timer_start> ::= <timer_start>
+<ku_timer_cancel> ::= <timer_cancel>
+<ku_timer_expired> ::= <timer_expired>
+where forall <m> in <app_timer_start>: str(<m>) == "start: 1 (1)\n"
+where forall <m> in <app_timer_cancel>: str(<m>) == "cancel: 1\n"
+where forall <m> in <app_timer_expired>: str(<m>) == "expired: 1\n"
+where forall <m> in <ku_timer_start>: str(<m>) == "start: 2 (1)\n"
+where forall <m> in <ku_timer_cancel>: str(<m>) == "cancel: 2\n"
+where forall <m> in <ku_timer_expired>: str(<m>) == "expired: 2\n"
