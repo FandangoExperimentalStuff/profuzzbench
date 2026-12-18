@@ -38,7 +38,7 @@ build_subject() {
   local fandango=$!
   local chatafl=
   if [ -e Dockerfile-chatafl ]; then
-    build_image "$name-chatafl" -f Dockerfile-chatafl --build-context chatafl="$PFBENCH/fuzzers/chatafl" &
+    build_image "$name-chatafl" -f Dockerfile-chatafl --build-context chatafl="$PFBENCH/chatafl" &
     chatafl=$!
   fi
   wait "$stateafl"
