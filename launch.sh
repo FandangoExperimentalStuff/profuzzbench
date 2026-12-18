@@ -43,7 +43,7 @@ Resuming:
 
 Variables (default):
   TARGETS         TARGETS_ALL of jobs.conf
-  FUZZERS         aflnet stateafl fandango
+  FUZZERS         aflnet stateafl fandango (also: chatafl, text-based targets only)
   RUNS            10 (repetitions per target and fuzzer)
   TIMEOUT         86400 (seconds per run)
   RESULTS         directory of launch.sh
@@ -299,6 +299,9 @@ if [ ${#SLOW_GOVERNOR_CPUS[@]} -gt 0 ]; then
 fi
 if [ ${#MISSING_IMAGES[@]} -gt 0 ]; then
   HOST_PROBLEMS+=("missing images: ${MISSING_IMAGES[*]}")
+fi
+if [[ " ${FUZZER_LIST[*]} " == *" chatafl "* ]] && [ ! -f "${CHATAFL_ENV_FILE:-./chatafl.env}" ]; then
+  HOST_PROBLEMS+=("ChatAFL needs the env file ${CHATAFL_ENV_FILE:-./chatafl.env} with its LLM settings (see README-ChatAFL.md)")
 fi
 
 if [ "$MODE" = plan ]; then

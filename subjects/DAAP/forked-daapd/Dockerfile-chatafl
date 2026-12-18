@@ -1,0 +1,25 @@
+FROM forked-daapd
+
+# Import environment variable to pass as parameter to make (e.g., to make parallel builds with -j)
+ARG MAKE_OPT
+
+# Set up ChatAFL
+ENV CHATAFL="/home/ubuntu/chatafl"
+ARG CHATAFL_COMMIT=c7cf07edbabfaa9f2e7923b054398b3ec6260e95
+
+USER root
+RUN apt-get -y update && \
+    apt-get -y install libcurl4-openssl-dev libjson-c-dev libpcre2-dev libpcre2-8-0
+
+COPY --from=chatafl llm-endpoint.patch /tmp/llm-endpoint.patch
+RUN cd /home/ubuntu && \
+    wget -qO- https://codeload.github.com/ChatAFLndss/ChatAFL/tar.gz/${CHATAFL_COMMIT} | \
+      tar -xz ChatAFL-${CHATAFL_COMMIT}/ChatAFL && \
+    mv ChatAFL-${CHATAFL_COMMIT}/ChatAFL $CHATAFL && \
+    rmdir ChatAFL-${CHATAFL_COMMIT} && \
+    cd $CHATAFL && \
+    patch -p2 < /tmp/llm-endpoint.patch && \
+    make clean all $MAKE_OPT && \
+    chown -R ubuntu:ubuntu $CHATAFL && \
+    rm /tmp/llm-endpoint.patch
+USER ubuntu

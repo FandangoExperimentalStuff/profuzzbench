@@ -1,5 +1,6 @@
 #!/bin/bash
-# Builds the images of every subject: the base image first, then its StateAFL and Fandango images side by side,
+# Builds the images of every subject: the base image first, then its StateAFL and Fandango images (and its ChatAFL
+# image, for the subjects with a Dockerfile-chatafl) side by side,
 # BUILD_JOBS subjects at a time (default 4). MAKE_OPT goes to make in the builds (default: all CPUs but one, split
 # over the BUILD_JOBS subjects),
 # NO_CACHE="--no-cache" rebuilds every layer, SUBJECTS="SMTP/Exim:exim ..." builds only those. Each build logs to build-logs/<image>.log.
@@ -35,10 +36,21 @@ build_subject() {
   local stateafl=$!
   build_image "$name-fandango" -f Dockerfile-fandango --build-context fandango-workspace="$PFBENCH/.." &
   local fandango=$!
+  local chatafl=
+  if [ -e Dockerfile-chatafl ]; then
+    build_image "$name-chatafl" -f Dockerfile-chatafl --build-context chatafl="$PFBENCH/fuzzers/chatafl" &
+    chatafl=$!
+  fi
   wait "$stateafl"
   local stateafl_status=$?
+  local chatafl_status=0
+  if [ -n "$chatafl" ]; then
+    wait "$chatafl"
+    chatafl_status=$?
+  fi
   wait "$fandango" || return 1
-  return $stateafl_status
+  [ $stateafl_status -eq 0 ] || return $stateafl_status
+  return $chatafl_status
 }
 
 export -f build_image build_subject

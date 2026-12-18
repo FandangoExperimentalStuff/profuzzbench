@@ -41,8 +41,19 @@ fi
 MAX_ATTEMPTS=${MAX_ATTEMPTS:-3}
 STARTUP_GRACE=${STARTUP_GRACE:-600}   # seconds
 
+# ChatAFL reads its LLM endpoint, model and API key from an env file (see README-ChatAFL.md)
+EXTRA_DOCKER_ARGS=()
+if [ "$FUZZER" = "chatafl" ]; then
+  CHATAFL_ENV_FILE=${CHATAFL_ENV_FILE:-./chatafl.env}
+  if [ ! -f "$CHATAFL_ENV_FILE" ]; then
+    echo "ERROR: ChatAFL needs the env file $CHATAFL_ENV_FILE (see README-ChatAFL.md)" >&2
+    exit 1
+  fi
+  EXTRA_DOCKER_ARGS+=(--env-file "$CHATAFL_ENV_FILE")
+fi
+
 for ((attempt=1; attempt<=MAX_ATTEMPTS; attempt++)); do
-  id=$(docker run --label pfb-campaign=1 --cpuset-cpus="$CPU" -d -it "$DOCIMAGE" /bin/bash -c \
+  id=$(docker run --label pfb-campaign=1 --cpuset-cpus="$CPU" ${EXTRA_DOCKER_ARGS[@]+"${EXTRA_DOCKER_ARGS[@]}"} -d -it "$DOCIMAGE" /bin/bash -c \
     "cd ${WORKDIR} && run ${FUZZER} ${OUTDIR} '${OPTIONS}' ${TIMEOUT} ${SKIPCOUNT}") || exit 1
   id=${id::12}
   START=$(date +%s)

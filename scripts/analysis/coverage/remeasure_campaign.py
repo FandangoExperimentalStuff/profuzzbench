@@ -33,7 +33,7 @@ if tar -tzf /opt/archive.tar.gz | grep -q "/cov_over_time_with_seeds.csv$"; then
   measure-queue-coverage "$QUEUE" /opt/output/cov_over_time_with_seeds.csv {SESSIONS_PER_SAMPLE} with-seeds
 fi
 """
-ARCHIVE_NAME = re.compile(r"^out-(?P<target>.+)-(?P<fuzzer>aflnet|stateafl|fandango)_\d+\.tar\.gz$")
+ARCHIVE_NAME = re.compile(r"^out-(?P<target>.+)-(?P<fuzzer>aflnet|stateafl|fandango|chatafl)_\d+\.tar\.gz$")
 MEASUREMENTS_DIRECTORY_NAME = ".remeasure"
 
 
