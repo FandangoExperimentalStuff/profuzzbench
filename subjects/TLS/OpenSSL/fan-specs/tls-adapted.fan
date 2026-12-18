@@ -2902,10 +2902,9 @@ where forall <m> in <rep_sha1_cv_12>: audit_ok("sha1cv", <m>)
 <rep_kex_12> ::= (<Server:sr_new_session_ticket_12>? <Server:sr_change_cipher_spec> <Server:sr_enc_finished_12> <state_12_connected> | <rep_closing_12>)
 # a server that accepts a ClientHello of version 0x0302 may negotiate TLS 1.1 (RFC 5246 E.1): a flight of plaintext handshake records of version 0x0302; the client then closes
 # every reply a first ClientHello can meet, an old (TLS 1.1) ServerHello flight included
-<rep_any_old> ::= (<rep_any_overflow> | <rep_flight_11> <ex_close_notify_11>)  # [PFB-TLS-C2] see README.md
-<rep_old_hello_12> ::= (<rep_any_hello_12> | <rep_flight_11> <ex_close_notify_11>)  # [PFB-TLS-C2] see README.md
+<rep_any_old> ::= (<rep_any_overflow> | <rep_flight_11> <ex_close_notify_12>)
+<rep_old_hello_12> ::= (<rep_any_hello_12> | <rep_flight_11> <ex_close_notify_12>)
 <rep_flight_11> ::= <Server:sr_server_hello_11> <Server:sr_hs_record_11>* <Server:sr_server_hello_done>
-<ex_close_notify_11> ::= <req_close_notify_12> (<rep_closure> | <Server:sr_connection_closed>)  # [PFB-TLS-C2] see README.md
 <sr_server_hello_11> ::= <rec_hdr_hs> <hs_server_hello_11>
 <hs_server_hello_11> ::= <ht_server_hello> <hs_len> <ver_tls11> <random32> <opaque8> <cipher_suite_11_any> <comp_method_any> <sh11_extensions>?
 # RFC 9846 E.5 (C182, C183): no RC4, NULL, export or single-DES suite is negotiated in any version: the TLS 1.1 ServerHello takes the filtered suite sets of the TLS 1.2 ServerHello
