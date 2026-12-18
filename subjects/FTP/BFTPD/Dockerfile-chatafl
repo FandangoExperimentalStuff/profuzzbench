@@ -9,7 +9,7 @@ ARG CHATAFL_COMMIT=c7cf07edbabfaa9f2e7923b054398b3ec6260e95
 
 USER root
 RUN apt-get -y update && \
-    apt-get -y install libcurl4-openssl-dev libjson-c-dev libpcre2-dev libpcre2-8-0
+    apt-get -y install libcap-dev libcurl4-openssl-dev libjson-c-dev libpcre2-dev libpcre2-8-0
 
 COPY --from=chatafl llm-endpoint.patch /tmp/llm-endpoint.patch
 RUN cd /home/ubuntu && \
