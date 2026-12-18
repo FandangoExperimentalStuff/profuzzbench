@@ -6,7 +6,7 @@ For more information about ChatAFL, please check the repository at <https://gith
 
 # Running ChatAFL with ProFuzzBench
 
-The text-based targets include a `Dockerfile-chatafl` that builds ChatAFL on top of the default Dockerfile for the target; ChatAFL fuzzes the same build as AFLNet. [llm-endpoint.patch](fuzzers/chatafl/llm-endpoint.patch) reads the LLM endpoint, model and API key from the environment:
+The text-based targets include a `Dockerfile-chatafl` that builds ChatAFL on top of the default Dockerfile for the target; ChatAFL fuzzes the same build as AFLNet. [llm-endpoint.patch](fuzzers/chatafl/llm-endpoint.patch) reads the LLM settings from the environment:
 ```bash
 cp chatafl.env.example chatafl.env   # set CHATAFL_LLM_API_KEY
 ```

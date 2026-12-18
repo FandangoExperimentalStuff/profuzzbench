@@ -1,95 +1,61 @@
 --- a/ChatAFL/chat-llm.c	2026-12-18 11:06:32
-+++ b/ChatAFL/chat-llm.c	2026-12-18 11:15:19
-@@ -43,25 +43,62 @@
-     return realsize;
- }
++++ d/ChatAFL/chat-llm.c	2026-12-18 11:44:20
+@@ -1,5 +1,6 @@
+ #define _GNU_SOURCE // asprintf
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <curl/curl.h>
+ #include <string.h>
+ #include <ctype.h>
+@@ -41,6 +42,18 @@
+     mem->memory[mem->size] = 0;
  
-+/* The endpoint, model and key come from the environment instead of being compiled in:
-+ *   CHATAFL_LLM_URL              chat-completions endpoint (default: OpenAI)
-+ *   CHATAFL_LLM_MODEL            model name (required)
-+ *   CHATAFL_LLM_API_KEY          API key, sent as "Authorization: Bearer <key>" (required)
-+ *   CHATAFL_LLM_MAX_TEMPERATURE  optional upper bound for the temperature, for APIs that reject
-+ *                                ChatAFL's temperature of 1.5 (e.g. 1.0)
-+ *   CHATAFL_LLM_TOKENS_FIELD     name of the output-limit field (default: max_tokens; newer OpenAI
-+ *                                models expect max_completion_tokens)
-+ *   CHATAFL_LLM_SEND_TEMPERATURE 0 to leave out the temperature, for models that accept only their
-+ *                                default temperature (default: 1, send it)
-+ *   CHATAFL_LLM_EXTRA_FIELDS     optional further JSON fields of the request, verbatim,
-+ *                                e.g. "reasoning_effort": "none"
-+ * Prompts, temperatures and all other parameters stay as in ChatAFL. */
-+static const char *chat_llm_env(const char *name, const char *fallback)
-+{
-+    const char *value = getenv(name);
-+    if (value != NULL && value[0] != '\0')
-+        return value;
-+    if (fallback != NULL)
-+        return fallback;
-+    fprintf(stderr, "[ChatAFL] environment variable %s is not set\n", name);
-+    exit(1);
+     return realsize;
 +}
 +
++// The LLM is configured by the environment variables CHATAFL_LLM_URL, CHATAFL_LLM_MODEL and CHATAFL_LLM_API_KEY
++static const char *llm_env(const char *name)
++{
++    const char *value = getenv(name);
++    if (value == NULL)
++    {
++        fprintf(stderr, "[ChatAFL] %s is not set\n", name);
++        exit(1);
++    }
++    return value;
+ }
+ 
  char *chat_with_llm(char *prompt, char *model, int tries, float temperature)
- {
-     CURL *curl;
-     CURLcode res = CURLE_OK;
+@@ -50,18 +63,20 @@
      char *answer = NULL;
--    char *url = NULL;
-+    const char *url = chat_llm_env("CHATAFL_LLM_URL", "https://api.openai.com/v1/chat/completions");
-+    const char *llm_model = chat_llm_env("CHATAFL_LLM_MODEL", NULL);
-+    const char *tokens_field = chat_llm_env("CHATAFL_LLM_TOKENS_FIELD", "max_tokens");
-+    const char *max_temperature = getenv("CHATAFL_LLM_MAX_TEMPERATURE");
-+    if (max_temperature != NULL && max_temperature[0] != '\0' && temperature > atof(max_temperature))
-+        temperature = atof(max_temperature);
+     char *url = NULL;
  
 -    url = "https://api.openai.com/v1/chat/completions";
 -    char *auth_header = "Authorization: Bearer " OPENAI_TOKEN;
-+    char temperature_field[64] = "";
-+    if (strcmp(chat_llm_env("CHATAFL_LLM_SEND_TEMPERATURE", "1"), "0") != 0)
-+        snprintf(temperature_field, sizeof(temperature_field), ", \"temperature\": %f", temperature);
-+
-+    const char *extra_fields_value = chat_llm_env("CHATAFL_LLM_EXTRA_FIELDS", "");
-+    char *extra_fields = NULL;
-+    asprintf(&extra_fields, "%s%s", extra_fields_value[0] != '\0' ? ", " : "", extra_fields_value);
-+
++    url = (char *)llm_env("CHATAFL_LLM_URL");
++    const char *llm_model = llm_env("CHATAFL_LLM_MODEL");
 +    char *auth_header = NULL;
-+    asprintf(&auth_header, "Authorization: Bearer %s", chat_llm_env("CHATAFL_LLM_API_KEY", NULL));
++    asprintf(&auth_header, "Authorization: Bearer %s", llm_env("CHATAFL_LLM_API_KEY"));
      char *content_header = "Content-Type: application/json";
      char *accept_header = "Accept: application/json";
      char *data = NULL;
      if (strcmp(model, "instruct") == 0)
      {
 -        asprintf(&data, "{\"model\": \"gpt-4-turbo\", \"messages\": [{\"role\": \"system\", \"content\": \"You are a helpful assistant.\"}, {\"role\": \"user\", \"content\": \"%s\"}], \"max_tokens\": %d, \"temperature\": %f}", prompt, MAX_OUTPUT_TOKENS, temperature);
-+        asprintf(&data, "{\"model\": \"%s\", \"messages\": [{\"role\": \"system\", \"content\": \"You are a helpful assistant.\"}, {\"role\": \"user\", \"content\": \"%s\"}], \"%s\": %d, %s%s}", llm_model, prompt, tokens_field, MAX_OUTPUT_TOKENS, temperature_field, extra_fields);
++        asprintf(&data, "{\"model\": \"%s\", \"reasoning_effort\": \"none\", \"messages\": [{\"role\": \"system\", \"content\": \"You are a helpful assistant.\"}, {\"role\": \"user\", \"content\": \"%s\"}], \"max_completion_tokens\": %d, \"temperature\": %f}", llm_model, prompt, MAX_OUTPUT_TOKENS, temperature);
      }
      else
      {
 -        asprintf(&data, "{\"model\": \"gpt-4-turbo\",\"messages\": %s, \"max_tokens\": %d, \"temperature\": %f}", prompt, MAX_OUTPUT_TOKENS, temperature);
-+        asprintf(&data, "{\"model\": \"%s\",\"messages\": %s, \"%s\": %d, %s%s}", llm_model, prompt, tokens_field, MAX_OUTPUT_TOKENS, temperature_field, extra_fields);
++        asprintf(&data, "{\"model\": \"%s\", \"reasoning_effort\": \"none\", \"messages\": %s, \"max_completion_tokens\": %d, \"temperature\": %f}", llm_model, prompt, MAX_OUTPUT_TOKENS, temperature);
      }
      curl_global_init(CURL_GLOBAL_DEFAULT);
      do
-@@ -101,9 +138,12 @@
-                     json_object *jobj4 = json_object_object_get(first_choice, "message");
-                     json_object *jobj5 = json_object_object_get(jobj4, "content");
-                     data = json_object_get_string(jobj5);
--                    if (data[0] == '\n')
--                        data++;
--                    answer = strdup(data);
-+                    if (data != NULL)
-+                    {
-+                        if (data[0] == '\n')
-+                            data++;
-+                        answer = strdup(data);
-+                    }
-                 }
-                 else
-                 {
-@@ -128,6 +168,8 @@
+@@ -128,6 +143,7 @@
      {
          free(data);
      }
 +    free(auth_header);
-+    free(extra_fields);
  
      curl_global_cleanup();
      return answer;

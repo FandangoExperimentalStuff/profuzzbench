@@ -41,15 +41,10 @@ fi
 MAX_ATTEMPTS=${MAX_ATTEMPTS:-3}
 STARTUP_GRACE=${STARTUP_GRACE:-600}   # seconds
 
-# ChatAFL reads its LLM endpoint, model and API key from an env file (see README-ChatAFL.md)
+# ChatAFL reads its LLM settings from chatafl.env
 EXTRA_DOCKER_ARGS=()
 if [ "$FUZZER" = "chatafl" ]; then
-  CHATAFL_ENV_FILE=${CHATAFL_ENV_FILE:-./chatafl.env}
-  if [ ! -f "$CHATAFL_ENV_FILE" ]; then
-    echo "ERROR: ChatAFL needs the env file $CHATAFL_ENV_FILE (see README-ChatAFL.md)" >&2
-    exit 1
-  fi
-  EXTRA_DOCKER_ARGS+=(--env-file "$CHATAFL_ENV_FILE")
+  EXTRA_DOCKER_ARGS+=(--env-file chatafl.env)
 fi
 
 for ((attempt=1; attempt<=MAX_ATTEMPTS; attempt++)); do

@@ -300,8 +300,8 @@ fi
 if [ ${#MISSING_IMAGES[@]} -gt 0 ]; then
   HOST_PROBLEMS+=("missing images: ${MISSING_IMAGES[*]}")
 fi
-if [[ " ${FUZZER_LIST[*]} " == *" chatafl "* ]] && [ ! -f "${CHATAFL_ENV_FILE:-./chatafl.env}" ]; then
-  HOST_PROBLEMS+=("ChatAFL needs the env file ${CHATAFL_ENV_FILE:-./chatafl.env} with its LLM settings (see README-ChatAFL.md)")
+if [[ " ${FUZZER_LIST[*]} " == *" chatafl "* ]] && [ ! -f chatafl.env ]; then
+  HOST_PROBLEMS+=("ChatAFL needs its LLM settings in chatafl.env (see README-ChatAFL.md)")
 fi
 
 if [ "$MODE" = plan ]; then
