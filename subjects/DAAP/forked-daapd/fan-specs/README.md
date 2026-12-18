@@ -9,9 +9,9 @@
 Changed lines in `daap-adapted.fan` carry the comment `# [ID] see README.md`.
 
 - **Correction**: the grammar was wrong (a throughput correction: it could not process a received payload within the run budget).
-- **Tolerance**: the server breaks the RFC; switched on via `TOLERATED`.
+- **Tolerance**: the server breaks the specification; switched on via `TOLERATED`.
 
-| ID | Kind | Server bug | Change | `TOLERATED` name | RFC | Quote | Reason |
+| ID | Kind | Server bug | Change | `TOLERATED` name | Specification | Quote | Reason |
 |---|---|---|---|---|---|---|---|
 | PFB-DAAP-C1 | Correction | - | The body of a 200 or 206 reply with Content-Length to a song request (`GET .../items/<id>.mp3`) is dropped by the party class; the grammar checks the reply head only. A multipart/byteranges 206 with Content-Length to a song request is therefore not accepted. | - | - | - | The songs of the setup are MP3 files of 2 to 8 MB, too slow to parse; the mining setup used smaller audio files. |
 | PFB-DAAP-T1 | Tolerance | [x] | A 206 with Content-Length on a connection that stays open may name the complete length as last-pos in Content-Range, with Content-Length one less than the range. | `content_range_last_is_length` | RFC 9110, 15.3.7.1 and 14.4 | "If a single part is being transferred, the server generating the 206 response MUST generate a Content-Range header field, describing what range of the selected representation is enclosed, and a content consisting of the range."; "A Content-Range field value is invalid if it contains a range-resp that has a last-pos value less than its first-pos value, or a complete-length value less than or equal to its last-pos value." | forked-daapd answers an open-ended range `bytes=N-` with last-pos equal to the complete length; Content-Length counts the bytes actually sent. |
