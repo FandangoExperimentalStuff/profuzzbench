@@ -8,7 +8,7 @@ export SKIPCOUNT=${SKIPCOUNT:-5}
 source "$CONF"
 
 TARGETS=${TARGETS:-$TARGETS_ALL}
-FUZZERS=${FUZZERS:-"aflnet stateafl fandango"}
+FUZZERS=${FUZZERS:-"aflnet stateafl fandango chatafl"}
 RUNS=${RUNS:-10}
 CORES=${CORES:-}
 RESERVED_CORES=${RESERVED_CORES:-0}
@@ -177,6 +177,7 @@ for run in $(seq 1 "$RUNS"); do
     rotation=$(( (TARGET_INDEX[$target] + run) % ${#FUZZER_LIST[@]} ))
     for ((k=0; k<${#FUZZER_LIST[@]}; k++)); do
       fuzzer=${FUZZER_LIST[$(( (k + rotation) % ${#FUZZER_LIST[@]} ))]}
+      [ -n "${IMAGE[$target,$fuzzer]}" ] || continue
       [ -f "$(result_path "$RESULTS" "$target" "$fuzzer" "$run")" ] || PENDING_RUNS+=("$target $fuzzer $run")
     done
   done
@@ -276,6 +277,7 @@ MISSING_IMAGES=()
 for target in $TARGETS; do
   for fuzzer in "${FUZZER_LIST[@]}"; do
     image=${IMAGE[$target,$fuzzer]}
+    [ -n "$image" ] || continue
     docker image inspect "$image" >/dev/null 2>&1 || MISSING_IMAGES+=("$image")
   done
 done
