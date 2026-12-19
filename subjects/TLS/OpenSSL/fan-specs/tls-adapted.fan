@@ -1242,9 +1242,9 @@ class T13:
             if pt is None:
                 encrypted = (self.version == 12 and self.rd12 is not None) or (self.version == 13 and self.rd.active)
                 pt = None if encrypted else bytes(frag)
-                if pt is None and self.version == 12 and self.reneg is not None and len(frag) in (10, 18) and tolerated("unprotected_alert_after_ccs"):  # [PFB-TLS-T11] see README.md
-                    pt = bytes(frag)[-2:]  # [PFB-TLS-T11] see README.md
-                    self.s_unprotected_alert = True  # [PFB-TLS-T11] see README.md
+                if pt is None and self.version == 12 and self.reneg is not None and len(frag) in (10, 18) and tolerated("unprotected_alert_after_ccs"):  # [PFB-TLS-T10] see README.md
+                    pt = bytes(frag)[-2:]  # [PFB-TLS-T10] see README.md
+                    self.s_unprotected_alert = True  # [PFB-TLS-T10] see README.md
             self.s_last_alert = (pt[0], pt[1]) if pt is not None and len(pt) >= 2 else None
             if getattr(self, "sha1cv_wait", False):
                 self.sha1cv_wait = False
@@ -1724,8 +1724,8 @@ def _audit_mixin(cls):
             la = getattr(self, "sha1cv_first", None)
             return la is not None and la[0] == 2 and la[1] == 47
         if name == "closing":
-            if getattr(self, "s_unprotected_alert", False) and self.s_last_alert is not None and self.s_last_alert[0] == 2:  # [PFB-TLS-T11] see README.md
-                return True  # [PFB-TLS-T11] see README.md
+            if getattr(self, "s_unprotected_alert", False) and self.s_last_alert is not None and self.s_last_alert[0] == 2:  # [PFB-TLS-T10] see README.md
+                return True  # [PFB-TLS-T10] see README.md
             ci = getattr(self, "ch1info", None)
             if getattr(self, "ccs13_first", None) == "pending" and ci is not None and ci.get("sid"):
                 return False
@@ -2199,7 +2199,7 @@ def _audit_mixin(cls):
                 self.problem("ske12", "curve not offered")
             if ci["sigalgs"] and scheme not in ci["sigalgs"]:
                 self.problem("ske12", "signature algorithm not offered (0x%04x of %s)" % (scheme, [hex(x) for x in ci["sigalgs"]]))
-            if (scheme >> 8 in (1, 2) or scheme & 0xff == 2) and not (scheme in (0x0201, 0x0203) and tolerated("ske_sha1_signature")):  # [PFB-TLS-T2] see README.md
+            if (scheme >> 8 in (1, 2) or scheme & 0xff == 2) and not (scheme == 0x0201 and tolerated("ske_sha1_signature")):  # [PFB-TLS-T2] see README.md
                 # RFC 9155 4: a ServerKeyExchange never uses MD5 or SHA-1, whatever the client offered
                 self.problem("ske12", "the signature uses MD5 or SHA-1 (0x%04x)" % scheme)
             gi = int.from_bytes(g, "big")
@@ -2252,7 +2252,7 @@ def _audit_mixin(cls):
                 return
             if ci["sigalgs"] and scheme not in ci["sigalgs"]:
                 self.problem("ske12", "signature algorithm not offered (0x%04x)" % scheme)
-            if (scheme >> 8 in (1, 2) or scheme & 0xff == 2) and not (scheme in (0x0201, 0x0203) and tolerated("ske_sha1_signature")):  # [PFB-TLS-T2] see README.md
+            if (scheme >> 8 in (1, 2) or scheme & 0xff == 2) and not (scheme == 0x0201 and tolerated("ske_sha1_signature")):  # [PFB-TLS-T2] see README.md
                 self.problem("ske12", "the signature uses MD5 or SHA-1 (0x%04x)" % scheme)
             if self.leaf is not None and not scheme_fits_key(scheme, self.leaf_kind, True):
                 self.problem("ske12", "signature algorithm does not fit the certificate key")
@@ -2321,13 +2321,13 @@ def session_is_ecdhe_12(a=None):
     return STATE.suite12 in ECDHE12_CODES and STATE.version == 12
 def sh12_has_extensions(a=None):
     return STATE.sh12_extended()
-def deprecated_kx_selected(a):  # [PFB-TLS-T5] see README.md
-    """Tolerated: the first TLS 1.2 ServerHello of the reply `a` selected a suite that is no ECDHE suite (the FFDHE or RSA suite of the request); read from the tree. Never raises."""  # [PFB-TLS-T5] see README.md
-    try:  # [PFB-TLS-T5] see README.md
-        cs = list(a.find_subtrees("<cipher_suite_12_other_plain>"))  # [PFB-TLS-T5] see README.md
-        return tolerated("deprecated_kx_selected") and bool(cs) and int.from_bytes(bytes(cs[0])[:2], "big") not in ECDHE12_CODES  # [PFB-TLS-T5] see README.md
-    except Exception:  # [PFB-TLS-T5] see README.md
-        return False  # [PFB-TLS-T5] see README.md
+def deprecated_kx_selected(a):  # [PFB-TLS-T4] see README.md
+    """Tolerated: the first TLS 1.2 ServerHello of the reply `a` selected a suite that is no ECDHE suite (the FFDHE or RSA suite of the request); read from the tree. Never raises."""  # [PFB-TLS-T4] see README.md
+    try:  # [PFB-TLS-T4] see README.md
+        cs = list(a.find_subtrees("<cipher_suite_12_other_plain>"))  # [PFB-TLS-T4] see README.md
+        return tolerated("deprecated_kx_selected") and bool(cs) and int.from_bytes(bytes(cs[0])[:2], "big") not in ECDHE12_CODES  # [PFB-TLS-T4] see README.md
+    except Exception:  # [PFB-TLS-T4] see README.md
+        return False  # [PFB-TLS-T4] see README.md
 def protect12_hs(inner):
     return STATE.protect12(22, bytes(inner))
 def protect12_ccs(inner):
@@ -2468,7 +2468,7 @@ class ClientNetworkParty(NetworkParty):
 # ---- START (RFC 9846 A.1/A.2, RFC 5246 7.3): the client sends the ClientHello; the reply class selects the next state.
 <state_start> ::= (<ex_client_hello> | <ex_client_hello_13offer> | <ex_client_hello_split> | <ex_client_hello_ticket> | <ex_client_hello_sv12> | <ex_client_hello_psk> | <ex_bad_client_hello>)   # valid ClientHellos weigh two times the invalid ones
 # a ClientHello that offers TLS 1.2 only (the ECC offer, with or without the SCSV): every reply (a TLS 1.2 flight whose random may carry a downgrade sentinel, RFC 9846 4.2.3, a TLS 1.3 reply, an alert)
-<ex_client_hello> ::= <req_client_hello_12> (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_cert_abort>        # RFC 5246 7.3 full handshake, RFC 8422 2  # [PFB-TLS-T12] see README.md
+<ex_client_hello> ::= <req_client_hello_12> (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_cert_abort>        # RFC 5246 7.3 full handshake, RFC 8422 2  # [PFB-TLS-T11] see README.md
                     | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr>                       # RFC 5246 7.4.4, 7.4.6: the server asks for a client certificate
                     | <rep_other_12>                             # key exchanges the layer beneath the grammar does not derive keys for
                     | <rep_hello_13>                                                     # RFC 9846 2, 4.1.3
@@ -2525,32 +2525,32 @@ class ClientNetworkParty(NetworkParty):
 # ---- ClientHellos that break one mandatory requirement each (each with a nonterminal of its own); the receiver must reject them
 # with an alert (RFC 9846 4.2, 4.2.2, 4.2.11, 9.2, 6.2) or, for the first, with a protocol_version alert.
 <ex_bad_client_hello> ::= (<req_bad_ch_legacy_version> <rep_any_old>          # RFC 9846 4.2.2: a TLS 1.3 server MUST abort with protocol_version; nothing earlier in the session shows that the server implements TLS 1.3 (final decision on C7): every reply is accepted
-                         | <req_bad_ch_compression> (<rep_alert_illegal_parameter> | <rep_alert_other_description>)                # RFC 9846 4.2.2: MUST abort with illegal_parameter  # [PFB-TLS-T6] see README.md
+                         | <req_bad_ch_compression> (<rep_alert_illegal_parameter> | <rep_alert_other_description>)                # RFC 9846 4.2.2: MUST abort with illegal_parameter  # [PFB-TLS-T5] see README.md
                          | <req_bad_ch_no_signature_algorithms> <rep_any_overflow>    # RFC 9846 4.2.3: a TLS 1.3 server MUST abort with missing_extension; nothing earlier in the session shows that the server implements TLS 1.3 (C167/C171 final decision): every reply is accepted
                          | <req_bad_ch_no_supported_groups> <rep_any_overflow>        # RFC 9846 9.2: MUST abort with missing_extension
                          | <req_bad_ch_duplicate_extension> <rep_any_hello_13>                  # RFC 9846 4.3: no reaction is mandatory
                          | <req_bad_ch_key_share_group> <rep_any_hello_13>                      # RFC 9846 4.3.8: no reaction is mandatory
-                         | <req_bad_ch_ffdhe_suites> (<rep_not_selected_12> | <rep_deprecated_kx_12>)                      # RFC 10015 3: servers MUST NOT select FFDHE suites  # [PFB-TLS-T5] see README.md
-                         | <req_bad_ch_rsa_suites> (<rep_not_selected_12> | <rep_deprecated_kx_12>)                        # RFC 10015 4: servers MUST NOT select RSA suites  # [PFB-TLS-T5] see README.md
+                         | <req_bad_ch_ffdhe_suites> (<rep_not_selected_12> | <rep_deprecated_kx_12>)                      # RFC 10015 3: servers MUST NOT select FFDHE suites  # [PFB-TLS-T4] see README.md
+                         | <req_bad_ch_rsa_suites> (<rep_not_selected_12> | <rep_deprecated_kx_12>)                        # RFC 10015 4: servers MUST NOT select RSA suites  # [PFB-TLS-T4] see README.md
                          | <req_bad_ch_sha1_signature_algorithms> <rep_any_hello_12>
                          | <req_bad_ch_psk_not_last> <rep_any_overflow>          # RFC 9846 4.3.11: servers MUST fail the handshake with illegal_parameter
-                         | <req_bad_ch_ec_point_formats> (<rep_alert_illegal_parameter_ecpf> | <rep_ecpf_accepted>)  # [PFB-TLS-T8] see README.md
+                         | <req_bad_ch_ec_point_formats> (<rep_alert_illegal_parameter_ecpf> | <rep_ecpf_accepted>)  # [PFB-TLS-T7] see README.md
                          | <req_bad_ch_mfl> <rep_any_hello_12>                                  # RFC 6066 4: a max_fragment_length value other than 1..4: the server MUST abort with illegal_parameter, but nothing earlier in the session shows that the server handles the extension (a normal ServerHello without the extension is a valid answer of a server that does not implement it): every reply is accepted
                          | <req_bad_ch_12_trailing> <rep_alert_decode_error_trailing>           # RFC 5246 7.4.1.2: the server MUST send a fatal decode_error
                          | <req_bad_ch_no_key_share> <rep_any_overflow>              # RFC 9846 9.2: supported_groups without key_share: MUST abort with missing_extension
-                         | <req_bad_ch_ssl3_version> (<rep_alert_protocol_version> | <rep_alert_other_description>)               # RFC 7568 3: a hello with version {03,00}: the receiver responds with protocol_version  # [PFB-TLS-T6] see README.md
+                         | <req_bad_ch_ssl3_version> (<rep_alert_protocol_version> | <rep_alert_other_description>)               # RFC 7568 3: a hello with version {03,00}: the receiver responds with protocol_version  # [PFB-TLS-T5] see README.md
                          | <req_bad_ch_ecdh_static> <rep_any_hello_12>                          # RFC 10015 2: clients SHOULD NOT offer and servers SHOULD NOT select the static ECDH suites: no reaction is mandatory
                          | <req_bad_ch_psk_null> <rep_error>                                    # RFC 9846 E.5 (F123): ciphers below 112 bits (the NULL PSK suites of RFC 4785, 5487, 8442) MUST NOT be offered or negotiated: a server that selects one breaks the rule (the suite is no ServerHello alternative)
                          | <req_bad_ch_rc4_suites> <rep_not_selected_12>                        # RFC 7465 2: servers MUST NOT select RC4 suites
                          | <req_bad_ch_12_any> <rep_any_hello_12>                               # TLS 1.2 ClientHellos that break one requirement, no reaction is mandatory
                          | <req_bad_ch_13_any> <rep_any_hello_13>                               # TLS 1.3 ClientHellos that break one requirement, no reaction is mandatory
                          | <req_bad_ch_zero_x25519> <rep_error>                                 # RFC 9846 7.4.2: an all-zero shared secret: abort
-                         | <req_bad_ch_psk_no_modes> (<rep_error> | <rep_psk_no_modes_accepted>)                                # RFC 9846 4.2.9: pre_shared_key without psk_key_exchange_modes: servers MUST abort  # [PFB-TLS-T7] see README.md
+                         | <req_bad_ch_psk_no_modes> (<rep_error> | <rep_psk_no_modes_accepted>)                                # RFC 9846 4.2.9: pre_shared_key without psk_key_exchange_modes: servers MUST abort  # [PFB-TLS-T6] see README.md
                          | <req_bad_record_overflow> <rep_any_overflow>
                          | <req_bad_empty_hs_record> (<req_client_hello> <rep_any_overflow> | <rep_error>)                       # RFC 9846 5.1: zero-length Handshake fragments MUST NOT be sent: a zero-length record, then a ClientHello
                          | <req_bad_record_overflow_17500> <rep_any_overflow>                 # RFC 9846 5.1 / RFC 5246 6.2.1: a TLSPlaintext fragment longer than 2^14 (and than 2^14 + 1024)
                          | <req_bad_record_overflow_18433> <rep_any_overflow>                 # RFC 5246 6.2.3: no record is longer than 2^14 + 2048 = 18432 bytes
-                         | <req_bad_ch_trailing_sv_13> (<rep_alert_decode_error_trailing> | <rep_alert_other_description>)      # RFC 9846 4.2.1 / 6.2: a supported_versions extension_data longer than its vector: decode_error  # [PFB-TLS-T6] see README.md
+                         | <req_bad_ch_trailing_sv_13> (<rep_alert_decode_error_trailing> | <rep_alert_other_description>)      # RFC 9846 4.2.1 / 6.2: a supported_versions extension_data longer than its vector: decode_error  # [PFB-TLS-T5] see README.md
                          | <req_bad_ch_ffdhe_share_13> <rep_any_hello_13>                     # RFC 9846 4.2.8.1 / 7.4.1: an FFDHE share whose value is 1 or not below p
                          | <req_bad_ch_static_dh> <rep_not_selected_12>                      # RFC 10015 2: servers MUST NOT select non-ephemeral FFDH suites (DH_DSS, DH_RSA)
                          | <req_bad_ch_alpn_unknown> <rep_any_hello_12>                          # RFC 7301 3.2: the no_application_protocol alert is mandatory only for a server that does ALPN selection; nothing earlier shows that: every reply is accepted
@@ -2559,7 +2559,7 @@ class ClientNetworkParty(NetworkParty):
                          | <req_bad_ch_init_reneg_nonempty> <rep_any_hello_12>             # RFC 5746 3.2, 3.6 (C279, C287): the initial ClientHello carries renegotiation_info with a non-empty renegotiated_connection: a server that does not implement RFC 5746 may ignore it: every reply is accepted
                          | <req_bad_ch_old_version_sigalgs> <rep_old_hello_12>              # RFC 5246 7.4.1.4.1 (C216): signature_algorithms only when TLS 1.2 is offered: no reaction is mandatory
                          | <req_bad_ch_gcm_old_version> <rep_error>                         # RFC 5288 3 (F125): GCM suites MUST NOT be offered without TLS 1.2: a server selects none
-                         | <req_bad_ch_below_ssl3> (<rep_error> | <rep_alert_below_ssl3>)                              # RFC 6176 3 (C355): a client_version below {03,00}: the server MUST NOT negotiate it: it aborts  # [PFB-TLS-T9] see README.md
+                         | <req_bad_ch_below_ssl3> (<rep_error> | <rep_alert_below_ssl3>)                              # RFC 6176 3 (C355): a client_version below {03,00}: the server MUST NOT negotiate it: it aborts  # [PFB-TLS-T8] see README.md
                          | <req_bad_ssl2_hello> <rep_any_hello_12>                          # RFC 6176 3 (C355, F92): an SSL 2.0 format CLIENT-HELLO: a server MAY accept it, but never answers with an SSL 2.0 SERVER-HELLO
                          | <req_bad_ch_oid_filters> <rep_any_hello_13>                      # RFC 9846 4.2 (C33): an extension Table 1 does not allow in ClientHello (oid_filters): only a receiver that recognizes it must abort
                          | <req_split_interleaved_hs> <rep_split_interleaved_hs>                     # RFC 9846 5.1 (C139): the fragments of one handshake message occupy consecutive records: a change_cipher_spec record between them
@@ -2699,29 +2699,29 @@ class ClientNetworkParty(NetworkParty):
 <rep_alert_no_application_protocol> ::= <Server:sr_alert_no_application_protocol> <Server:sr_connection_closed>?
 <sr_alert_no_application_protocol> ::= <rec_hdr_alert> <alert_level_fatal> <alert_desc_no_application_protocol>
 <rep_alert_missing_extension> ::= <Server:sr_alert_missing_extension> <Server:sr_connection_closed>?
-<rep_alert_other_description> ::= <Server:sr_alert> <Server:sr_connection_closed>?  # [PFB-TLS-T6] see README.md
-where forall <x> in <rep_alert_other_description>: tolerated("alert_description_differs") and bytes(<x>)[5:6] == b'\x02'  # [PFB-TLS-T6] see README.md
-<rep_psk_no_modes_accepted> ::= <Server:sr_server_hello_13> <Server:sr_change_cipher_spec>? <rep_13_server_flight>  # [PFB-TLS-T7] see README.md
-where forall <x> in <rep_psk_no_modes_accepted>: tolerated("psk_without_modes_accepted")  # [PFB-TLS-T7] see README.md
-<rep_ecpf_accepted> ::= (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr>)  # [PFB-TLS-T8] see README.md
-where forall <x> in <rep_ecpf_accepted>: tolerated("ecpf_without_uncompressed_accepted")  # [PFB-TLS-T8] see README.md
-<rep_alert_below_ssl3> ::= <Server:sr_alert_below_ssl3> <Server:sr_connection_closed>  # [PFB-TLS-T9] see README.md
-<sr_alert_below_ssl3> ::= <rec_hdr_alert_below_ssl3> <alert_level_any> <alert_desc_any>  # [PFB-TLS-T9] see README.md
-<rec_hdr_alert_below_ssl3> ::= <ct_alert> rb'[\x00-\x02]' <byte> <rec_len>  # [PFB-TLS-T9] see README.md
-where forall <m> in <sr_alert_below_ssl3>: tolerated("alert_record_version_below_ssl3")  # [PFB-TLS-T9] see README.md
+<rep_alert_other_description> ::= <Server:sr_alert> <Server:sr_connection_closed>?  # [PFB-TLS-T5] see README.md
+where forall <x> in <rep_alert_other_description>: tolerated("alert_description_differs") and bytes(<x>)[5:6] == b'\x02'  # [PFB-TLS-T5] see README.md
+<rep_psk_no_modes_accepted> ::= <Server:sr_server_hello_13> <Server:sr_change_cipher_spec>? <rep_13_server_flight>  # [PFB-TLS-T6] see README.md
+where forall <x> in <rep_psk_no_modes_accepted>: tolerated("psk_without_modes_accepted")  # [PFB-TLS-T6] see README.md
+<rep_ecpf_accepted> ::= (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr>)  # [PFB-TLS-T7] see README.md
+where forall <x> in <rep_ecpf_accepted>: tolerated("ecpf_without_uncompressed_accepted")  # [PFB-TLS-T7] see README.md
+<rep_alert_below_ssl3> ::= <Server:sr_alert_below_ssl3> <Server:sr_connection_closed>  # [PFB-TLS-T8] see README.md
+<sr_alert_below_ssl3> ::= <rec_hdr_alert_below_ssl3> <alert_level_any> <alert_desc_any>  # [PFB-TLS-T8] see README.md
+<rec_hdr_alert_below_ssl3> ::= <ct_alert> rb'[\x00-\x02]' <byte> <rec_len>  # [PFB-TLS-T8] see README.md
+where forall <m> in <sr_alert_below_ssl3>: tolerated("alert_record_version_below_ssl3")  # [PFB-TLS-T8] see README.md
 # a server that may do anything: every reply to a TLS 1.3 / TLS 1.2 ClientHello
 <rep_any_hello_13> ::= (<rep_hello_13> | <rep_hrr> <state_hrr> | <rep_hrr_cookie> <state_hrr_cookie> | <rep_hrr_cookie_only> <state_hrr_cookie_only> | <rep_error>)
-<rep_any_hello_12> ::= (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_cert_abort> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr> | <rep_other_12> | <rep_error>)  # [PFB-TLS-T12] see README.md
+<rep_any_hello_12> ::= (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_cert_abort> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr> | <rep_other_12> | <rep_error>)  # [PFB-TLS-T11] see README.md
 # an oversized plaintext record: no reaction is held against the server (C144/C191); every reply a handshake can meet is accepted
-<rep_any_overflow> ::= (<rep_hello_13> | <rep_hrr> <state_hrr> | <rep_hrr_cookie> <state_hrr_cookie> | <rep_hrr_cookie_only> <state_hrr_cookie_only> | <rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_cert_abort> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr> | <rep_other_12> | <rep_error>)  # [PFB-TLS-T12] see README.md
+<rep_any_overflow> ::= (<rep_hello_13> | <rep_hrr> <state_hrr> | <rep_hrr_cookie> <state_hrr_cookie> | <rep_hrr_cookie_only> <state_hrr_cookie_only> | <rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_cert_abort> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr> | <rep_other_12> | <rep_error>)  # [PFB-TLS-T11] see README.md
 # a server that must not select the offered suites may select the ECDHE suite, or refuse
 # RFC 6066 3 (F93): a server may answer an unrecognized host_name with a warning unrecognized_name alert and go on (NOT RECOMMENDED, not forbidden), with a fatal alert, or with a normal flight
-<rep_unknown_sni_12> ::= (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_cert_abort> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr> | <rep_other_12>  # [PFB-TLS-T12] see README.md
-                        | <Server:sr_alert> (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_cert_abort> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr> | <rep_other_12> | <Server:sr_connection_closed>)  # [PFB-TLS-T12] see README.md
+<rep_unknown_sni_12> ::= (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_cert_abort> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr> | <rep_other_12>  # [PFB-TLS-T11] see README.md
+                        | <Server:sr_alert> (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_cert_abort> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr> | <rep_other_12> | <Server:sr_connection_closed>)  # [PFB-TLS-T11] see README.md
                         | <Server:sr_connection_closed>)
-<rep_not_selected_12> ::= (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_cert_abort> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr> | <rep_error>)  # [PFB-TLS-T12] see README.md
-<rep_deprecated_kx_12> ::= (<rep_flight_12_other_cert> <state_12_other_kx> | <rep_flight_12_other_cert_cr> <state_12_other_kx_cr>)  # [PFB-TLS-T5] see README.md
-where forall <x> in <rep_deprecated_kx_12>: deprecated_kx_selected(<x>)  # [PFB-TLS-T5] see README.md
+<rep_not_selected_12> ::= (<rep_flight_12_ecdhe> <state_12_ecdhe> | <rep_flight_12_cert_abort> | <rep_flight_12_ecdhe_cr> <state_12_ecdhe_cr> | <rep_error>)  # [PFB-TLS-T11] see README.md
+<rep_deprecated_kx_12> ::= (<rep_flight_12_other_cert> <state_12_other_kx> | <rep_flight_12_other_cert_cr> <state_12_other_kx_cr>)  # [PFB-TLS-T4] see README.md
+where forall <x> in <rep_deprecated_kx_12>: deprecated_kx_selected(<x>)  # [PFB-TLS-T4] see README.md
 
 
 # ---- Server replies (classes) ---------------------------------------------------------------------------------------
@@ -2729,9 +2729,9 @@ where forall <x> in <rep_deprecated_kx_12>: deprecated_kx_selected(<x>)  # [PFB-
 <server_certificate_12> ::= (<Server:sr_certificate_12> | <Server:sr_certificate_12_split>) (<Server:sr_certificate_status> | <Server:sr_certificate_status_split>)?
 <rep_flight_12_ecdhe> ::= <Server:sr_server_hello_12_aead> <server_certificate_12> (<Server:sr_server_key_exchange_ecdhe> | <Server:sr_server_key_exchange_split>) <server_hello_done_12>      # the ServerKeyExchange may be split over records (RFC 5246 6.2.1)
 <rep_flight_12_ecdhe_cr> ::= <Server:sr_server_hello_12_aead> <server_certificate_12> (<Server:sr_server_key_exchange_ecdhe> | <Server:sr_server_key_exchange_split>) <certificate_request_12> <server_hello_done_12>
-<rep_flight_12_cert_abort> ::= <Server:sr_server_hello_12_aead> <server_certificate_12> <Server:sr_alert_fatal_12> <rep_closing_12>  # [PFB-TLS-T12] see README.md
-<sr_alert_fatal_12> ::= <rec_hdr_alert> <alert_level_fatal> <alert_desc_any>  # [PFB-TLS-T12] see README.md
-where forall <x> in <rep_flight_12_cert_abort>: tolerated("ecc_suite_then_abort")  # [PFB-TLS-T12] see README.md
+<rep_flight_12_cert_abort> ::= <Server:sr_server_hello_12_aead> <server_certificate_12> <Server:sr_alert_fatal_12> <rep_closing_12>  # [PFB-TLS-T11] see README.md
+<sr_alert_fatal_12> ::= <rec_hdr_alert> <alert_level_fatal> <alert_desc_any>  # [PFB-TLS-T11] see README.md
+where forall <x> in <rep_flight_12_cert_abort>: tolerated("ecc_suite_then_abort")  # [PFB-TLS-T11] see README.md
 # the flights of the key exchanges other than ECDHE: with a server certificate (DHE, static RSA, ...: the client continues with the ClientKeyExchange of that key exchange, after an empty Certificate if the server
 # asked for one, RFC 5246 7.4.6, 7.4.7), without one (anonymous, PSK, SRP: RFC 5246 7.4.2, C219; no keys are derived, alerts and the close follow)
 <rep_other_12> ::= (<rep_flight_12_other_cert> <state_12_other_kx> | <rep_flight_12_other_cert_cr> <state_12_other_kx_cr> | <rep_flight_12_other_nocert> <state_12_other> | <rep_flight_12_ecdh> <state_12_ecdhe> | <rep_flight_12_ecdh_cr> <state_12_ecdhe_cr>)
@@ -2902,10 +2902,9 @@ where forall <m> in <rep_sha1_cv_12>: audit_ok("sha1cv", <m>)
 <rep_kex_12> ::= (<Server:sr_new_session_ticket_12>? <Server:sr_change_cipher_spec> <Server:sr_enc_finished_12> <state_12_connected> | <rep_closing_12>)
 # a server that accepts a ClientHello of version 0x0302 may negotiate TLS 1.1 (RFC 5246 E.1): a flight of plaintext handshake records of version 0x0302; the client then closes
 # every reply a first ClientHello can meet, an old (TLS 1.1) ServerHello flight included
-<rep_any_old> ::= (<rep_any_overflow> | <rep_flight_11> <ex_close_notify_11>)  # [PFB-TLS-C2] see README.md
-<rep_old_hello_12> ::= (<rep_any_hello_12> | <rep_flight_11> <ex_close_notify_11>)  # [PFB-TLS-C2] see README.md
+<rep_any_old> ::= (<rep_any_overflow> | <rep_flight_11> <ex_close_notify_12>)
+<rep_old_hello_12> ::= (<rep_any_hello_12> | <rep_flight_11> <ex_close_notify_12>)
 <rep_flight_11> ::= <Server:sr_server_hello_11> <Server:sr_hs_record_11>* <Server:sr_server_hello_done>
-<ex_close_notify_11> ::= <req_close_notify_12> (<rep_closure> | <Server:sr_connection_closed>)  # [PFB-TLS-C2] see README.md
 <sr_server_hello_11> ::= <rec_hdr_hs> <hs_server_hello_11>
 <hs_server_hello_11> ::= <ht_server_hello> <hs_len> <ver_tls11> <random32> <opaque8> <cipher_suite_11_any> <comp_method_any> <sh11_extensions>?
 # RFC 9846 E.5 (C182, C183): no RC4, NULL, export or single-DES suite is negotiated in any version: the TLS 1.1 ServerHello takes the filtered suite sets of the TLS 1.2 ServerHello
@@ -2923,9 +2922,9 @@ where forall <m> in <rep_sha1_cv_12>: audit_ok("sha1cv", <m>)
 <ex_user_canceled_12> ::= <req_user_canceled_12> (<TimerEvent:app_timer_expired> <ex_close_notify_12> | <rep_closing_12>)
 <req_user_canceled_12> ::= <TimerControl:app_timer_start> <Client:alert_user_canceled>
 <alert_user_canceled> ::= <sent_rec_hdr_alert> <alert_level_warning> <alert_desc_user_canceled>
-<ex_close_notify_12> ::= <req_close_notify_12> (<rep_closure> | <rep_closure_unanswered>)                          # RFC 5246 7.2.1  # [PFB-TLS-T10] see README.md
-<rep_closure_unanswered> ::= <Server:sr_connection_closed>  # [PFB-TLS-T10] see README.md
-where forall <x> in <rep_closure_unanswered>: tolerated("close_notify_unanswered")  # [PFB-TLS-T10] see README.md
+<ex_close_notify_12> ::= <req_close_notify_12> (<rep_closure> | <rep_closure_unanswered>)                          # RFC 5246 7.2.1  # [PFB-TLS-T9] see README.md
+<rep_closure_unanswered> ::= <Server:sr_connection_closed>  # [PFB-TLS-T9] see README.md
+where forall <x> in <rep_closure_unanswered>: tolerated("close_notify_unanswered")  # [PFB-TLS-T9] see README.md
 <req_close_notify_12> ::= <Client:alert_close_notify>
 <ex_fatal_alert_12> ::= <req_fatal_alert_12> <rep_closing>                            # RFC 5246 7.2.2
 # RFC 6066 9 (C265, F101): the alerts certificate_unobtainable (111), unrecognized_name (112), bad_certificate_status_response (113) and bad_certificate_hash_value (114) are sent only to a peer that sent an extended hello:
@@ -2976,10 +2975,10 @@ where forall <x> in <ex_fatal_alert_ext_12>: sh12_has_extensions(<x>)      # RFC
 # the server's ChangeCipherSpec (protected under the old read state) and Finished close the handshake and the session returns to <state_12_connected>.
 # The ServerHello is the first protected handshake record of the reply; with renegotiation_info of the first handshake its renegotiated_connection must be client_verify_data || server_verify_data
 # (audit_ok("sh12") / "reneg13" of the layer beneath the grammar), without it the reply is accepted as it is. Any alert, silence (timer) and the close stay accepted.
-<rep_renegotiation_12> ::= (<rep_reneg_flight_12> <TimerControl:app_timer_cancel> <state_12_reneg_kx> | <rep_reneg_flight_cr_12> <TimerControl:app_timer_cancel> <state_12_reneg_kx_cr> | <Server:sr_enc_alert_12> <TimerEvent:app_timer_expired> <state_12_connected> | <TimerEvent:app_timer_expired> (<after_expiry_12> | <rep_reneg_flight_12> <state_12_reneg_kx> | <rep_reneg_flight_cr_12> <state_12_reneg_kx_cr>) | <rep_closing_12> | <rep_unprotected_alert_12> | <Server:sr_enc_app_data_12>+ (<TimerEvent:app_timer_expired> <state_12_connected> | <rep_closing_12>))      # application data of the server is no reply to the ClientHello but no violation (RFC 5246 6.2.1)  # [PFB-TLS-T11] see README.md
-<rep_unprotected_alert_12> ::= <Server:sr_alert_unprotected_12> <Server:sr_connection_closed>  # [PFB-TLS-T11] see README.md
-<sr_alert_unprotected_12> ::= <rec_hdr_alert> (<byte>{8} | <byte>{16}) <alert_level_fatal> <alert_desc_any>  # [PFB-TLS-T11] see README.md
-where forall <m> in <sr_alert_unprotected_12>: tolerated("unprotected_alert_after_ccs")  # [PFB-TLS-T11] see README.md
+<rep_renegotiation_12> ::= (<rep_reneg_flight_12> <TimerControl:app_timer_cancel> <state_12_reneg_kx> | <rep_reneg_flight_cr_12> <TimerControl:app_timer_cancel> <state_12_reneg_kx_cr> | <Server:sr_enc_alert_12> <TimerEvent:app_timer_expired> <state_12_connected> | <TimerEvent:app_timer_expired> (<after_expiry_12> | <rep_reneg_flight_12> <state_12_reneg_kx> | <rep_reneg_flight_cr_12> <state_12_reneg_kx_cr>) | <rep_closing_12> | <rep_unprotected_alert_12> | <Server:sr_enc_app_data_12>+ (<TimerEvent:app_timer_expired> <state_12_connected> | <rep_closing_12>))      # application data of the server is no reply to the ClientHello but no violation (RFC 5246 6.2.1)  # [PFB-TLS-T10] see README.md
+<rep_unprotected_alert_12> ::= <Server:sr_alert_unprotected_12> <Server:sr_connection_closed>  # [PFB-TLS-T10] see README.md
+<sr_alert_unprotected_12> ::= <rec_hdr_alert> (<byte>{8} | <byte>{16}) <alert_level_fatal> <alert_desc_any>  # [PFB-TLS-T10] see README.md
+where forall <m> in <sr_alert_unprotected_12>: tolerated("unprotected_alert_after_ccs")  # [PFB-TLS-T10] see README.md
 # RFC 5246 7.3, F75: resumption by session id inside the connection: the renegotiation ClientHello offers the session id and the cipher suite of the session; the server either
 # resumes (ServerHello with the same session id, then its ChangeCipherSpec and Finished, then the client's ChangeCipherSpec and Finished) or refuses by a new session id and a full handshake (<rep_renegotiation_12>)
 <ex_renegotiation_resume_12> ::= <req_renegotiation_resume_12> <rep_renegotiation_resume_12>
@@ -3010,7 +3009,7 @@ where forall <m> in <sr_alert_unprotected_12>: tolerated("unprotected_alert_afte
 <req_renegotiation_bad_12> ::= <TimerControl:app_timer_start> <Client:renegotiation_bad_ch_record_12>
 # a server that does not renegotiate at all may refuse with a warning no_renegotiation instead (RFC 5246 7.2.2) and stay connected
 <rep_renegotiation_bad_12> ::= <rep_renegotiation_12>
-<ex_close_notify_12c> ::= <req_close_notify_12c> (<rep_closure_12> | <rep_closure_unanswered>)                     # RFC 5246 7.2.1  # [PFB-TLS-T10] see README.md
+<ex_close_notify_12c> ::= <req_close_notify_12c> (<rep_closure_12> | <rep_closure_unanswered>)                     # RFC 5246 7.2.1  # [PFB-TLS-T9] see README.md
 <req_close_notify_12c> ::= <Client:enc_close_notify_record_12>
 <rep_closure_12> ::= <Server:sr_enc_alert_12>+ <Server:sr_connection_closed>       # RFC 5246 7.2.1 (C160): close_notify (or an error alert) precedes the close
 <ex_garbage_record_12> ::= <req_garbage_record_12> <rep_bad_record_mac_12>           # RFC 5246 6.2.3.3: bad_record_mac
@@ -3049,7 +3048,7 @@ where forall <m> in <sr_alert_unprotected_12>: tolerated("unprotected_alert_afte
 <ex_fatal_alert_hs_13> ::= <req_fatal_alert_hs_13> <rep_closing_late_13>
 <req_fatal_alert_hs_13> ::= <Client:fatal_alert_record_13>
 # RFC 9846 5 "An implementation which receives any other change_cipher_spec value or which receives a protected change_cipher_spec record MUST abort the handshake with an "unexpected_message" alert" (C137)
-<ex_bad_ccs_13> ::= <req_bad_ccs_13> (<rep_unexpected_message_hs_13> | <rep_bad_ccs_illegal_parameter_13>)  # [PFB-TLS-T6] see README.md
+<ex_bad_ccs_13> ::= <req_bad_ccs_13> (<rep_unexpected_message_hs_13> | <rep_bad_ccs_illegal_parameter_13>)  # [PFB-TLS-T5] see README.md
 <req_bad_ccs_13> ::= <Client:client_ccs_bad_record>
 <ex_protected_ccs_13> ::= <req_protected_ccs_13> <rep_unexpected_message_hs_13>
 <req_protected_ccs_13> ::= <Client:client_ccs_protected_record_13>
@@ -3057,7 +3056,7 @@ where forall <m> in <sr_alert_unprotected_12>: tolerated("unprotected_alert_afte
 <ex_early_key_update_13> ::= <req_early_key_update_13> <rep_unexpected_message_hs_13>
 <req_early_key_update_13> ::= <Client:client_ccs_record>? <Client:key_update_not_requested_record_13>
 <rep_unexpected_message_hs_13> ::= (<Server:sr_enc_alert_unexpected_message> | <Server:sr_alert_unexpected_message>) <Server:sr_connection_closed>?
-<rep_bad_ccs_illegal_parameter_13> ::= <Server:sr_enc_alert_illegal_parameter> <Server:sr_connection_closed>?  # [PFB-TLS-T6] see README.md
+<rep_bad_ccs_illegal_parameter_13> ::= <Server:sr_enc_alert_illegal_parameter> <Server:sr_connection_closed>?  # [PFB-TLS-T5] see README.md
 # RFC 9846 4.4.4 / 4.5.3 (C119): a Finished whose verify_data is wrong: "the receiver MUST terminate the handshake with a "decrypt_error" alert" (protected, or plaintext when the server could not protect it)
 # RFC 9846 5.1 (C140): "Implementations MUST verify that all messages immediately preceding a key change align with a record boundary; if not, then they MUST terminate the connection with an unexpected_message alert":
 # the client Finished is followed in the same record by the start of a further handshake message (an incomplete KeyUpdate header); only the fatal unexpected_message alert (plain or protected) is accepted, with an optional close
@@ -3133,10 +3132,10 @@ where forall <m> in <sr_alert_unprotected_12>: tolerated("unprotected_alert_afte
 # C132 / C146 disputes (final): RFC 9846 6.2 'SHOULD send an appropriate fatal alert and MUST close the connection': a bare close is as good as an alert
 <rep_alert_illegal_parameter_13> ::= <unsolicited_13>* (<sr_enc_alert_g> <Server:sr_connection_closed>? | <Server:sr_connection_closed>)
 <req_key_update_noreply_13> ::= <Client:key_update_not_requested_record_13>
-<ex_close_notify_13> ::= <req_close_notify_13> (<rep_closure_13> | <unsolicited_13>* <rep_closure_unanswered>)                        # RFC 9846 6.1  # [PFB-TLS-T10] see README.md
+<ex_close_notify_13> ::= <req_close_notify_13> (<rep_closure_13> | <unsolicited_13>* <rep_closure_unanswered>)                        # RFC 9846 6.1  # [PFB-TLS-T9] see README.md
 # RFC 9846 6.1: a user_canceled alert (warning) MUST be followed by close_notify: two records, the second one closes the connection
 # (GnuTLS closes the connection right after user_canceled: that reply is accepted too)
-<ex_user_canceled_13> ::= <TimerControl:app_timer_start> <Client:user_canceled_record_13> (<TimerEvent:app_timer_expired> <Client:enc_close_notify_record_13> (<rep_closure_13> | <unsolicited_13>* <rep_closure_unanswered>) | <rep_closing_late_13>)  # [PFB-TLS-T10] see README.md
+<ex_user_canceled_13> ::= <TimerControl:app_timer_start> <Client:user_canceled_record_13> (<TimerEvent:app_timer_expired> <Client:enc_close_notify_record_13> (<rep_closure_13> | <unsolicited_13>* <rep_closure_unanswered>) | <rep_closing_late_13>)  # [PFB-TLS-T9] see README.md
 <req_close_notify_13> ::= <Client:enc_close_notify_record_13>
 # RFC 9846 6.1 (C160): each party MUST send a close_notify before closing its write side unless it has already sent an error alert
 <rep_closure_13> ::= <unsolicited_13>* (<Server:sr_enc_alert_close_notify> | <Server:sr_enc_alert_fatal13> | <sr_enc_alert_uc_cn>) <Server:sr_connection_closed>      # RFC 9846 6.1 (C160): close_notify or a fatal error alert, user_canceled only with the close_notify after it (C159)
@@ -4649,10 +4648,10 @@ where forall <m> in <sr_alert_unprotected_12>: tolerated("unprotected_alert_afte
 <sr_enc_alert_unexpected_message> ::= <rec_hdr_enc> <enc_alert_um>
 <enc_alert_um> ::= <rbody_last> := protect(<inner_alert_um>)
 <inner_alert_um> ::= <alert_level_fatal> <alert_desc_unexpected_message> <inner_type_alert> <inner_pad> := unprotect(<enc_alert_um>)
-<sr_enc_alert_illegal_parameter> ::= <rec_hdr_enc> <enc_alert_ip>  # [PFB-TLS-T6] see README.md
-<enc_alert_ip> ::= <rbody_last> := protect(<inner_alert_ip>)  # [PFB-TLS-T6] see README.md
-<inner_alert_ip> ::= <alert_level_fatal> <alert_desc_illegal_parameter> <inner_type_alert> <inner_pad> := unprotect(<enc_alert_ip>)  # [PFB-TLS-T6] see README.md
-where forall <m> in <sr_enc_alert_illegal_parameter>: tolerated("alert_description_differs")  # [PFB-TLS-T6] see README.md
+<sr_enc_alert_illegal_parameter> ::= <rec_hdr_enc> <enc_alert_ip>  # [PFB-TLS-T5] see README.md
+<enc_alert_ip> ::= <rbody_last> := protect(<inner_alert_ip>)  # [PFB-TLS-T5] see README.md
+<inner_alert_ip> ::= <alert_level_fatal> <alert_desc_illegal_parameter> <inner_type_alert> <inner_pad> := unprotect(<enc_alert_ip>)  # [PFB-TLS-T5] see README.md
+where forall <m> in <sr_enc_alert_illegal_parameter>: tolerated("alert_description_differs")  # [PFB-TLS-T5] see README.md
 <sr_alert_unexpected_message> ::= <rec_hdr_alert> <alert_level_fatal> <alert_desc_unexpected_message>
 <sr_enc_alert_record_overflow> ::= <rec_hdr_enc> <enc_alert_ro>
 <enc_alert_ro> ::= <rbody_last> := protect(<inner_alert_ro>)

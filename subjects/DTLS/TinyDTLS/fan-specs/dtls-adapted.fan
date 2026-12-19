@@ -51,11 +51,11 @@ def sh_ext_count(flen):  # [PFB-DTLS-C2] see README.md
     sl = n([c for c in head.children if c.symbol == NonTerminal("<sh_sid_len>")][0])  # [PFB-DTLS-C2] see README.md
     return 1 if n(flen) > 38 + sl else 0  # [PFB-DTLS-C2] see README.md
 
-def sent_by_client(node):  # [PFB-DTLS-C5] see README.md
-    """True if the node lies inside a request of the client."""  # [PFB-DTLS-C5] see README.md
-    while node is not None and not str(node.symbol).startswith("<req_"):  # [PFB-DTLS-C5] see README.md
-        node = node.parent  # [PFB-DTLS-C5] see README.md
-    return node is not None  # [PFB-DTLS-C5] see README.md
+def sent_by_client(node):  # [PFB-DTLS-T5] see README.md
+    """True if the node lies inside a request of the client."""  # [PFB-DTLS-T5] see README.md
+    while node is not None and not str(node.symbol).startswith("<req_"):  # [PFB-DTLS-T5] see README.md
+        node = node.parent  # [PFB-DTLS-T5] see README.md
+    return node is not None  # [PFB-DTLS-T5] see README.md
 
 def minus3(x, y, k):
     return n(x) - n(y) - k
@@ -1210,7 +1210,7 @@ class Session:
                 self.cookie = body[3:3 + body[2]]
                 self.hvr_version = body[0:2]
                 # RFC 6347 4.2.1: the HelloVerifyRequest carries the record sequence number of the ClientHello it answers
-                self.chk["C14"] = sq in self.last_ch_seqs or tolerated("hvr_record_seq_own")  # [PFB-DTLS-T1] see README.md
+                self.chk["C14"] = sq in self.last_ch_seqs or tolerated("record_seq_own")  # [PFB-DTLS-T1] see README.md
                 self.transcript = b""
                 continue
             buf = self.frags.setdefault(mseq, {"mt": mt, "ln": ln, "data": bytearray(ln), "cov": bytearray(ln), "done": False, "sq0": sq})
@@ -1322,7 +1322,7 @@ class Session:
         c["C13"] = self.hvr_version is None or self.hvr_version == body[0:2] or tolerated("hvr_version_10")
         # the first ServerHello after the ClientHello carries the record sequence number of that ClientHello
         if self.sh_count == 0:
-            c["C15"] = sq in self.last_ch_seqs or tolerated("sh_record_seq_own")  # [PFB-DTLS-T2] see README.md
+            c["C15"] = sq in self.last_ch_seqs or tolerated("record_seq_own")  # [PFB-DTLS-T1] see README.md
         self.sh_count += 1
         c["C36"] = True  # [PFB-DTLS-C3] see README.md
         # RFC 5246 7.4.1.3: the selected compression method is one the ClientHello offered. Only checked after a ClientHello that conforms to 7.4.1.2 (its list holds null):
@@ -1331,12 +1331,12 @@ class Session:
         c["C65c"] = 0 not in self.offered_comp or (len(body) > 37 + sl_ and bytes([body[37 + sl_]]) in [bytes([b]) for b in self.offered_comp])
         c["C37"] = self.ems_offered or 0x0017 not in ex
         # RFC 5746 3.6/4.3: a server that was told by SCSV or the extension answers with an empty renegotiation_info
-        c["C50"] = not (self.scsv or 0xff01 in self.offered_types) or 0xff01 in ex or tolerated("sh_renegotiation_info_missing")  # [PFB-DTLS-T3] see README.md
+        c["C50"] = not (self.scsv or 0xff01 in self.offered_types) or 0xff01 in ex or tolerated("renegotiation_info_unsupported")  # [PFB-DTLS-T2] see README.md
         c["C172"] = all(t in self.offered_types or (t == 0xff01 and self.scsv) for t in types)
         c["C173"] = len(types) == len(set(types))
         kind = SUITES.get(self.suite, (None, "?"))[1]
         c["C70"] = not (0x0016 in ex and kind != "cbc")
-        c["C99"] = 0x0001 not in ex or (self.offered_mfl is not None and ex[0x0001][:1] == bytes([self.offered_mfl]))
+        c["C99"] = 0x0001 not in ex or (self.offered_mfl in (1, 2, 3, 4) and ex[0x0001][:1] == bytes([self.offered_mfl]))  # [PFB-DTLS-C3] see README.md
         c["C62"] = 0x000e not in ex or (len(ex[0x000e]) >= 5 and ex[0x000e][2:4] in self.offered_srtp)
         # RFC 5764 4.1.3: the server's srtp_mki matches the client's value or is empty (a nonzero different value makes the client abort)
         c["C64"] = 0x000e not in ex or (len(ex[0x000e]) >= 5 and (ex[0x000e][4] == 0 or bytes(ex[0x000e][5:5 + ex[0x000e][4]]) == self.offered_srtp_mki))
@@ -1967,7 +1967,7 @@ class ClientNetworkParty(NetworkParty):
 # RFC 6347 4.2.4 Figure 1: flight 1 -> (HelloVerifyRequest -> flight 3) -> flight 4 -> flight 5 -> flight 6
 # Messages the server sends on its own initiative: <ex_unsol_close> / <ex_unsol_hello_request> (each with the client's reply) between two exchanges of <st_established>,
 # <ex_unsol_msg> in <st_closed>. The handshake states accept no such message between two exchanges (see the TODO at the end of this file).
-<st_init> ::= <ex_ch_init> | <ex_ch_init_rv10> | <ex_ch_init_null_mac> | <ex_ch_init_null_mac_ecdhe> | <ex_ch_init_null_mac_ecdhe_psk> | <ex_ch_init_no_ext> | <ex_ch_init_violating> | <ex_ch_init_dtls10> | <ex_ch_init_mfl_bad> | <ex_ch_init_no_uncompressed> | <ex_ch_init_reneg_nonempty> | <ex_ch_init_declen> | <ex_ch_init_reclen> | <ex_ch_init_unknown_suite> | <ex_ch_init_sid_unknown> | <ex_ch_init_aria>  # [PFB-DTLS-C5] see README.md
+<st_init> ::= <ex_ch_init> | <ex_ch_init_rv10> | <ex_ch_init_null_mac> | <ex_ch_init_null_mac_ecdhe> | <ex_ch_init_null_mac_ecdhe_psk> | <ex_ch_init_no_ext> | <ex_ch_init_violating> | <ex_ch_init_dtls10> | <ex_ch_init_mfl_bad> | <ex_ch_init_no_uncompressed> | <ex_ch_init_reneg_nonempty> | <ex_ch_init_declen> | <ex_ch_init_reclen> | <ex_ch_init_unknown_suite> | <ex_ch_init_sid_unknown> | <ex_ch_init_aria>  # [PFB-DTLS-T5] see README.md
 <st_cookie> ::= <ex_ch_cookie> | <ex_ch_cookie_frag> | <ex_ch_cookie_bad> | <ex_ch_cookie_frag_bad> | <ex_alert_plain> | <ex_rec_bad> | <ex_rec_bad_type> | <ex_ccs_early> | <ex_ccs_bad> | <ex_unsol_hs_alert_cookie> | <ex_unsol_hs_hr_cookie> | <ex_unsol_hs_close> | <ex_unsol_hs_end>
 # after server flight 4: PSK key exchange (SH [SKE hint] SHD)
 <st_psk> ::= <ex_psk_finish> | <ex_psk_cke_ahead> | <ex_psk_finish_stale> | <ex_psk_wrong_id> | <ex_psk_bad_finished> | <ex_alert_plain> | <ex_misc_psk> | <ex_rec_bad_type> | <ex_ccs_early> | <ex_ccs_bad> | <ex_cert_unreq_psk> | <ex_unsol_hs_alert_psk> | <ex_unsol_hs_hr_psk> | <ex_psk_early_app> | <ex_unsol_hs_close> | <ex_unsol_hs_end> | <ex_psk_ch_resend> | <ex_cke_frag2> | <ex_cke_frag3>
@@ -1984,9 +1984,11 @@ class ClientNetworkParty(NetworkParty):
 
 # ---- exchanges: one per request, one alternative per reply class that selects the next state ----
 <ex_ch_init> ::= <Client:req_ch_init> <rsp_ch1>
-<ex_ch_init_rv10> ::= <TimerControl:tm_start> <Client:req_ch_init_rv10> (<rsp_ch1_t> | <TimerEvent:tm_expired> (<st_init_after> | <ex_ch_init_retx>))  # [PFB-DTLS-C5] see README.md
-<req_ch_init_rv10> ::= <ct_handshake> <ver_10> <epoch0> <rec_seq0_first> <rec_len> <ht_client_hello> <hs_hdr_c> <ch_body_init>  # [PFB-DTLS-C5] see README.md
-where forall <r> in <req_ch_init_rv10>: <r>.<rec_len> == be(12 + len(bytes(<r>.<ch_body_init>)), 2) and <r>.<hs_hdr_c>.<hs_len> == be(len(bytes(<r>.<ch_body_init>)), 3) and <r>.<hs_hdr_c>.<hs_flen> == be(len(bytes(<r>.<ch_body_init>)), 3)  # [PFB-DTLS-C5] see README.md
+<ex_ch_init_rv10> ::= <TimerControl:tm_start> <Client:req_ch_init_rv10> (<rsp_ch1_t> | <TimerEvent:tm_expired_rv10> (<st_init_after> | <ex_ch_init_retx>))  # [PFB-DTLS-T5] see README.md
+<tm_expired_rv10> ::= <tm_expired>  # [PFB-DTLS-T5] see README.md
+where forall <x> in <tm_expired_rv10>: tolerated("ch_record_version_10_discarded")  # [PFB-DTLS-T5] see README.md
+<req_ch_init_rv10> ::= <ct_handshake> <ver_10> <epoch0> <rec_seq0_first> <rec_len> <ht_client_hello> <hs_hdr_c> <ch_body_init>  # [PFB-DTLS-T5] see README.md
+where forall <r> in <req_ch_init_rv10>: <r>.<rec_len> == be(12 + len(bytes(<r>.<ch_body_init>)), 2) and <r>.<hs_hdr_c>.<hs_len> == be(len(bytes(<r>.<ch_body_init>)), 3) and <r>.<hs_hdr_c>.<hs_flen> == be(len(bytes(<r>.<ch_body_init>)), 3)  # [PFB-DTLS-T5] see README.md
 # every ClientHello that breaks exactly one mandatory requirement of the client (one request nonterminal each, listed below); the spec makes no reaction mandatory for them
 # is mandatory for them, so every reply is accepted; a server may also silently discard the malformed ClientHello (RFC 6347 4.1.2.7 for invalid records), accepted through the timer.
 # One exchange for all of them: the reply classes are the same. The two requests with a mandatory abort (RFC 6066 4 max_fragment_length, RFC 5746 3.6) have their own exchanges below.
@@ -2004,11 +2006,11 @@ where forall <r> in <req_ch_init_rs>: <r>.<rec_len> == be(12 + len(bytes(<r>.<ch
 <req_ch_init_reclen_rs> ::= <ct_handshake> <ch2_recver> <epoch0> <rec_seq0_c2> <rec_len> <ht_client_hello> <hs_hdr_c0> <ch_body_cookie>
 where forall <r> in <req_ch_init_reclen_rs>: <r>.<rec_len> == be(12 + len(bytes(<r>.<ch_body_cookie>)) + 16, 2) and <r>.<hs_hdr_c0>.<hs_len> == be(len(bytes(<r>.<ch_body_cookie>)), 3) and <r>.<hs_hdr_c0>.<hs_flen> == be(len(bytes(<r>.<ch_body_cookie>)), 3)
 <rsp_ch1_t2> ::= <Server:rsp_hvr_any> <TimerControl:tm_cancel2> <st_cookie> | <Server:rsp_hvr_v10c> <TimerControl:tm_cancel2> <st_cookie> | <flight_psk> <TimerControl:tm_cancel2> <st_psk> | <flight_ecdhe> <TimerControl:tm_cancel2> <st_ecdhe> | <flight_ecdhe_cu> <TimerControl:tm_cancel2> <st_ecdhe> | <flight_ecdhe_cr> <TimerControl:tm_cancel2> <st_ecdhe_cr> | <flight_ecdhe_cr_cu> <TimerControl:tm_cancel2> <st_ecdhe_cr_cu> | <flight_ecdhe_psk> <TimerControl:tm_cancel2> <st_ecdhe_psk> | <flight_psk_cid> <TimerControl:tm_cancel2> <st_psk_cid> | <flight_ecdhe_cid> <TimerControl:tm_cancel2> <st_ecdhe_cid> | <flight_ecdhe_cr_cid> <TimerControl:tm_cancel2> <st_ecdhe_cr_cid> | <flight_ecdhe_psk_cid> <TimerControl:tm_cancel2> <st_ecdhe_psk_cid> | <Server:rsp_alert_end> <TimerControl:tm_cancel2> <st_closed>
-# RFC 6066 4: a max_fragment_length value outside 1..4: the server MUST abort with illegal_parameter (after the cookie exchange, a server that checks the cookie first answers with a HelloVerifyRequest)
-# RFC 8422 5.1.2: ec_point_formats without uncompressed (0) together with supported groups: the server MUST abort with illegal_parameter (a server that checks the cookie first sends a HelloVerifyRequest)
+# RFC 6066 4: a max_fragment_length value outside 1..4: a server that implements the extension MUST abort with illegal_parameter (a server that checks the cookie first answers with a HelloVerifyRequest)  # [PFB-DTLS-C3] see README.md
+# RFC 8422 5.1.2: ec_point_formats without uncompressed (0) together with supported groups: a server that implements ECC suites MUST abort with illegal_parameter (a server that checks the cookie first sends a HelloVerifyRequest)  # [PFB-DTLS-C3] see README.md
 <ex_ch_init_no_uncompressed> ::= <Client:req_ch_init_no_uncompressed> (<Server:rsp_hvr_any> <st_cookie_nouncomp> | <Server:rsp_alert_illegal_parameter> <st_closed>)
 <ex_ch_init_mfl_bad> ::= <Client:req_ch_init_mfl_bad> (<Server:rsp_hvr_any> <st_cookie_mfl> | <Server:rsp_alert_illegal_parameter> <st_closed>)
-# the ClientHello that answers the HelloVerifyRequest repeats the violating hello (RFC 6347 4.2.1): the mandatory abort is the only accepted reaction (own state and request per violation)
+# the ClientHello that answers the HelloVerifyRequest repeats the violating hello (RFC 6347 4.2.1): own state and request per violation  # [PFB-DTLS-C3] see README.md
 <st_cookie_nouncomp> ::= <ex_cookie_nouncomp_1> | <ex_cookie_nouncomp_2> | <ex_unsol_hs_alert_cookie_nouncomp> | <ex_unsol_hs_hr_cookie_nouncomp> | <ex_unsol_hs_close> | <ex_unsol_hs_end>
 <st_cookie_mfl> ::= <ex_cookie_mfl_1> | <ex_cookie_mfl_2> | <ex_unsol_hs_alert_cookie_mfl> | <ex_unsol_hs_hr_cookie_mfl> | <ex_unsol_hs_close> | <ex_unsol_hs_end>
 <st_cookie_reneg> ::= <ex_cookie_reneg_1> | <ex_cookie_reneg_2> | <ex_unsol_hs_alert_cookie_reneg> | <ex_unsol_hs_hr_cookie_reneg> | <ex_unsol_hs_close> | <ex_unsol_hs_end>
@@ -2065,7 +2067,7 @@ where forall <r> in <req_ch_init_sid_unknown>: <r>.<rec_len> == be(12 + len(byte
 <rsp_ch1_cont> ::= <Server:rsp_hvr_any> <st_cookie> | <flight_psk> <st_psk> | <flight_ecdhe> <st_ecdhe> | <flight_ecdhe_cu> <st_ecdhe> | <flight_ecdhe_cr> <st_ecdhe_cr> | <flight_ecdhe_cr_cu> <st_ecdhe_cr_cu> | <flight_ecdhe_psk> <st_ecdhe_psk> | <flight_psk_cid> <st_psk_cid> | <flight_ecdhe_cid> <st_ecdhe_cid> | <flight_ecdhe_cr_cid> <st_ecdhe_cr_cid> | <flight_ecdhe_psk_cid> <st_ecdhe_psk_cid>
 <ex_ch_cookie> ::= <Client:req_ch_cookie> <rsp_ch2>
 # the same second ClientHello as two overlapping fragments in two datagrams (RFC 6347 4.2.3)
-<ex_ch_cookie_frag> ::= <Client:req_ch_cookie_f1> <Client:req_ch_cookie_f2_any> <rsp_ch2>
+<ex_ch_cookie_frag> ::= <Client:req_ch_cookie_f1> (<Client:req_ch_cookie_f2_any> <rsp_ch2> | <Server:rsp_hvr_frag1> <st_cookie> | <Server:rsp_alert_frag1> <st_closed>)  # [PFB-DTLS-T3] see README.md
 <req_ch_cookie_f2_any> ::= <req_ch_cookie_f2> | <req_ch_cookie_f2_ov>
 # ... with the second fragment overlapping the first (RFC 6347 4.2.3: implementations MUST handle overlapping fragment ranges)
 # a second ClientHello with a cookie that is not the HelloVerifyRequest's (RFC 6347 4.2.1: the server SHOULD treat it like a ClientHello without cookie), or that changes
@@ -2173,7 +2175,7 @@ where forall <r> in <req_ch_cookie_rs>: <r>.<rec_len> == be(12 + len(bytes(<r>.<
 <ver_12> ::= b'\xfe\xfd'
 <ver_10> ::= b'\xfe\xff'
 <rec_version> ::= <ver_12> | <ver_10>
-where forall <v> in <rec_version>: bytes(<v>) == b'\xfe\xfd' or not sent_by_client(<v>)  # [PFB-DTLS-C5] see README.md
+where forall <v> in <rec_version>: bytes(<v>) == b'\xfe\xfd' or not sent_by_client(<v>) or not tolerated("ch_record_version_10_discarded")  # [PFB-DTLS-T5] see README.md
 <epoch0> ::= b'\x00\x00'
 <epoch_enc> ::= b'\x00' r'[\x01-\xff]'
 <seq48> ::= <byte>{6}
@@ -2617,6 +2619,10 @@ where forall <m> in <rsp_hvr_v10c>: chk('C14', <m>)
 <rsp_hvr_v10_r12> ::= <ct_handshake> <ver_12> <epoch0> <seq48> <rec_len> <ht_hello_verify_request> <hs_hdr_r> <ver_10> <hvr_tail>
 <rsp_hvr_v10_r10> ::= <ct_handshake> <ver_10> <epoch0> <seq48> <rec_len> <ht_hello_verify_request> <hs_hdr_r> <ver_10> <hvr_tail>
 where forall <x> in <rsp_hvr_v10>: tolerated("hvr_version_10")
+<rsp_hvr_frag1> ::= <rsp_hvr_any>  # [PFB-DTLS-T3] see README.md
+where forall <x> in <rsp_hvr_frag1>: tolerated("fragment_answered_as_message")  # [PFB-DTLS-T3] see README.md
+<rsp_alert_frag1> ::= <rsp_alert_handshake_failure>  # [PFB-DTLS-T3] see README.md
+where forall <x> in <rsp_alert_frag1>: tolerated("fragment_answered_as_message")  # [PFB-DTLS-T3] see README.md
 where forall <x> in <rsp_hvr_v10_r10>: not client_is_dtls10(<x>)
 where forall <m> in <rsp_hvr_v10>: len_ok(<m>)
 where forall <m> in <rsp_hvr_v10>: chk('C14', <m>)
@@ -3203,8 +3209,8 @@ where forall <r> in <req_cke_ecdhe_psk>: <r>.<rec_len> == be(12 + len(bytes(<r>.
 <req_ccs> ::= <ct_ccs> <ver_12> <epoch0> <rec_seq0> b'\x00\x01' b'\x01'
 # RFC 6347 4.2.3 (F15): the ClientKeyExchange of the selected key exchange sent as two (<req_cke_f1>, <req_cke_f2>) or three (<req_cke_g1>, <req_cke_g2>, <req_cke_g3>) contiguous fragments of one message (same length and message_seq, fragment_offset / fragment_length of each range);
 # the Finished covers the message as if it were unfragmented (RFC 6347 4.2.6: S._client_hs reassembles it). The body is built once by S.cke_fbody (PSK identity and/or ECDH point of the curve the server chose)
-<ex_cke_frag2> ::= <Client:req_cke_f1> <Client:req_cke_f2> <Client:req_ccs> <Client:req_fin> <flight6_or_alert>
-<ex_cke_frag3> ::= <Client:req_cke_g1> <Client:req_cke_g2> <Client:req_cke_g3> <Client:req_ccs> <Client:req_fin> <flight6_or_alert>
+<ex_cke_frag2> ::= <Client:req_cke_f1> (<Client:req_cke_f2> <Client:req_ccs> <Client:req_fin> <flight6_or_alert> | <Server:rsp_alert_frag1> <st_closed>)  # [PFB-DTLS-T3] see README.md
+<ex_cke_frag3> ::= <Client:req_cke_g1> (<Client:req_cke_g2> <Client:req_cke_g3> <Client:req_ccs> <Client:req_fin> <flight6_or_alert> | <Server:rsp_alert_frag1> <st_closed>)  # [PFB-DTLS-T3] see README.md
 <req_cke_f1> ::= <ct_handshake> <ver_12> <epoch0> <rec_seq0> <rec_len> <ht_client_key_exchange> <ck_total_len> <hs_mseq_c> <hs_foff0> <ck_flen_f1> <ck_part_f1>
 where forall <r> in <req_cke_f1>: <r>.<rec_len> == be(12 + len(bytes(<r>.<ck_part_f1>)), 2)
 <ck_flen_f1> ::= <byte>{3} := be(len(S.cke_fpart(1, 2)), 3)
@@ -3825,19 +3831,24 @@ where forall <r> in <req_rec_cid_none>: <r>.<rec_len_cid> == be(len(bytes(<r>.<c
 <ex_unsol_hs_alert_ecdhe_cr_cu> ::= <Server:rsp_alert_open_warning> <st_ecdhe_cr_cu>
 <ex_unsol_hs_hr_ecdhe_cr_cu> ::= <Server:rsp_hello_request_plain> <st_ecdhe_cr_cu>
 <rsp_hello_request_plain> ::= <hs_rec_hdr_r> b'\x00' <hs_hdr_r>
-<ex_cookie_nouncomp_1> ::= <Client:req_ch_cookie_nouncomp> <Server:rsp_alert_illegal_parameter> <st_closed>
-<ex_cookie_nouncomp_2> ::= <Client:req_ch_cookie_f1> <Client:req_ch_cookie_f2_any> <Server:rsp_alert_illegal_parameter> <st_closed>
+<ex_cookie_nouncomp_1> ::= <Client:req_ch_cookie_nouncomp> (<Server:rsp_alert_illegal_parameter> | <Server:rsp_alert_handshake_failure>) <st_closed>  # [PFB-DTLS-C3] see README.md
+<ex_cookie_nouncomp_2> ::= <Client:req_ch_cookie_f1> (<Client:req_ch_cookie_f2_any> (<Server:rsp_alert_illegal_parameter> | <Server:rsp_alert_handshake_failure>) <st_closed> | <Server:rsp_hvr_frag1> <st_cookie_nouncomp> | <Server:rsp_alert_frag1> <st_closed>)  # [PFB-DTLS-T3] see README.md  # [PFB-DTLS-C3] see README.md
 <ex_unsol_hs_alert_cookie_nouncomp> ::= <Server:rsp_alert_open_warning> <st_cookie_nouncomp>
 <ex_unsol_hs_hr_cookie_nouncomp> ::= <Server:rsp_hello_request_plain> <st_cookie_nouncomp>
-<ex_cookie_mfl_1> ::= <Client:req_ch_cookie_mfl> <Server:rsp_alert_illegal_parameter> <st_closed>
-<ex_cookie_mfl_2> ::= <Client:req_ch_cookie_f1> <Client:req_ch_cookie_f2_any> <Server:rsp_alert_illegal_parameter> <st_closed>
+<ex_cookie_mfl_1> ::= <Client:req_ch_cookie_mfl> <rsp_ch2>  # [PFB-DTLS-C3] see README.md
+<ex_cookie_mfl_2> ::= <Client:req_ch_cookie_f1> (<Client:req_ch_cookie_f2_any> <rsp_ch2> | <Server:rsp_hvr_frag1> <st_cookie_mfl> | <Server:rsp_alert_frag1> <st_closed>)  # [PFB-DTLS-T3] see README.md  # [PFB-DTLS-C3] see README.md
 <ex_unsol_hs_alert_cookie_mfl> ::= <Server:rsp_alert_open_warning> <st_cookie_mfl>
 <ex_unsol_hs_hr_cookie_mfl> ::= <Server:rsp_hello_request_plain> <st_cookie_mfl>
-<ex_cookie_reneg_1> ::= <Client:req_ch_cookie_reneg> <Server:rsp_alert_handshake_failure> <st_closed>
-<ex_cookie_reneg_2> ::= <Client:req_ch_cookie_f1> <Client:req_ch_cookie_f2_any> <Server:rsp_alert_handshake_failure> <st_closed>
+<ex_cookie_reneg_1> ::= <Client:req_ch_cookie_reneg> (<Server:rsp_alert_handshake_failure> <st_closed> | <flight_psk_reneg_ignored> <st_psk>)  # [PFB-DTLS-T2] see README.md
+<flight_psk_reneg_ignored> ::= <rsp_sh_psk_reneg_ignored> <rsp_ske_hint>? <Server:rsp_shd>  # [PFB-DTLS-T2] see README.md
+<rsp_sh_psk_reneg_ignored> ::= <rsp_sh_psk>  # [PFB-DTLS-T2] see README.md
+where forall <x> in <rsp_sh_psk_reneg_ignored>: tolerated("renegotiation_info_unsupported")  # [PFB-DTLS-T2] see README.md
+<ex_cookie_reneg_2> ::= <Client:req_ch_cookie_f1> (<Client:req_ch_cookie_f2_any> (<Server:rsp_alert_handshake_failure> <st_closed> | <flight_psk_reneg_ignored> <st_psk>) | <Server:rsp_hvr_frag1> <st_cookie_reneg> | <Server:rsp_alert_frag1> <st_closed>)  # [PFB-DTLS-T3] see README.md  # [PFB-DTLS-T2] see README.md
 <ex_unsol_hs_alert_cookie_reneg> ::= <Server:rsp_alert_open_warning> <st_cookie_reneg>
 <ex_unsol_hs_hr_cookie_reneg> ::= <Server:rsp_hello_request_plain> <st_cookie_reneg>
-<ex_cookie_declen_1> ::= <TimerControl:tm_start> <Client:req_ch_cookie_declen> (<Server:rsp_alert_decode_error> <TimerControl:tm_cancel> <st_closed> | <TimerEvent:tm_expired> <st_closed>)
+<ex_cookie_declen_1> ::= <TimerControl:tm_start> <Client:req_ch_cookie_declen> (<Server:rsp_alert_decode_error> <TimerControl:tm_cancel> <st_closed> | <Server:rsp_alert_declen_hf> <TimerControl:tm_cancel> <st_closed> | <TimerEvent:tm_expired> <st_closed>)  # [PFB-DTLS-T4] see README.md
+<rsp_alert_declen_hf> ::= <rsp_alert_handshake_failure>  # [PFB-DTLS-T4] see README.md
+where forall <x> in <rsp_alert_declen_hf>: tolerated("ch_length_handshake_failure")  # [PFB-DTLS-T4] see README.md
 <ex_unsol_hs_alert_cookie_declen> ::= <Server:rsp_alert_open_warning> <st_cookie_declen>
 <ex_unsol_hs_hr_cookie_declen> ::= <Server:rsp_hello_request_plain> <st_cookie_declen>
 <ex_unsol_hs_alert_psk_cid> ::= <Server:rsp_alert_open_warning> <st_psk_cid>
@@ -3870,7 +3881,7 @@ where forall <m> in <rsp_enc_hello_request>: enc_hs_is(<m>, 0)
 
 # ---- fragments that break RFC 6347 4.2.3 (C18): the fragments of a handshake message jointly contain the entire message, none reaches beyond it ----
 # second ClientHello in two fragments: the second starts 8 bytes after the end of the first (a gap), or reaches 8 bytes beyond the end of the message; the spec makes no reaction mandatory (every reply, silence through the timer)
-<ex_ch_cookie_frag_bad> ::= <TimerControl:tm_start> <Client:req_ch_cookie_f1_bad> <Client:req_ch_cookie_f2_bad> <rsp_ch2_any>
+<ex_ch_cookie_frag_bad> ::= <TimerControl:tm_start> <Client:req_ch_cookie_f1_bad> (<Client:req_ch_cookie_f2_bad> <rsp_ch2_any> | <Server:rsp_hvr_frag1> <TimerControl:tm_cancel> <st_cookie> | <Server:rsp_alert_frag1> <TimerControl:tm_cancel> <st_closed>)  # [PFB-DTLS-T3] see README.md
 <req_ch_cookie_f1_bad> ::= <req_ch_cookie_f1>
 <req_ch_cookie_f2_bad> ::= <req_ch_cookie_f2_gap> | <req_ch_cookie_f2_over>
 <req_ch_cookie_f2_gap> ::= <ct_handshake> <ch2_recver> <epoch0> <rec_seq0_c2> <rec_len> <ht_client_hello> <ch2_total_len> <ch2_mseq_f> <ch2_foff_2gap> <ch2_flen_2gap> <ch2_part_2gap>

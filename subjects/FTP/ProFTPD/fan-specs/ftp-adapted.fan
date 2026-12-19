@@ -248,11 +248,11 @@ def rest_reply_ok(node, name):
         return True
     return reply_code_of(node) == "555" and name == "appe"
 
-def mkd_reply(node):  # [PFB-FTP-T8] see README.md
-    """The node lies in the reply to MKD or XMKD."""  # [PFB-FTP-T8] see README.md
-    while node is not None and not str(node.symbol).startswith("<rep_"):  # [PFB-FTP-T8] see README.md
-        node = node.parent  # [PFB-FTP-T8] see README.md
-    return node is not None and str(node.symbol) in ("<rep_mkd_x>", "<rep_xmkd_x>")  # [PFB-FTP-T8] see README.md
+def mkd_reply(node):  # [PFB-FTP-T5] see README.md
+    """The node lies in the reply to MKD or XMKD."""  # [PFB-FTP-T5] see README.md
+    while node is not None and not str(node.symbol).startswith("<rep_"):  # [PFB-FTP-T5] see README.md
+        node = node.parent  # [PFB-FTP-T5] see README.md
+    return node is not None and str(node.symbol) in ("<rep_mkd_x>", "<rep_xmkd_x>")  # [PFB-FTP-T5] see README.md
 
 def accepted_before(node, symbol):
     """The session accepted this format earlier (the exchange <ex_X_a> answered 200): RFC 959 3.1.2 / 3.4, RFC 1123 4.1.2.13: it is accepted again."""
@@ -4947,9 +4947,9 @@ where forall <e> in <epsv_paren>: delimiters_equal(str(<e>))  # RFC 2428 3: the 
 <np257_mu> ::= r'(?! ?")(?:[^0-9\r\xff]|[0-9][^0-9\r\xff]|[0-9]{2}[^0-9\r\xff]|\r\x00|\xff\xff)'  # RFC 959 5.4
 <quoted_mid> ::= <quoted_body> | ' ' <quoted_body>  # RFC 959 5.4
 <np257_mid> ::= <np257_mu> <text_unit>* <crlf> | r'[0-9]{1,2}' <crlf> | <crlf>  # RFC 959 5.4
-<r257> ::= '257 ' <quoted_body> | '257-' <quoted_body> <reply_mid>* '257' <reply_tail> | '257-' <np257_line> <np257_mid>* <quoted_mid> <reply_mid>* '257' <reply_tail> | '257-' <np257_line> <np257_mid>* '257 ' <quoted_body> | <r257_unquoted>  # [PFB-FTP-T8] see README.md
-<r257_unquoted> ::= '257 ' <np257_line> | '257-' <np257_line> <np257_mid>* '257 ' <np257_line>  # [PFB-FTP-T8] see README.md
-where forall <x> in <r257_unquoted>: tolerated("reply_257_no_path") and mkd_reply(<x>)  # [PFB-FTP-T8] see README.md
+<r257> ::= '257 ' <quoted_body> | '257-' <quoted_body> <reply_mid>* '257' <reply_tail> | '257-' <np257_line> <np257_mid>* <quoted_mid> <reply_mid>* '257' <reply_tail> | '257-' <np257_line> <np257_mid>* '257 ' <quoted_body> | <r257_unquoted>  # [PFB-FTP-T5] see README.md
+<r257_unquoted> ::= '257 ' <np257_line> | '257-' <np257_line> <np257_mid>* '257 ' <np257_line>  # [PFB-FTP-T5] see README.md
+where forall <x> in <r257_unquoted>: tolerated("reply_257_no_path") and mkd_reply(<x>)  # [PFB-FTP-T5] see README.md
 # RFC 2428 2: 522 text (prot1,...,protn): free text without parentheses, then the parenthesised comma separated list ends the text
 <prot_list> ::= '(' r'[0-9]+(,[0-9]+)*' ')'  # RFC 2228 3, 5; RFC 4217
 <r522_body> ::= <tu_noparen>* <prot_list> <crlf>  # RFC 959 4.2 FTP Replies; RFC 854 NVT
