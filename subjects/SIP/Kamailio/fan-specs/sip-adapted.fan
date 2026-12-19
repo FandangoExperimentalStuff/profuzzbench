@@ -1165,10 +1165,10 @@ def _register_effects(request, bindings, removed, durable_only=False):
 
 
 def final_repeated(node):  # [PFB-SIP-T1] see README.md
-    """The response is final and repeats the Call-ID and CSeq of an earlier final response of the session."""  # [PFB-SIP-T1] see README.md
+    """The response is final and repeats the Call-ID, CSeq and Via branch of an earlier final response of the session."""  # [PFB-SIP-T1] see README.md
     text = str(node)  # [PFB-SIP-T1] see README.md
     return status_code(text) >= 200 and any(_is_response(n) and status_code(t) >= 200 and header_value(t, "call-id", "i") == header_value(text, "call-id", "i")  # [PFB-SIP-T1] see README.md
-                                            and cseq_number(t) == cseq_number(text) and cseq_method(t) == cseq_method(text) for n, t in messages_before(node))  # [PFB-SIP-T1] see README.md
+                                            and cseq_number(t) == cseq_number(text) and cseq_method(t) == cseq_method(text) and branch_of(t) == branch_of(text) for n, t in messages_before(node))  # [PFB-SIP-T1] see README.md
 # [PFB-SIP-T1] see README.md
 def check_register_response(tail):
     """RFC 3261 10.3 step 8: a registrar sends no 6xx and no Record-Route; the 2xx lists every binding (Contact) the session has set up and no removed one, and
@@ -1181,7 +1181,7 @@ def check_register_response(tail):
     if cseq_method(text) != "REGISTER" or not req.startswith("REGISTER "):
         return True
     if tolerated("final_reply_twice") and any(_is_response(n) and status_code(t) >= 200 and header_value(t, "call-id", "i") == header_value(text, "call-id", "i")  # [PFB-SIP-T1] see README.md
-                                              and cseq_number(t) == cseq_number(text) and cseq_method(t) == cseq_method(text) for n, t in prior):  # [PFB-SIP-T1] see README.md
+                                              and cseq_number(t) == cseq_number(text) and cseq_method(t) == cseq_method(text) and branch_of(t) == branch_of(text) for n, t in prior):  # [PFB-SIP-T1] see README.md
         return True  # [PFB-SIP-T1] see README.md
     if code >= 600 or has_header(text, "record-route"):
         return False
@@ -1193,7 +1193,7 @@ def check_register_response(tail):
     request_default = header_value(req, "expires")
     sips = [c for c in request_contacts if uri_of(c).lower().startswith("sips:")]
     invalid_star = "*" in request_contacts and (len(request_contacts) > 1 or request_default.strip() not in ("0", ""))
-    invalid_sips = not tolerated("sips_contact_over_sip") and bool(sips) and (len(sips) != len([c for c in request_contacts if c != "*"]) or not req.split(" ", 2)[1].lower().startswith("sips:"))  # [PFB-SIP-T2] see README.md
+    invalid_sips = bool(sips) and (len(sips) != len([c for c in request_contacts if c != "*"]) or not req.split(" ", 2)[1].lower().startswith("sips:")) and not (tolerated("sips_contact_over_sip") and 200 <= code < 300)  # [PFB-SIP-T2] see README.md
     if (invalid_star or invalid_sips) and code >= 200 and code not in (400, 401, 403, 404, 407):
         return False            # C79 (Contact * with other Contacts or a non-zero expiration), C269, C280 (a SIPS Contact needs a SIPS Request-URI and only SIPS Contacts): the registrar
                                 # answers 400 (RFC 3261 10.3 step 6, RFC 5630 5.2); only the checks before it (401 / 407 authentication, 403, 404) can come first, never a 2xx or another status
@@ -1720,6 +1720,8 @@ def tel_uri_ok(text):
 <extension_method> ::= r'(?!(?:INVITE|ACK|OPTIONS|BYE|CANCEL|REGISTER|MESSAGE)(?![A-Za-z0-9\-.!%*_+`~\x27]))[A-Za-z0-9\-.!%*_+`~\x27]+'
 <sip_version> ::= 'SIP' '/' <digits> '.' <digits> | <sip_version_lower>  # [PFB-SIP-T3] see README.md
 <sip_version_lower> ::= 'sip/2.0'  # [PFB-SIP-T3] see README.md
+<sip_version_request> ::= 'SIP' '/' <digits> '.' <digits>  # [PFB-SIP-T3] see README.md
+where forall <v> in <sip_version_request>: str(<v>) == "SIP/2.0"  # [PFB-SIP-T3] see README.md
 where forall <v> in <sip_version_lower>: tolerated("lower_case_sip_version")  # [PFB-SIP-T3] see README.md
 <option_tag> ::= <token>
 
@@ -2183,13 +2185,13 @@ where forall <c> in <digest_challenge_no_qop>: tolerated("digest_challenge_witho
 # a request of the server: BYE (it ends the dialog, RFC 3261 15.1.2) is a nonterminal of its own, every other method is <request_in>
 # an INVITE of the server (RFC 3261 14.2: glare, answered with a 491 while the client's own INVITE has no final response, else with a 200) and an ACK (no reply) are nonterminals of their own
 <method_plain> ::= <m_options> | <m_cancel> | <m_register> | <m_message> | <extension_method>
-<request_line> ::= <method_plain> <sp> <request_uri> <sp> <sip_version> <crlf>
+<request_line> ::= <method_plain> <sp> <request_uri> <sp> <sip_version_request> <crlf>  # [PFB-SIP-T3] see README.md
 <request_in> ::= <request_line> <message_tail>
-<request_line_invite> ::= <m_invite> <sp> <request_uri> <sp> <sip_version> <crlf>
+<request_line_invite> ::= <m_invite> <sp> <request_uri> <sp> <sip_version_request> <crlf>  # [PFB-SIP-T3] see README.md
 <request_invite_in> ::= <request_line_invite> <message_tail>
-<request_line_ack> ::= <m_ack> <sp> <request_uri> <sp> <sip_version> <crlf>
+<request_line_ack> ::= <m_ack> <sp> <request_uri> <sp> <sip_version_request> <crlf>  # [PFB-SIP-T3] see README.md
 <request_ack_in> ::= <request_line_ack> <message_tail>
-<request_line_bye> ::= <m_bye> <sp> <request_uri> <sp> <sip_version> <crlf>
+<request_line_bye> ::= <m_bye> <sp> <request_uri> <sp> <sip_version_request> <crlf>  # [PFB-SIP-T3] see README.md
 <request_bye_in> ::= <request_line_bye> <message_tail>
 <status_line_100> ::= <sip_version> <sp> <status_100> <sp> <reason_phrase>? <crlf>
 <status_line_18x> ::= <sip_version> <sp> <status_18x> <sp> <reason_phrase>? <crlf>

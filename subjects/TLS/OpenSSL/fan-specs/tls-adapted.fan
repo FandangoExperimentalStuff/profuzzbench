@@ -2199,7 +2199,7 @@ def _audit_mixin(cls):
                 self.problem("ske12", "curve not offered")
             if ci["sigalgs"] and scheme not in ci["sigalgs"]:
                 self.problem("ske12", "signature algorithm not offered (0x%04x of %s)" % (scheme, [hex(x) for x in ci["sigalgs"]]))
-            if (scheme >> 8 in (1, 2) or scheme & 0xff == 2) and not (scheme in (0x0201, 0x0203) and tolerated("ske_sha1_signature")):  # [PFB-TLS-T2] see README.md
+            if (scheme >> 8 in (1, 2) or scheme & 0xff == 2) and not (scheme == 0x0201 and tolerated("ske_sha1_signature")):  # [PFB-TLS-T2] see README.md
                 # RFC 9155 4: a ServerKeyExchange never uses MD5 or SHA-1, whatever the client offered
                 self.problem("ske12", "the signature uses MD5 or SHA-1 (0x%04x)" % scheme)
             gi = int.from_bytes(g, "big")
@@ -2252,7 +2252,7 @@ def _audit_mixin(cls):
                 return
             if ci["sigalgs"] and scheme not in ci["sigalgs"]:
                 self.problem("ske12", "signature algorithm not offered (0x%04x)" % scheme)
-            if (scheme >> 8 in (1, 2) or scheme & 0xff == 2) and not (scheme in (0x0201, 0x0203) and tolerated("ske_sha1_signature")):  # [PFB-TLS-T2] see README.md
+            if (scheme >> 8 in (1, 2) or scheme & 0xff == 2) and not (scheme == 0x0201 and tolerated("ske_sha1_signature")):  # [PFB-TLS-T2] see README.md
                 self.problem("ske12", "the signature uses MD5 or SHA-1 (0x%04x)" % scheme)
             if self.leaf is not None and not scheme_fits_key(scheme, self.leaf_kind, True):
                 self.problem("ske12", "signature algorithm does not fit the certificate key")
