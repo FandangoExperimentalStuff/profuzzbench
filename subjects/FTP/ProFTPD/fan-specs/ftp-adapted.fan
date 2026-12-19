@@ -5168,6 +5168,7 @@ where forall <r> in <rerr_other>: err_other_ok(str(<r>))
 # TODO: RFC 2428 2 EPRT delimiters that occur inside the argument, nearest <req_eprt_v4_delim>: the digits 0 1 2 7 and '.' for AF 1, the digits 1 2 and ':' for AF 2 occur in every valid argument of the test setup: the only address the client has is the loopback address (127.0.0.1 / ::1: the digits 1 2 7 and 0, and '.' / ':' are part of the address; 1 or 2 is the network protocol number), and the test setup cannot provide another one (todo 6); the digits 3 4 (AF 1) and 0 3 4 (AF 2) are delimiters with a port from FTP_ACTIVE_PORTS_ALT (55656, 55658, 55659: no digit of 0-4 and 7); every other character of 33-126 has an alternative of its own (<eprt_v4_dXX>, <eprt_v6_dXX>); vsftpd refuses every delimiter but '|' with 500, so '|' alone leads on to the data states (<req_eprt_v4>, <req_eprt_v6>).
 # TODO: RFC 2640 3.1 pathname = 1*(%x01..%xFF), nearest <pathname>: the shared sent rule leaves out the plain bytes CR, LF and IAC (0xff) (and NUL): a CR is sent as CR NUL (<target_cr>), CR NUL LF (<target_cr_lf>), IAC doubled (<target_iac>); a plain CR or LF would end the command line (RFC 854 / RFC 959 5.3.1) and servers answer the first part and 500 to the rest (vsftpd, pyftpdlib, Apache), pyftpdlib hangs on NUL, CR NUL and doubled IAC.
 
+
 # ============================== PARTIES (control connection layer, data connection) ==========================
 class ClientNetworkParty(NetworkParty):
     """Control connection of Client. Observes the replies (the data port of 227/229) and the requests (PORT/EPRT);
@@ -5215,6 +5216,7 @@ class ClientNetworkParty(NetworkParty):
             data.start()
         super().send(message, recipient)
 
+
 class ClientData(NetworkParty):
     """Data connection of Client: connects to the server's passive port or listens on the announced active port."""
 
@@ -5258,9 +5260,11 @@ class ClientData(NetworkParty):
                 self.start()
             threading.Thread(target=job, daemon=True).start()
 
+
 class ServerData(NetworkParty):
     def __init__(self):
         super().__init__("tcp://127.0.0.1:50100", connection_mode=ConnectionMode.EXTERNAL)
+
 
 class SocketControlClient(FandangoParty):
     """Dummy party: a message of it closes the client's end of the data connection."""
@@ -5278,6 +5282,7 @@ class SocketControlClient(FandangoParty):
 
     def stop(self):
         pass
+
 
 class SocketControlServer(FandangoParty):
     """Dummy party: the server closing the data connection arrives as a message of it."""

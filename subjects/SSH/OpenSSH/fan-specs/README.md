@@ -5,7 +5,6 @@
 | `ssh.fan` | Grammar as produced by the mining pipeline |
 | `ssh-adapted.fan` | Same grammar with the changes below |
 | `ssh.env` | Settings for OpenSSH |
-| `keys/` | Client keys (not read by the current grammar) |
 
 Changed lines in `ssh-adapted.fan` carry the comment `# [ID] see README.md`.
 
