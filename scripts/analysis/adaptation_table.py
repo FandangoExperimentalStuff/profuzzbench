@@ -15,8 +15,8 @@ import sys
 from coverage_table import print_text
 
 SUBJECTS = pathlib.Path(__file__).resolve().parents[2] / "subjects"
-# A row of a README's change table: | ID | Kind | ...
-CHANGE_ROW = re.compile(r"^\| PFB-\S+ \| (?P<kind>[^|]+?) \|", re.MULTILINE)
+# A row of a README's change table: | ID | Kind | Server bug | ...
+CHANGE_ROW = re.compile(r"^\| PFB-\S+ \| (?P<kind>[^|]+?) \| (?P<server_bug>[^|]*?) \|", re.MULTILINE)
 TOLERATED = re.compile(r"^TOLERATED=(?P<names>.*)$", re.MULTILINE)
 ROWS = (("Lines", "lines"), ("Changed", "changed"), ("Corrections", "corrections"), ("Tolerances", "tolerances"),
         ("T. Enabled", "enabled"))
@@ -49,7 +49,9 @@ def figures_of(protocol: str) -> dict[str, str]:
     changed = sum(1 for line in difflib.unified_diff(grammar, adapted, lineterm="", n=0)
                   if line[:1] in "+-" and not line.startswith(("+++", "---")))
     return {"lines": f"{len(grammar):,}", "changed": f"{changed:,} ({100 * changed / len(grammar):.1f}%)",
-            "corrections": str(kinds.count("Correction")), "tolerances": str(kinds.count("Tolerance")),
+            "corrections": str(sum(1 for kind, _ in kinds if kind == "Correction")),
+            "tolerances": f"{sum(1 for kind, _ in kinds if kind == 'Tolerance')} "
+                          f"({sum(1 for kind, server_bug in kinds if kind == 'Tolerance' and server_bug == '[x]')})",
             "enabled": "/".join(str(enabled_count(directory, slug)) for directory in spec_directories)}
 
 
