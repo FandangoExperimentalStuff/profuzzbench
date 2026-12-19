@@ -15,8 +15,7 @@ import statistics
 import sys
 import tarfile
 
-# The fuzzers Fandango is compared with: (name in the result archives, LaTeX macro). Add ("chatafl", "\\ChatAFL")
-# to compare with ChatAFL as well.
+# The fuzzers Fandango is compared with: (name in the result archives, LaTeX macro)
 BASELINES = (("aflnet", "\\AFLNET"), ("stateafl", "\\StateAFL"))
 FANDANGO = ("fandango", "\\FANDANGO")
 # Per target: its name in the result archives, its protocol and its name in the table
@@ -114,8 +113,10 @@ def print_latex(figures: dict) -> None:
     fuzzers = (*BASELINES, FANDANGO)
     print("\\rowcolors{2}{gray!20}{white}")
     print(f"\\begin{{tabular}}{{@{{}}ll{'r' * len(fuzzers)}@{{\\hspace{{1.5em}}}}rr@{{}}}}")
-    header = ["Protocol", "Target", *(macro for _, macro in fuzzers), "Time", f"{FANDANGO[1]} + Seeds"]
-    print("  \\rowcolor{orange!50} " + " & ".join(f"\\textbf{{{text}}}" for text in header) + " \\\\")
+    header = [f"\\textbf{{{text}}}" for text in ("Protocol", "Target", *(macro for _, macro in fuzzers), "Time")]
+    # The last head in two lines, right-aligned like its column
+    header.append(f"\\shortstack[r]{{\\textbf{{{FANDANGO[1]}}}\\\\\\textbf{{+ Seeds}}}}")
+    print("  \\rowcolor{orange!50} " + " & ".join(header) + " \\\\")
     for target, protocol, name in TARGETS:
         finals, time, seeded = figures[target]
         hours = time if time in (MISSING, NOT_REACHED) else f"{time}\\,h"
