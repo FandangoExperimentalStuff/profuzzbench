@@ -16,7 +16,7 @@ import sys
 import tarfile
 
 # The fuzzers Fandango is compared with: (name in the result archives, LaTeX macro)
-BASELINES = (("aflnet", "\\AFLNET"), ("stateafl", "\\StateAFL"))
+BASELINES = (("aflnet", "\\AFLNET"), ("stateafl", "\\StateAFL"), ("chatafl", "\\ChatAFL"))
 FANDANGO = ("fandango", "\\FANDANGO")
 # Per target: its name in the result archives, its protocol and its name in the table
 TARGETS = (("forked-daapd", "DAAP", "forked-daapd"), ("dcmtk", "DICOM", "DCMTK"), ("dnsmasq", "DNS", "dnsmasq"),
