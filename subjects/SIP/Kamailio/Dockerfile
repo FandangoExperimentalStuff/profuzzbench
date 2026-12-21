@@ -59,7 +59,8 @@ RUN mkdir $WORKDIR
 USER root
 RUN apt-get -y install \
     bison \
-    flex
+    flex \
+    psmisc
 USER ubuntu
 
 COPY --chown=ubuntu:ubuntu kamailio.patch ${WORKDIR}/kamailio.patch
