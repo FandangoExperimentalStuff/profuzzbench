@@ -17,9 +17,11 @@ from coverage_table import print_text
 SUBJECTS = pathlib.Path(__file__).resolve().parents[2] / "subjects"
 # A row of a README's change table: | ID | Kind | Server bug | ...
 CHANGE_ROW = re.compile(r"^\| PFB-\S+ \| (?P<kind>[^|]+?) \| (?P<server_bug>[^|]*?) \|", re.MULTILINE)
-TOLERATED = re.compile(r"^TOLERATED=(?P<names>.*)$", re.MULTILINE)
-ROWS = (("Lines", "lines"), ("Changed", "changed"), ("Corrections", "corrections"), ("Tolerances", "tolerances"),
-        ("T. Enabled", "enabled"))
+# The cause of a tolerance by its Server bug column: the target deviates from the documents, or the benchmark setup
+TOLERANCE_CAUSES = {"[x]": "deviation", "[ ]": "setup"}
+# The rows of the table: (label, key of the figure, whether it is a subrow); a row without a key is a group heading
+ROWS = (("Lines", "lines", False), ("Changed [%]", "changed", False), ("Corrections", "corrections", False),
+        ("Tolerances", None, False), ("target deviates", "deviation", True), ("benchmark setup", "setup", True))
 
 
 def specification_lines(path: pathlib.Path) -> list[str]:
@@ -27,9 +29,12 @@ def specification_lines(path: pathlib.Path) -> list[str]:
     return [line for line in path.read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")]
 
 
-def enabled_count(spec_directory: pathlib.Path, slug: str) -> int:
-    match = TOLERATED.search((spec_directory / f"{slug}.env").read_text())
-    return len([name for name in match["names"].split(",") if name.strip()]) if match else 0
+def tolerance_count(kinds: list[tuple[str, str]], cause: str) -> int:
+    """The tolerances of a cause (deviation, setup) among the README's changes."""
+    causes = [TOLERANCE_CAUSES.get(server_bug) for kind, server_bug in kinds if kind == "Tolerance"]
+    if None in causes:
+        raise ValueError(f"a tolerance has an unknown Server bug value: {kinds}")
+    return causes.count(cause)
 
 
 def figures_of(protocol: str) -> dict[str, str]:
@@ -48,11 +53,9 @@ def figures_of(protocol: str) -> dict[str, str]:
     adapted = specification_lines(documented / f"{slug}-adapted.fan")
     changed = sum(1 for line in difflib.unified_diff(grammar, adapted, lineterm="", n=0)
                   if line[:1] in "+-" and not line.startswith(("+++", "---")))
-    return {"lines": f"{len(grammar):,}", "changed": f"{changed:,} ({100 * changed / len(grammar):.1f}%)",
+    return {"lines": f"{len(grammar):,}", "changed": f"{100 * changed / len(grammar):.1f}",
             "corrections": str(sum(1 for kind, _ in kinds if kind == "Correction")),
-            "tolerances": f"{sum(1 for kind, _ in kinds if kind == 'Tolerance')} "
-                          f"({sum(1 for kind, server_bug in kinds if kind == 'Tolerance' and server_bug == '[x]')})",
-            "enabled": "/".join(str(enabled_count(directory, slug)) for directory in spec_directories)}
+            "deviation": str(tolerance_count(kinds, "deviation")), "setup": str(tolerance_count(kinds, "setup"))}
 
 
 def print_latex(protocols: list[str], figures: dict) -> None:
@@ -60,15 +63,18 @@ def print_latex(protocols: list[str], figures: dict) -> None:
     print("\\rowcolors{2}{gray!20}{white}")
     print(f"\\begin{{tabular}}{{@{{}}l{'c' * len(protocols)}@{{}}}}")
     print("  \\rowcolor{orange!50} & " + " & ".join(f"\\textbf{{\\{protocol}}}" for protocol in protocols) + " \\\\")
-    for label, key in ROWS:
-        cells = (figures[protocol][key].replace("%", "\\%") for protocol in protocols)
-        print(f"  \\textbf{{{label}}} & " + " & ".join(cells) + " \\\\")
+    for label, key, subrow in ROWS:
+        label = label.replace("%", "\\%")
+        label = f"\\hspace{{0.5em}}{label}" if subrow else f"\\textbf{{{label}}}"
+        cells = (figures[protocol][key] if key else "" for protocol in protocols)
+        print(f"  {label} & " + " & ".join(cells) + " \\\\")
     print("\\end{tabular}")
 
 
 def print_table(protocols: list[str], figures: dict) -> None:
-    print_text([["", *protocols], *([label, *(figures[protocol][key] for protocol in protocols)]
-                                    for label, key in ROWS)])
+    print_text([["", *protocols], *([("  " if subrow else "") + label,
+                                     *(figures[protocol][key] if key else "" for protocol in protocols)]
+                                    for label, key, subrow in ROWS)])
 
 
 def main() -> int:

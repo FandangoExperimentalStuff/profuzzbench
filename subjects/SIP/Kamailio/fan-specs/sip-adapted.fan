@@ -958,11 +958,23 @@ def _echo_parts(tail):
     return ctx[0], ctx[3]
 
 
+def _uri_echo_ok(want, got):  # [PFB-SIP-T6] see README.md
+    """The URI is echoed, or lacks only the components RFC 3261 19.1.1 (Table 1) does not allow in From and To (port, transport, maddr, ttl, lr, headers)."""  # [PFB-SIP-T6] see README.md
+    if want == got:  # [PFB-SIP-T6] see README.md
+        return True  # [PFB-SIP-T6] see README.md
+    user, at, rest = want.rpartition("@")  # [PFB-SIP-T6] see README.md
+    host, *params = rest.split("?", 1)[0].split(";")  # [PFB-SIP-T6] see README.md
+    kept = [p for p in params if p.split("=", 1)[0].lower() not in ("transport", "maddr", "ttl", "lr")]  # [PFB-SIP-T6] see README.md
+    return tolerated("echo_without_disallowed_uri_parts") and got == user + at + ";".join([re.sub(r":[0-9]+$", "", host)] + kept)  # [PFB-SIP-T6] see README.md
+
+
 def _addr_echo_ok(req_value, got_value, drop_tag):
     """The address of the response equals the request's (a request with a repeated tag parameter is answered with either)."""
     want, got = _addr_norm(req_value, drop_tag), _addr_norm(got_value, drop_tag)
     if want == got:
         return True
+    if want[0] == got[0] and want[2] == got[2] and _uri_echo_ok(want[1], got[1]):  # [PFB-SIP-T6] see README.md
+        return True  # [PFB-SIP-T6] see README.md
     return len([p for p in want[2] if p[0] == "tag"]) > 1 and got[:2] == want[:2] and set(got[2]) <= set(want[2])
 
 
@@ -1005,7 +1017,7 @@ def check_echo_to(tail):
         return _addr_echo_ok(req_to, got_to, True) and (_tag_of(req_to) == _tag_of(got_to) or len(re.findall(r"(?i);\s*tag\s*=", req_to)) > 1)
     # an untagged To: the response has the same URI and a tag added by the UAS (not by a 100); the same tag in all responses is a UAS-only rule (a forking
     # proxy relays the tags of several UASs), so it is not checked (C59)
-    if req_to and _addr_norm(req_to, True)[1] != _addr_norm(got_to, True)[1]:
+    if req_to and not _uri_echo_ok(_addr_norm(req_to, True)[1], _addr_norm(got_to, True)[1]):  # [PFB-SIP-T6] see README.md
         return False
     return not (req_to and status_code(text) != 100 and not _tag_of(got_to))
 
@@ -1122,7 +1134,7 @@ def check_dialog_response(tail):
         for n, t in prior:
             if _is_response(n) and 200 <= status_code(t) < 300 and header_value(t, "call-id", "i") == header_value(text, "call-id", "i") \
                     and header_value(t, "cseq").split() == header_value(text, "cseq").split() and message_body(t).startswith("v=0") \
-                    and message_body(t) != message_body(text):
+                    and message_body(t) != message_body(text) and _tag_of(header_value(t, "to", "t")) == _tag_of(got_to):  # [PFB-SIP-C2] see README.md
                 return False
     if method == "MESSAGE" and 200 <= code < 300 and (has_header(text, "contact", "m") or message_body(text)):
         return False
@@ -1510,7 +1522,7 @@ def sdp_ok(text):
         if len(parts) >= 4 and parts[1].isdigit() and int(parts[1]) % 2 == 1 and parts[2].upper().startswith("RTP/") \
                 and not any(l.startswith("a=rtcp:") for l in m):
             return False         # C319: an odd RTP port needs a=rtcp (RTCP is not on the next port)
-        if len(parts) >= 4 and parts[2].upper().startswith("RTP/") and parts[1] != "0":   # a rejected stream (port 0, RFC 3264 6) only echoes the formats
+        if len(parts) >= 4 and parts[2].upper().startswith("RTP/") and parts[1].split("/")[0] != "0":   # a rejected stream (port 0, RFC 3264 6) only echoes the formats  # [PFB-SIP-C1] see README.md
             rtpmaps = " ".join(m)
             for fmt in parts[3:]:
                 if fmt.isdigit() and 96 <= int(fmt) <= 127 and ("a=rtpmap:" + fmt + " ") not in rtpmaps:
@@ -1858,7 +1870,10 @@ where forall <v> in <sip_version_lower>: tolerated("lower_case_sip_version")  # 
 <ctext_fold> ::= <crlf> r'[ \t]'
 <comment_pair> ::= r'\\[\x00-\x09\x0b\x0c\x0e-\x7f]'
 <h_server> ::= 'Server' <hcolon> <server_val> (<lws> <server_val>)* <crlf>
-<h_user_agent> ::= 'User-Agent' <hcolon> <server_val> (<lws> <server_val>)* <crlf>
+<h_user_agent> ::= 'User-Agent' <hcolon> <user_agent_val> (<lws> <user_agent_val>)* <crlf>  # [PFB-SIP-T5] see README.md
+<user_agent_val> ::= <server_val> | <product_two_versions>  # [PFB-SIP-T5] see README.md
+<product_two_versions> ::= <token> <slash> <token> <slash> <token>  # [PFB-SIP-T5] see README.md
+where forall <p> in <product_two_versions>: tolerated("user_agent_two_versions")  # [PFB-SIP-T5] see README.md
 <server_val> ::= <product> | <comment>
 <product> ::= <token> (<slash> <token>)?
 <h_subject> ::= <hn_subject> <hcolon> <text_utf8_trim>? <crlf>
