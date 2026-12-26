@@ -107,9 +107,7 @@ def memory_of(text):
     if allocated and (freed or error == "heap-buffer-overflow"):
         return error, allocated, freed or function
     variable = re.search(r"in stack of thread.*\n\s*#0 \S+ in ([^\n(]+)[\s\S]*?'(\w+)'.*<== Memory access", text)
-    if variable:
-        return error, *variable.groups(), "after-return" in error or function
-    return None
+    return (error, *variable.groups(), "after-return" in error or function) if variable else None
 
 
 def main():

@@ -19,10 +19,12 @@ from faults import PFBENCH, Findings, subject_of
 
 SPEC_GENERATOR = PFBENCH.parent / "spec-generator"
 sys.path.insert(0, str(SPEC_GENERATOR / "src"))
-
 from spec_generator.findings import ViolationKind, ViolationKindReviewer  # noqa: E402
+from spec_generator.review.entry_judge import MISSING_VERDICT  # noqa: E402
+from spec_generator.review.finding_reviewer import QUOTE_NOT_VERBATIM_NOTE  # noqa: E402
 from spec_generator.run.run import Run  # noqa: E402
 from spec_generator.workspace_checks.verify import Session  # noqa: E402
+UNUSABLE = (MISSING_VERDICT["reasoning"], QUOTE_NOT_VERBATIM_NOTE)  # with such a judgement it stays `to review`
 
 
 def violations_of(archives):
@@ -68,7 +70,7 @@ def review(directory, target, kinds, shared):
     reviewer = ViolationKindReviewer(Run.load(mining_run), directory / "cache/reviews" / target, target)
     reviewer._model.sandbox.remove()  # one that exists only sees the directory of the target it was created for
     judgements = {key: judgement for key, judgement in reviewer.review(to_review).items()
-                  if "[harness:" not in judgement.reasoning}  # left out or without a real quote: stays `to review`
+                  if not judgement.reasoning.endswith(UNUSABLE)}
     reviewer.stop_sandbox()
     findings = Findings(directory)  # read again, as somebody may have edited it during the review
     for key, judgement in judgements.items():
