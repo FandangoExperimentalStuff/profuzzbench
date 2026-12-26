@@ -67,7 +67,8 @@ class Findings:
         print(f"{observation['id']}: {summary} -> {observation['fault']}")
 
     def credit(self, observation, fuzzers):
-        if fault := self.faults.get(observation["fault"]):
+        fault = self.faults.get(observation["fault"])
+        if fault:
             found_by = {*fault["found_by"].split(", "), *fuzzers}
             fault["found_by"] = ", ".join(fuzzer for fuzzer in (*FUZZERS, "manual") if fuzzer in found_by)
 

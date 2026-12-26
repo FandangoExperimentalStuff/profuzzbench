@@ -52,15 +52,15 @@ To replay the trees, `fandango-driver replay --corpus in --spec <spec>` expects 
 
 | Target | Contact | For private reports |
 |---|---|---|
-| bftpd | https://sourceforge.net/p/bftpd/bugs/ | |
+| bftpd | jessefrgsmith@yahoo.ca (the tracker on SourceForge is not used) | |
 | dnsmasq | dnsmasq-discuss@lists.thekelleys.org.uk (subscribers only) | |
-| Exim | Issue tracker linked on exim.org | security@exim.org, see https://wiki.exim.org/EximSecurity |
+| Exim | https://code.exim.org/exim/exim/issues | security@exim.org, see https://wiki.exim.org/EximSecurity |
 | Kamailio | https://github.com/kamailio/kamailio/issues | |
-| LightFTP | https://github.com/hfiref0x/LightFTP/issues | |
+| LightFTP | https://github.com/hfiref0x/LightFTP/issues (needs a real client and an effect on users) | |
 | LIVE555 | live-devel@lists.live555.com (public) | Ask there for a contact, without details |
 | OpenSSH | https://bugzilla.mindrot.org | openssh@openssh.com |
 | ProFTPD | https://github.com/proftpd/proftpd/issues | |
-| Pure-FTPd | https://github.com/jedisct1/pure-ftpd/issues | |
+| Pure-FTPd | j@pureftpd.org (issues are switched off) | |
 
 ## Duplicates
 
