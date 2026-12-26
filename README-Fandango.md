@@ -33,9 +33,11 @@ cd $PFBENCH
 
 Every target has a `fan-specs/` directory and an entry `OPTS[<target>,fandango]` in [jobs.conf](jobs.conf), which names the specification the target runs with (`<protocol>-adapted.fan`, e.g., `dns-adapted.fan` for Dnsmasq). Next to it, `<protocol>.fan` is the specification as the mining pipeline produced it; `fan-specs/README.md` lists how the two differ. To run Fandango on a target with another specification, put it into the target's `fan-specs/` directory, name it in `OPTS[<target>,fandango]`, and rebuild the target's Fandango image. The run is limited to the fuzzing time with `timeout`, as for AFLNet and StateAFL. A server that does not answer a message within `TEST_TIMEOUT` counts as hanging (`--response-timeout`).
 
-Three scripts evaluate the results of campaigns and the specifications:
+These scripts evaluate the results of campaigns and the specifications:
 - [remeasure_campaign.py](scripts/analysis/coverage/remeasure_campaign.py) `INPUT OUTPUT` measures the coverage of every result archive of a campaign again with `measure-queue-coverage`, in the image of its fuzzer, and writes the archives with the new coverage files to `OUTPUT`. `--cores` and `--sibling-offset` must match the CPUs of the machine (one replay per core, never core 0).
 - [coverage_table.py](scripts/analysis/coverage_table.py) `RESULTS_DIR [--latex]` prints the coverage per target and fuzzer, the time Fandango needed to reach the best baseline, and Fandango's coverage with seeds.
 - [adaptation_table.py](scripts/analysis/adaptation_table.py) `[--latex]` prints the size of each grammar, the lines its adaptation changed, and its corrections and tolerances.
+
+Three more keep a list of the faults the fuzzers found, for the paper and for reporting them, see their [README](scripts/analysis/findings/README.md): [crashes.py](scripts/analysis/findings/crashes.py), [deviations.py](scripts/analysis/findings/deviations.py) and [faults.py](scripts/analysis/findings/faults.py).
 
 Please see the main [README.md](README.md) for more information about how to analyze experiments with ProFuzzBench.

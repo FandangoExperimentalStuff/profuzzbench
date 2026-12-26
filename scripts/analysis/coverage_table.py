@@ -114,8 +114,7 @@ def print_latex(figures: dict) -> None:
     print("\\rowcolors{2}{gray!20}{white}")
     print(f"\\begin{{tabular}}{{@{{}}ll{'r' * len(fuzzers)}@{{\\hspace{{1.5em}}}}rr@{{}}}}")
     header = [f"\\textbf{{{text}}}" for text in ("Protocol", "Target", *(macro for _, macro in fuzzers), "Time")]
-    # The last head in two lines, right-aligned like its column
-    header.append(f"\\shortstack[r]{{\\textbf{{{FANDANGO[1]}}}\\\\\\textbf{{+ Seeds}}}}")
+    header.append(f"\\rule[-2ex]{{0pt}}{{5.2ex}}$\\vcenter{{\\hbox{{\\shortstack[r]{{\\textbf{{{FANDANGO[1]}}}\\\\\\textbf{{+ Seeds}}}}}}}}$")
     print("  \\rowcolor{orange!50} " + " & ".join(header) + " \\\\")
     for target, protocol, name in TARGETS:
         finals, time, seeded = figures[target]
