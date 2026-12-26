@@ -5,8 +5,7 @@ Adds the deviations that Fandango found to faults.csv, replies that break the sp
     python3 scripts/analysis/findings/deviations.py RESULTS_DIR FINDINGS_DIR [--review]
 
 Deviations with the same kind of violation, violated constraint and expected syntax are one observation. With --review,
-a model decides whether a new one is a fault or a `grammar error` (needs the setup of the spec-generator). Where the
-server stayed silent (`no answer`), or for an event of Fandango itself (`test setup`), it is only recorded.
+a model decides whether a new one is a fault or a `grammar error` (needs the setup of the spec-generator).
 """
 
 import collections
@@ -66,11 +65,11 @@ def review(directory, target, kinds, shared):
     if not to_review:
         return
     mining_run, = (SPEC_GENERATOR / "runs" / subject_of(target).parent.name.lower()).glob("*/")
-    (working_directory := directory / "cache/reviews" / target).mkdir(parents=True, exist_ok=True)
-    reviewer = ViolationKindReviewer(Run.load(mining_run), working_directory, target)
-    judgements = reviewer.review(to_review)
+    reviewer = ViolationKindReviewer(Run.load(mining_run), directory / "cache/reviews" / target, target)
+    reviewer._model.sandbox.remove()  # one that exists only sees the directory of the target it was created for
+    judgements = {key: judgement for key, judgement in reviewer.review(to_review).items()
+                  if "[harness:" not in judgement.reasoning}  # left out or without a real quote: stays `to review`
     reviewer.stop_sandbox()
-
     findings = Findings(directory)  # read again, as somebody may have edited it during the review
     for key, judgement in judgements.items():
         observation = findings.observations[target, key]
@@ -88,7 +87,7 @@ def review(directory, target, kinds, shared):
 
 
 def main():
-    results, directory = map(Path, sys.argv[1:3])
+    results, directory = (Path(argument).resolve() for argument in sys.argv[1:3])  # the sandbox needs absolute paths
     archives = collections.defaultdict(list)
     for archive in sorted(results.glob("results-*/out-*-fandango_*.tar.gz")):
         archives[archive.name.removeprefix("out-").split("-fandango_")[0]].append(archive)
