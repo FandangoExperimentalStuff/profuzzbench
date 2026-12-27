@@ -32,7 +32,7 @@ To replay the trees, `fandango-driver replay --corpus in --spec <spec>` expects 
 
 | Status | Meaning | Fill in |
 |---|---|---|
-| `to check` | New. It already counts, but it can be a duplicate of another fault of the target, and nobody has decided yet whether to report it | |
+| `to check` | New and already counted. Nobody has decided yet whether to report it | |
 | `to report` | Still there in `checked_version` | `disclosure`: `private` or `public` |
 | `reported` | Sent | `reported` (date), `link` |
 | `acknowledged`, `rejected` | The answer of the maintainers | |
@@ -64,4 +64,6 @@ To replay the trees, `fandango-driver replay --corpus in --spec <spec>` expects 
 
 ## Duplicates
 
-Crashes with the same top three frames are one observation, and so are deviations with the same kind of violation, violated constraint and expected syntax. Observations are joined to one fault automatically if the crashes are on the same memory, or if the deviations share at least half of their messages. Everything else is `to check`.
+Crashes with the same top three frames are one observation, and so are deviations with the same kind of violation, violated constraint and expected syntax. Observations are joined to one fault if the crashes are on the same memory, or if the model finds the same cause in the server for the deviations (only with `--review`). Both also join new observations to the faults of earlier runs. The column `note` of `observations.csv` says why. If a duplicate is left, set its status to `same as <id>`.
+
+A crash whose report has no stack trace is replayed again, and is in no list if that does not help.

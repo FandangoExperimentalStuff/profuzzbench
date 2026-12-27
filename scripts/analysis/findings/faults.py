@@ -1,11 +1,9 @@
-#!/usr/bin/env python3
 """
 Prints the numbers for the paper: the faults per fuzzer, how many deviations are right, and the status of the faults:
 
     python3 scripts/analysis/findings/faults.py FINDINGS_DIR
 
-faults.csv has one row per fault and is edited by hand. observations.csv remembers everything the fuzzers saw and the
-fault it belongs to. An id consists of the target, C for a crash or D for a deviation, and a number.
+faults.csv has one row per fault, observations.csv everything the fuzzers saw and the fault it belongs to. See README.md
 """
 
 import collections
@@ -55,11 +53,11 @@ class Findings:
         directory.mkdir(parents=True, exist_ok=True)
         return directory
 
-    def assign(self, observation, duplicates, summary):
+    def assign(self, observation, duplicates, summary, cause="same memory"):
         """Assigns an observation to the fault of its duplicates. If that is not clear, it is a new fault to check."""
         faults = {duplicate["fault"] for duplicate in duplicates} & {*self.faults, "test setup", "undecided"}
         if len(faults) == 1:
-            observation.update(fault=faults.pop(), note="joined automatically")
+            observation.update(fault=faults.pop(), note=f"joined automatically: {cause}")
         else:
             observation["fault"] = observation["id"]
             self.faults[observation["id"]] = {**dict.fromkeys(FAULT_COLUMNS, ""), "id": observation["id"],
@@ -101,10 +99,8 @@ def write(path, columns, rows):
 
 def main():
     findings = Findings(Path(sys.argv[1]))
-    faults = findings.faults.values()
-
     def found(fuzzer, kind="-"):
-        return {fault["id"] for fault in faults if fuzzer in fault["found_by"] and kind in fault["id"]}
+        return {id_ for id_, fault in findings.faults.items() if fuzzer in fault["found_by"] and kind in id_}
 
     *baselines, fandango = FUZZERS
     shared = [f"{len(found(fuzzer, '-C'))} ({len(found(fuzzer, '-C') & found(fandango))})" for fuzzer in baselines]

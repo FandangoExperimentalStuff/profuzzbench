@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Replays the crashes of a campaign in Docker and adds the new ones to faults.csv:
 
@@ -124,11 +123,10 @@ def main():
                 print(f"SKIPPED {archive.name}, run again later: ...{str(error)[-80:]}")
                 continue
             for name, session, tree, report in crashes:
-                if report:
+                if "#0 " in report:
                     groups[target, key_of(report)].append((fuzzer, f"{archive.name}, {name}\n{report}", session, tree))
                 else:
                     not_reproduced[f"{fuzzer} on {target}"] += 1
-
     findings = Findings(directory)  # only now, as somebody may have edited it during the replays
     memories = collections.defaultdict(set)
     for (target, key), observation in findings.observations.items():
@@ -151,7 +149,7 @@ def main():
             findings.assign(observation, duplicates, f"{error_of(report)} in {key_of(report).split(' < ')[0]}")
         findings.credit(observation, {fuzzer for fuzzer, *_ in crashes})
     findings.save()
-    print("Not reproduced, so in no list:", ", ".join(f"{count} of {where}" for where, count in not_reproduced.items()))
+    print("No complete report:", ", ".join(f"{count} of {where}" for where, count in not_reproduced.items()))
 
 
 if __name__ == "__main__":

@@ -54,9 +54,9 @@ def replay(crashes, attempt):
                    cwd=WORKDIR / SERVER_DIRECTORY, env=ENV, check=True)
     subprocess.run(COLLECT, shell=True)
     for number, crash in enumerate(crashes, 1):
-        reports = sorted(REPORTS.glob(f"{number}.*"), key=lambda path: path.stat().st_mtime)
-        if reports:
-            (OUTPUT / f"{crash.name}.txt").write_text(symbolized(reports[0].read_text(errors="replace")))
+        texts = [path.read_text(errors="replace") for path in sorted(REPORTS.glob(f"{number}.*"), key=os.path.getmtime)]
+        if texts and "#0 " in texts[0]:  # else the server was stopped while it wrote the report
+            (OUTPUT / f"{crash.name}.txt").write_text(symbolized(texts[0]))
     return [crash for crash in crashes if not (OUTPUT / f"{crash.name}.txt").exists()]
 
 
@@ -72,8 +72,7 @@ def symbolized(report):
                                 stderr=subprocess.DEVNULL).stdout.decode(errors="replace").split("\n")
         # The function and the place of each inlined call take two lines
         names = [f"{function} {place}" for function, place in zip(output[::2], output[1::2]) if function]
-        is_known = names and not names[0].startswith("??")
-        lines += [f"{frame[1]} in {name} ({frame[2]}+{frame[3]})" for name in names] if is_known else [line]
+        lines += [f"{frame[1]} in {name} ({frame[2]}+{frame[3]})" for name in names if names[0][:2] != "??"] or [line]
     return "\n".join(lines) + "\n"
 
 
