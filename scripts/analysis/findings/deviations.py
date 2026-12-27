@@ -4,7 +4,7 @@ Adds the deviations that Fandango found to faults.csv, replies that break the sp
     python3 scripts/analysis/findings/deviations.py RESULTS_DIR FINDINGS_DIR [--review]
 
 Deviations with the same kind of violation, violated constraint and expected syntax are one observation. With --review,
-a model decides whether a new one is a fault or a `grammar error`, and which faults have the same cause.
+a model decides whether a new one is a fault or a `grammar error`, and which ones have the same cause.
 """
 
 import collections
@@ -13,7 +13,7 @@ import sys
 import tarfile
 from pathlib import Path
 
-from faults import PFBENCH, Findings, subject_of
+from faults import PFBENCH, Findings, is_duplicate, subject_of
 
 SPEC_GENERATOR = PFBENCH.parent / "spec-generator"
 sys.path.insert(0, str(SPEC_GENERATOR / "src"))
@@ -23,11 +23,11 @@ from spec_generator.review.finding_reviewer import QUOTE_NOT_VERBATIM_NOTE  # no
 from spec_generator.run.run import Run  # noqa: E402
 from spec_generator.workspace_checks.verify import Session  # noqa: E402
 UNUSABLE = (MISSING_VERDICT["reasoning"], QUOTE_NOT_VERBATIM_NOTE)  # with such a judgement it stays `to review`
-SAME_CAUSE = """`faults.json` lists wrong replies of the server {}: an `id`, a `review` with the requirement and why the
-reply breaks it, and an example `session` that ends with the reply. Find the replies with the same cause in the code of
-the server, so that one fix repairs all of them. A reply that is only wrong because something went wrong earlier, e.g.,
-as all later replies belong to other commands, has the cause of the earlier fault. The same requirement or command alone
-is not the same cause. Give each group of at least two ids, and its cause in one sentence. Leave out unclear ids."""
+SAME_CAUSE = """`replies.json` lists replies of the server {} that our grammar rejects: a `session` that ends with the
+reply, and a `review`: a `fault` of the server, or a `grammar error` if the server is right. Find those with the same
+cause, so that one fix of the server (or the grammar) repairs all of them. A reply that is only wrong because of an
+earlier fault, e.g., as all later replies belong to other commands, has the same cause. The same requirement or command
+alone is not. Never group a fault with a grammar error. Give each group of at least two ids, and its cause."""
 GROUP = {"type": "object", "required": ["ids", "cause"], "properties": {
     "ids": {"type": "array", "items": {"type": "string"}}, "cause": {"type": "string"}}}
 GROUPS = {"type": "object", "required": ["groups"], "properties": {"groups": {"type": "array", "items": GROUP}}}
@@ -62,7 +62,7 @@ def sessions_with_violations(archive):
 
 
 def review(directory, target, kinds):
-    """Has the model judge what is `to review`, and then find the faults with the same cause, also among older ones."""
+    """Has the model judge what is `to review`, and then find those with the same cause, also among older ones."""
     findings = Findings(directory)
     to_review = [kind for key, kind in kinds.items() if findings.observations[target, key]["fault"] == "to review"]
     if not to_review:
@@ -72,28 +72,27 @@ def review(directory, target, kinds):
     reviewer._model.sandbox.remove()  # one that exists only sees the directory of the target it was created for
     judgements = {key: judgement for key, judgement in reviewer.review(to_review).items()
                   if not judgement.reasoning.endswith(UNUSABLE)}
-    faults = [id_ for id_ in findings.faults if id_.startswith(f"{target}-D")]
     for key, judgement in judgements.items():
         observation = findings.observations[target, key]
         (findings.evidence(observation) / "review.txt").write_text(
             f"{'fault' if judgement.accepted else 'grammar error'}\n\n"
             f"Requirement: {judgement.details['spec_quote']}\n\nReasoning: {judgement.reasoning}\n")
-        faults += [observation["id"]] if judgement.accepted else []
-    entries = [{"id": id_, "review": (directory / "evidence" / id_ / "review.txt").read_text(),
-                "session": (directory / "evidence" / id_ / "session.txt").read_text()} for id_ in faults]
+    entries = [{"id": path.name, **{name: (path / f"{name}.txt").read_text() for name in ("review", "session")}}
+               for path in (directory / "evidence").glob(f"{target}-D*") if (path / "review.txt").exists()]
     groups = reviewer._question_asker.ask("same-cause", SAME_CAUSE.format(target), GROUPS, with_grammar=False,
-                                          inputs={"faults.json": entries})["groups"] if len(faults) > 1 else []
+                                          inputs={"replies.json": entries})["groups"] if len(entries) > 1 else []
     reviewer.stop_sandbox()
     findings = Findings(directory)  # read again, as somebody may have edited it during the review
     for key, judgement in judgements.items():
         observation = findings.observations[target, key]
+        group = next((group for group in groups if observation["id"] in group["ids"]), {"ids": (), "cause": ""})
+        duplicates = [other for other in findings.observations.values() if other["id"] in group["ids"]]
         if judgement.accepted:
-            group = next((group for group in groups if observation["id"] in group["ids"]), {"ids": (), "cause": ""})
-            duplicates = [other for other in findings.observations.values() if other["id"] in group["ids"]]
             findings.assign(observation, duplicates, judgement.reasoning.split(". ")[0], group["cause"])
             findings.credit(observation, ["fandango"])
         else:
-            observation["fault"] = "grammar error"
+            same = [other for other in duplicates if other["fault"] == "grammar error" and not is_duplicate(other)]
+            observation.update(fault="grammar error", note=f"same as {same[0]['id']}: {group['cause']}" if same else "")
     findings.save()
 
 

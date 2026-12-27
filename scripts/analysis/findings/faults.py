@@ -2,8 +2,6 @@
 Prints the numbers for the paper: the faults per fuzzer, how many deviations are right, and the status of the faults:
 
     python3 scripts/analysis/findings/faults.py FINDINGS_DIR
-
-faults.csv has one row per fault, observations.csv everything the fuzzers saw and the fault it belongs to. See README.md
 """
 
 import collections
@@ -36,7 +34,8 @@ class Findings:
             sys.exit(f"faults.csv: {fault['id']} has the unknown status {fault['status']!r}")
         for observation in self.observations.values():
             if observation["fault"] == fault["id"]:
-                observation.update(fault=destination, note=fault["note"] or observation["note"])
+                same = f"same as {fault['id']}" if destination in NO_FAULT and observation["id"] != fault["id"] else ""
+                observation.update(fault=destination, note=same or fault["note"] or observation["note"])
                 self.credit(observation, fault["found_by"].split(", "))
         del self.faults[fault["id"]]
 
@@ -75,6 +74,12 @@ class Findings:
         write(self.directory / "observations.csv", OBSERVATION_COLUMNS, self.observations.values())
 
 
+def is_duplicate(observation):
+    """Whether another observation stands for the same fault or grammar error."""
+    is_joined = "-" in observation["fault"] and observation["fault"] != observation["id"]
+    return is_joined or observation["note"].startswith("same as ")
+
+
 def subject_of(target):
     return next(path for path in PFBENCH.glob("subjects/*/*")
                 if path.name.lower().replace("-", "") == target.replace("-", ""))
@@ -101,7 +106,6 @@ def main():
     findings = Findings(Path(sys.argv[1]))
     def found(fuzzer, kind="-"):
         return {id_ for id_, fault in findings.faults.items() if fuzzer in fault["found_by"] and kind in id_}
-
     *baselines, fandango = FUZZERS
     shared = [f"{len(found(fuzzer, '-C'))} ({len(found(fuzzer, '-C') & found(fandango))})" for fuzzer in baselines]
     not_shared = [len(found(fandango) - found(fuzzer)) for fuzzer in baselines]
@@ -109,17 +113,15 @@ def main():
                           ("Deviations", *(len(found(fuzzer, "-D")) for fuzzer in (fandango, *baselines))),
                           ("Only \\FANDANGO", "--", *not_shared)):
         print(f"\\textbf{{{label}}} & {' & '.join(map(str, cells))} \\\\")
-
-    print("\nDeviations    faults  grammar errors  right  (left out)")
+    print("\nDeviations    faults  grammar errors  right")
     for target in ("", *sorted({target for target, _ in findings.observations})):
-        verdicts = collections.Counter("fault" if observation["fault"] in findings.faults else observation["fault"]
-                                       for observation in findings.observations.values()
-                                       if observation["id"].startswith(target) and "-D" in observation["id"])
-        right, wrong = verdicts.pop("fault", 0), verdicts.pop("grammar error", 0)
-        print(f"{target or 'all':12}{right:8}{wrong:16}{right / max(right + wrong, 1):7.0%}  "
-              f"({', '.join(f'{count} {reason}' for reason, count in sorted(verdicts.items()))})")
-
+        verdicts = collections.Counter(observation["fault"] for observation in findings.observations.values()
+                                       if observation["id"].startswith(target) and "-D" in observation["id"]
+                                       and not is_duplicate(observation))
+        right, wrong = sum(verdicts[id_] for id_ in findings.faults), verdicts["grammar error"]
+        print(f"{target or 'all':12}{right:8}{wrong:16}{right / max(right + wrong, 1):7.0%}")
     counts = collections.Counter(fault["status"] for fault in findings.faults.values())
+    counts["to review"] = sum(observation["fault"] == "to review" for observation in findings.observations.values())
     print(f"\nreported: {sum(counts[status] for status in REPORTED)}, of these acknowledged: "
           f"{counts['acknowledged'] + counts['fixed']}, of these fixed: {counts['fixed']}")
     print(", ".join(f"{count} {status}" for status, count in counts.items()))

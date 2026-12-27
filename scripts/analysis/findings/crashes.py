@@ -3,8 +3,7 @@ Replays the crashes of a campaign in Docker and adds the new ones to faults.csv:
 
     python3 scripts/analysis/findings/crashes.py RESULTS_DIR FINDINGS_DIR
 
-Crashes with the same top three frames in their AddressSanitizer reports are one observation, observations on the same
-memory are one fault. FINDINGS_DIR/cache/ keeps the reports, so that a later run only replays new crashes.
+Crashes with the same top three frames are one observation, those on the same memory one fault. Reports are cached.
 """
 
 import collections

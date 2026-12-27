@@ -41,7 +41,7 @@ To replay the trees, `fandango-driver replay --corpus in --spec <spec>` expects 
 | `will not report` | Our decision | `note` |
 | `same as exim-D7`, or `grammar error`, `test setup`, `undecided` | A duplicate, or no fault. The next run moves the row to `observations.csv` | `note` |
 
-`faults.py` counts how many deviations are right: those that belong to a fault against the grammar errors. It leaves out `test setup`, `undecided`, `no answer` and `to review`, as they say nothing about the grammar. The model only decides between a fault and a `grammar error`. If something else is right, correct it in the column `fault` of `observations.csv`.
+`faults.py` compares the faults of the servers with the errors in the grammar. Both are counted once per cause and server. It leaves out `test setup`, `undecided`, `no answer` and `to review`, as they say nothing about the grammar. The model only decides between a fault and a `grammar error`. If something else is right, correct it in the column `fault` of `observations.csv`.
 
 ## Reporting a fault
 
@@ -64,6 +64,6 @@ To replay the trees, `fandango-driver replay --corpus in --spec <spec>` expects 
 
 ## Duplicates
 
-Crashes with the same top three frames are one observation, and so are deviations with the same kind of violation, violated constraint and expected syntax. Observations are joined to one fault if the crashes are on the same memory, or if the model finds the same cause in the server for the deviations (only with `--review`). Both also join new observations to the faults of earlier runs. The column `note` of `observations.csv` says why. If a duplicate is left, set its status to `same as <id>`.
+Crashes with the same top three frames are one observation, and so are deviations with the same kind of violation, violated constraint and expected syntax. Observations are joined to one fault if the crashes are on the same memory, or if the model finds the same cause in the server for the deviations (only with `--review`). The model joins `grammar error`s in the same way, their `note` then starts with `same as <id>`. Both scripts also join new observations to the faults of earlier runs. The column `note` of `observations.csv` says why. If a duplicate is left, set its status to `same as <id>`.
 
 A crash whose report has no stack trace is replayed again, and is in no list if that does not help.
