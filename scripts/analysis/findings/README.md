@@ -32,7 +32,7 @@ To replay the trees, `fandango-driver replay --corpus in --spec <spec>` expects 
 
 | Status | Meaning | Fill in |
 |---|---|---|
-| `to check` | New, not counted yet. Compare its evidence with the other faults of the target, then set one of the others | |
+| `to check` | New. It already counts, but it can be a duplicate of another fault of the target, and nobody has decided yet whether to report it | |
 | `to report` | Still there in `checked_version` | `disclosure`: `private` or `public` |
 | `reported` | Sent | `reported` (date), `link` |
 | `acknowledged`, `rejected` | The answer of the maintainers | |

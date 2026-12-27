@@ -101,7 +101,7 @@ def write(path, columns, rows):
 
 def main():
     findings = Findings(Path(sys.argv[1]))
-    faults = [fault for fault in findings.faults.values() if fault["status"] != "to check"]
+    faults = findings.faults.values()
 
     def found(fuzzer, kind="-"):
         return {fault["id"] for fault in faults if fuzzer in fault["found_by"] and kind in fault["id"]}
