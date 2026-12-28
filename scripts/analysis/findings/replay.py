@@ -13,7 +13,7 @@ ENV = {**os.environ, "PYTHONPATH": "/opt/driver"}
 CRASHES, OUTPUT = Path("/opt/crashes/replayable-crashes"), Path("/opt/output")
 TREES = Path("/opt/crashes/replayable-crashes-trees")
 SPEC = next(Path("/opt/subject/fan-specs").glob("*-adapted.fan"))
-REPORTS = Path("/home/ubuntu/crash-reports")
+REPORTS = Path("/tmp/crash-reports")  # not in a home directory, as some targets clean theirs before each session
 CHROOTED_REPORTS = [f"{root}{REPORTS}" for root in ("/home/ubuntu/ftpshare", "/home/fuzzing")]
 COLLECT = "; ".join(f"cp -p {directory}/* {REPORTS}/ 2>/dev/null" for directory in CHROOTED_REPORTS)
 PYTHON = next(path for name in ("fandango", "driver") for path in Path("/home/ubuntu").glob(f"{name}/bin/python"))
@@ -33,6 +33,7 @@ def replay(crashes, attempt):
     shutil.rmtree(REPORTS, ignore_errors=True)
     corpus = REPORTS / "in" / CRASHES.name
     corpus.mkdir(parents=True)
+    REPORTS.chmod(0o777)  # a server that gave up its rights writes there, too
     for number, crash in enumerate(crashes):  # the driver plays them by their time
         shutil.copy(crash, corpus)
         os.utime(corpus / crash.name, (number, number))
