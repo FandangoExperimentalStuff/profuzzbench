@@ -1,6 +1,6 @@
 """
-Runs in the image of a target (Python 3.8), started by crashes.py with the variables of the target's .env files. Replays
-/opt/crashes and writes the AddressSanitizer reports to /opt/output/<crash>.txt.
+Runs in the image of a target (Python 3.8), started by gen_crash_csv.py with the variables of the target's .env files.
+Replays /opt/crashes and writes the AddressSanitizer reports to /opt/output/<crash>.txt.
 """
 
 import os

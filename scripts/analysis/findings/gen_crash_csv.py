@@ -1,8 +1,8 @@
 """
 Replays the saved crashes of a campaign and writes those that AddressSanitizer confirms to CRASHES_CSV:
 
-    python3 scripts/analysis/findings/crashes.py RESULTS_DIR CRASHES_CSV
-    python3 scripts/analysis/findings/crashes.py RESULTS_DIR CRASHES_CSV --run live555-fandango_1 [--report DIR]
+    python3 scripts/analysis/findings/gen_crash_csv.py RESULTS_DIR CRASHES_CSV
+    python3 scripts/analysis/findings/gen_crash_csv.py RESULTS_DIR CRASHES_CSV --run live555-fandango_1 [--report DIR]
 
 Crashes with the same top three functions count as one. A run without confirmed crashes gets a row with an empty crash.
 Runs that are already in CRASHES_CSV are skipped. With --run, only this run is replayed, and its rows are replaced.

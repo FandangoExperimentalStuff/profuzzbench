@@ -1,0 +1,2 @@
+target,crash,reason
+bftpd,attempting double-free in bftpd_log < end_child < handler_sigterm,"Not caused by a message: the fuzzer stops the server with SIGTERM after each session, and the signal handler of BFTPD then sometimes frees the same memory twice. Only AFLNet, StateAFL and ChatAFL have runs with this crash."
