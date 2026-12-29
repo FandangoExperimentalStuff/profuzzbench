@@ -3,8 +3,7 @@ Prints the table of the faults that each fuzzer found in each target as LaTeX:
 
     python3 scripts/analysis/findings/fault_table.py FAULTS_DIR
 
-C: a crash in crashes.csv (written by crashes.py) that is not in test-setup.csv. S: a violation in violations.csv. You
-write the last two, see the README. "--": nothing found, "n/a": not replayed.
+C is a crash in crashes.csv that is not listed in test-setup.csv, S a violation in violations.csv.
 """
 
 import csv

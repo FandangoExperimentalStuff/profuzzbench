@@ -1,10 +1,9 @@
 """
-Replays the saved crashes of all fuzzers in Docker and lists those that AddressSanitizer confirms:
+Replays the saved crashes of a campaign and writes those that AddressSanitizer reports to FAULTS_DIR/crashes.csv:
 
     python3 scripts/analysis/findings/crashes.py RESULTS_DIR FAULTS_DIR
 
-Writes one row per run and distinct crash to FAULTS_DIR/crashes.csv, or a row without a crash if there is none.
-Crashes with the same top three functions are the same. Reports are kept in FAULTS_DIR/reports, so it can be started again.
+Crashes with the same top three functions count as one. A run without crashes gets a row with an empty crash.
 """
 
 import collections
