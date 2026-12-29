@@ -1,15 +1,18 @@
 """
-Replays the saved crashes of a campaign and writes those that AddressSanitizer reports to FAULTS_DIR/crashes.csv:
+Replays the saved crashes of a campaign and writes those that AddressSanitizer confirms to CRASHES_CSV:
 
-    python3 scripts/analysis/findings/crashes.py RESULTS_DIR FAULTS_DIR
+    python3 scripts/analysis/findings/crashes.py RESULTS_DIR CRASHES_CSV
+    python3 scripts/analysis/findings/crashes.py RESULTS_DIR CRASHES_CSV --run live555-fandango_1 [--report DIR]
 
-Crashes with the same top three functions count as one. A run without crashes gets a row with an empty crash.
+Crashes with the same top three functions count as one. A run without confirmed crashes gets a row with an empty crash.
+Runs that are already in CRASHES_CSV are skipped. With --run, only this run is replayed, and its rows are replaced.
 """
 
+import argparse
 import collections
 import concurrent.futures
 import csv
-import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -22,33 +25,36 @@ SAVED = re.compile(r"[^/]+/(replayable-crashes(?:-trees)?/id:.*)")
 FRAME = re.compile(r"\s*#(\d+) 0x[0-9a-f]+ in ([^\s(]+).*\((/[^()]+)\+0x[0-9a-f]+\)")
 NOT_THE_SERVER = re.compile(r"__|std::|operator$|_start$|(malloc|calloc|realloc|free|abort|raise|ctime|strncpy|"
                             r"v?sn?printf|printf_common)$")
+ARCHIVE = re.compile(r"out-(.+)-(\w+)_(\d+)\.tar\.gz")
+COLUMNS = ("target", "fuzzer", "run", "crash", "count", "example")
 
 
-def replay(archive, reports):
-    """The name and report of each saved crash. The report is empty if AddressSanitizer does not confirm the crash."""
-    target, fuzzer = re.match(r"out-(.+)-(\w+)_", archive.name).groups()
-    image = f"{target}-fandango" if fuzzer == "fandango" else target
+def replay(archive, report_directory):
+    """The rows of a run. Writes the reports of its confirmed crashes to the report directory, if there is one."""
+    target, fuzzer, run = ARCHIVE.fullmatch(archive.name).groups()
     with tarfile.open(archive) as tar:
         files = {match[1]: tar.extractfile(member).read() for member in tar if (match := SAVED.match(member.name))}
-    crashes = {Path(name).name: reports / image / f"{hashlib.sha1(data).hexdigest()}.txt"
-               for name, data in files.items() if name.startswith("replayable-crashes/")}
-    new = {name for name, report in crashes.items() if not report.exists()}
-    if new:
+    reports = {}
+    if any(name.startswith("replayable-crashes/") for name in files):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory, "output")
             output.mkdir()
             output.chmod(0o777)  # the user in the image can be another one
             for name, data in files.items():
-                if Path(name).name.removesuffix(".json.gz") in new:
-                    path = Path(directory, "crashes", name)
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(data)
-            run_in_image(image, target, directory)
-            (reports / image).mkdir(parents=True, exist_ok=True)
-            for name in new:
-                report = output / f"{name}.txt"
-                crashes[name].write_bytes(report.read_bytes() if report.exists() else b"")
-    return {name: (report, report.read_text(errors="replace")) for name, report in sorted(crashes.items())}
+                path = Path(directory, "crashes", name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            run_in_image(f"{target}-fandango" if fuzzer == "fandango" else target, target, directory)
+            reports = {path.name[:-len(".txt")]: path.read_text(errors="replace") for path in sorted(output.iterdir())}
+    if report_directory:
+        report_directory.mkdir(parents=True, exist_ok=True)
+        for name, report in reports.items():
+            (report_directory / f"{name}.txt").write_text(report)
+    crashes = collections.defaultdict(list)
+    for name, report in reports.items():
+        crashes[crash_of(report)].append(name)
+    return [dict(zip(COLUMNS, (target, fuzzer, run, crash, len(names), *names[:1])))
+            for crash, names in sorted(crashes.items()) or [("", [])]]
 
 
 def run_in_image(image, target, directory):
@@ -74,30 +80,60 @@ def crash_of(report):
     return f"{re.search(r'AddressSanitizer: ((attempting )?[^ ]+)', report)[1]} in {' < '.join(functions[:3]) or '?'}"
 
 
+def read(path):
+    """The rows of each run in the file."""
+    runs = collections.defaultdict(list)
+    if path.exists():
+        with path.open(newline="") as file:
+            for row in csv.DictReader(file):
+                runs[row["target"], row["fuzzer"], row["run"]].append(row)
+    return runs
+
+
+def write(path, runs):
+    """Replaces the file in one step, so that it stays complete if the script is stopped."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new = path.with_name(f"{path.name}.new")
+    with new.open("w", newline="") as file:
+        writer = csv.DictWriter(file, COLUMNS, extrasaction="ignore")
+        writer.writeheader()
+        for _, rows in sorted(runs.items(), key=lambda item: (*item[0][:2], int(item[0][2]))):
+            writer.writerows(rows)
+    os.replace(new, path)
+
+
 def main():
-    results, faults = (Path(argument).resolve() for argument in sys.argv[1:])
-    archives = sorted(results.glob("results-*/out-*.tar.gz"))
-    rows, skipped = [], 0
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("results", type=Path)
+    parser.add_argument("crashes", type=Path)
+    parser.add_argument("--run", help="replay only this run, also if it is already in the file")
+    parser.add_argument("--report", type=Path, metavar="DIR", help="write the reports of the run to DIR, needs --run")
+    arguments = parser.parse_args()
+    if arguments.report and not arguments.run:
+        parser.error("--report needs --run")
+    archives = {ARCHIVE.fullmatch(path.name).groups(): path
+                for path in sorted(arguments.results.glob("results-*/out-*.tar.gz"))}
+    runs = read(arguments.crashes)
+    if arguments.run:
+        archives = {run: path for run, path in archives.items() if path.name == f"out-{arguments.run}.tar.gz"}
+        if not archives:
+            parser.error(f"no archive of the run {arguments.run}")
+    else:
+        archives = {run: path for run, path in archives.items() if run not in runs}
+    failed = 0
     with concurrent.futures.ThreadPoolExecutor(4) as executor:
-        replays = [executor.submit(replay, archive, faults / "reports") for archive in archives]
-        for archive, future in zip(archives, replays):
-            target, fuzzer, run = re.match(r"out-(.+)-(\w+)_(\d+)\.", archive.name).groups()
+        replays = {executor.submit(replay, path, arguments.report): run for run, path in archives.items()}
+        for future in concurrent.futures.as_completed(replays):
+            run = replays[future]
             try:
-                crashes = future.result()
+                runs[run] = future.result()
             except (subprocess.CalledProcessError, tarfile.TarError, EOFError) as error:
-                print(f"SKIPPED {archive.name}, run again: {str(error)[-100:]}")
-                skipped += 1
+                print(f"FAILED {archives[run].name}, not in {arguments.crashes.name}: {str(error)[-100:]}")
+                failed += 1
                 continue
-            distinct = collections.defaultdict(list)
-            for name, (report, text) in crashes.items():
-                if "#0 " in text:
-                    distinct[crash_of(text)].append((name, report.relative_to(faults)))
-            rows += [(target, fuzzer, run, crash, len(found), *found[0]) for crash, found in sorted(distinct.items())]
-            rows += [] if distinct else [(target, fuzzer, run, "", 0, "", "")]
-    faults.mkdir(parents=True, exist_ok=True)
-    with (faults / "crashes.csv").open("w", newline="") as file:
-        csv.writer(file).writerows([("target", "fuzzer", "run", "crash", "count", "example", "report"), *rows])
-    sys.exit(f"{skipped} of {len(archives)} archives are missing in crashes.csv" if skipped else 0)
+            write(arguments.crashes, runs)
+            print(f"{archives[run].name}: {sum(bool(row['crash']) for row in runs[run])} different crashes")
+    sys.exit(f"{failed} of {len(archives)} runs failed" if failed else 0)
 
 
 if __name__ == "__main__":
