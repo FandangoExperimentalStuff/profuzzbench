@@ -27,8 +27,9 @@ SERVER_DIRECTORY, SETUP, SERVER = (re.sub("-g?cov", BUILD_SUFFIX, ENV[name]) for
 
 def replay(crashes, attempt):
     """
-    Replays the crashes and writes their reports; returns those without one. Later attempts wait longer and repair the
-    messages of Fandango for the running server. Every second one stops the server right after the last message.
+    Replays the crashes and writes their reports; returns those without one. Sessions of Fandango are played from their
+    trees as recorded, through the parties of the grammar, e.g., with the data connections of FTP. Later attempts wait
+    longer. Every second one stops the server right after the last message.
     """
     shutil.rmtree(REPORTS, ignore_errors=True)
     corpus = REPORTS / "in" / CRASHES.name
@@ -40,7 +41,7 @@ def replay(crashes, attempt):
     options = []
     if TREES.exists():
         shutil.copytree(TREES, corpus.parent / TREES.name)
-        options = ["--spec", str(SPEC)] + ["--dynamic-repair"] * (attempt > 1)
+        options = ["--spec", str(SPEC)]
     options += ["--local-port", ENV["LOCAL_PORT"]] if ENV.get("LOCAL_PORT") else []
     chroots = " ".join(CHROOTED_REPORTS)
     # The n-th start of the server writes the report <n>.<pid>

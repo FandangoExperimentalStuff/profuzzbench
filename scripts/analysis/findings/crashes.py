@@ -26,6 +26,7 @@ FRAME = re.compile(r"\s*#(\d+) 0x[0-9a-f]+ in ([^\s(]+).*\((/[^()]+)\+0x[0-9a-f]
 NOT_THE_SERVER = re.compile(r"__|std::|operator$|_start$|(malloc|calloc|realloc|free|abort|raise|ctime|strncpy|"
                             r"v?sn?printf|printf_common)$")
 ARCHIVE = re.compile(r"out-(.+)-(\w+)_(\d+)\.tar\.gz")
+IMAGE_ENDINGS = {"aflnet": "", "stateafl": "", "chatafl": "", "fandango": "-fandango"}
 COLUMNS = ("target", "fuzzer", "run", "crash", "count", "example")
 
 
@@ -44,7 +45,7 @@ def replay(archive, report_directory):
                 path = Path(directory, "crashes", name)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
-            run_in_image(f"{target}-fandango" if fuzzer == "fandango" else target, target, directory)
+            run_in_image(target + IMAGE_ENDINGS[fuzzer], target, directory)
             reports = {path.name[:-len(".txt")]: path.read_text(errors="replace") for path in sorted(output.iterdir())}
     if report_directory:
         report_directory.mkdir(parents=True, exist_ok=True)
@@ -65,7 +66,8 @@ def run_in_image(image, target, directory):
                f"{directory}/crashes:/opt/crashes:ro", f"{directory}/output:/opt/output"]
     command = "set -a; for file in /opt/subject/{,fan-specs/}*.env; do source $file; done; python3 /opt/replay.py"
     subprocess.run(["docker", "run", "--rm", *(f"--volume={volume}" for volume in volumes), image, "bash", "-c",
-                    command], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    command], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                   errors="replace")
 
 
 def crash_of(report):
@@ -108,6 +110,7 @@ def main():
     parser.add_argument("crashes", type=Path)
     parser.add_argument("--run", help="replay only this run, also if it is already in the file")
     parser.add_argument("--report", type=Path, metavar="DIR", help="write the reports of the run to DIR, needs --run")
+    parser.add_argument("--jobs", type=int, default=4, help="runs that are replayed at the same time (default: 4)")
     arguments = parser.parse_args()
     if arguments.report and not arguments.run:
         parser.error("--report needs --run")
@@ -121,14 +124,15 @@ def main():
     else:
         archives = {run: path for run, path in archives.items() if run not in runs}
     failed = 0
-    with concurrent.futures.ThreadPoolExecutor(4) as executor:
+    with concurrent.futures.ThreadPoolExecutor(arguments.jobs) as executor:
         replays = {executor.submit(replay, path, arguments.report): run for run, path in archives.items()}
         for future in concurrent.futures.as_completed(replays):
             run = replays[future]
             try:
                 runs[run] = future.result()
             except (subprocess.CalledProcessError, tarfile.TarError, EOFError) as error:
-                print(f"FAILED {archives[run].name}, not in {arguments.crashes.name}: {str(error)[-100:]}")
+                message = (getattr(error, "stderr", None) or str(error)).strip()[-300:]
+                print(f"FAILED {archives[run].name}, its rows are unchanged: {message}")
                 failed += 1
                 continue
             write(arguments.crashes, runs)
