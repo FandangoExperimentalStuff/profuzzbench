@@ -1,5 +1,5 @@
 """
-Prints, the coverage table
+Prints the coverage table, and the branches covered in the code of forked-daapd that handles DAAP
 
     python3 scripts/analysis/coverage_table.py RESULTS_DIR [--metric b_abs|l_abs] [--latex]
 """
@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import json
 import pathlib
 import re
 import statistics
@@ -24,6 +25,9 @@ TARGETS = (("forked-daapd", "DAAP", "forked-daapd"), ("dcmtk", "DICOM", "DCMTK")
            ("proftpd", "FTP", "ProFTPD"), ("pure-ftpd", "FTP", "Pure-FTPd"), ("live555", "RTSP", "Live555"),
            ("kamailio", "SIP", "Kamailio"), ("exim", "SMTP", "Exim"), ("openssh", "SSH", "OpenSSH"),
            ("openssl", "TLS", "OpenSSL"))
+# The code of forked-daapd that handles DAAP: the source files with one of these words in their name
+DAAP_TARGET = "forked-daapd"
+DAAP_FILE_WORDS = ("daap", "dmap")
 MISSING = "[--]"
 NOT_REACHED = "--"
 
@@ -99,6 +103,33 @@ def target_cells(results: pathlib.Path, target: str, metric: str) -> tuple[list[
     return [*baseline_finals, final_median(fandango_runs, metric)], time, seeded
 
 
+def daap_branches(archive: pathlib.Path) -> int | None:
+    """The branches the run covered in the DAAP code at its end; None if the archive has no line coverage."""
+    with tarfile.open(archive, "r:gz") as tar:
+        for member in tar:
+            if member.name.count("/") == 1 and member.name.endswith("/cov_over_time_lines.json"):
+                files = json.load(tar.extractfile(member))["files"]
+                return sum(branch["count"] > 0
+                           for file in files if any(word in pathlib.Path(file["file"]).name for word in DAAP_FILE_WORDS)
+                           for line in file["lines"] for branch in line["branches"])
+    return None
+
+
+def daap_medians(results: pathlib.Path) -> list[tuple[str, float | None, int]]:
+    """Per fuzzer: its name, the median of the branches covered in the DAAP code, and the number of runs."""
+    medians = []
+    for fuzzer, _ in (*BASELINES, FANDANGO):
+        counts = []
+        for archive in sorted((results / f"results-{DAAP_TARGET}").glob(f"out-{DAAP_TARGET}-{fuzzer}_[0-9]*.tar.gz")):
+            branches = daap_branches(archive)
+            if branches is None:
+                print(f"skipped {archive}: no cov_over_time_lines.json", file=sys.stderr)
+                continue
+            counts.append(branches)
+        medians.append((fuzzer, statistics.median(counts) if counts else None, len(counts)))
+    return medians
+
+
 def count(value: float | None) -> str:
     return MISSING if value is None else f"{round(value):,}"
 
@@ -145,6 +176,8 @@ def main() -> int:
         print_latex(figures)
     else:
         print_table(figures, arguments.metric)
+    cells = ", ".join(f"{fuzzer} {count(median)} ({runs} runs)" for fuzzer, median, runs in daap_medians(arguments.results))
+    print(f"\n% Median branches covered in the DAAP code of {DAAP_TARGET}: {cells}")
     return 0
 
 
