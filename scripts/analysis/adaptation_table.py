@@ -12,7 +12,7 @@ import pathlib
 import re
 import sys
 
-from coverage_table import print_text
+from coverage_table import print_key_figures, print_text
 
 SUBJECTS = pathlib.Path(__file__).resolve().parents[2] / "subjects"
 # A row of a README's change table: | ID | Kind | Server bug | ...
@@ -71,6 +71,18 @@ def print_latex(protocols: list[str], figures: dict) -> None:
     print("\\end{tabular}")
 
 
+def key_figures(figures: dict) -> dict:
+    """The key figures, by the name of their macro."""
+    corrections = [int(cells["corrections"]) for cells in figures.values()]
+    return {
+        "NumTLSGrammarLines": figures["TLS"]["lines"],
+        "ChangedGrammarLinesPercentDAAP": figures["DAAP"]["changed"],
+        "MaxChangedGrammarLinesPercentExceptDAAP": max((cells["changed"] for protocol, cells in figures.items()
+                                                        if protocol != "DAAP"), key=float),
+        "NumCorrections": sum(corrections),
+        "MaxCorrectionsPerProtocol": max(corrections)}
+
+
 def print_table(protocols: list[str], figures: dict) -> None:
     print_text([["", *protocols], *([("  " if subrow else "") + label,
                                      *(figures[protocol][key] if key else "" for protocol in protocols)]
@@ -79,12 +91,13 @@ def print_table(protocols: list[str], figures: dict) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--latex", action="store_true", help="print the tabular of a LaTeX table")
+    parser.add_argument("--latex", action="store_true", help="print the table and the key figures as LaTeX")
     arguments = parser.parse_args()
     protocols = sorted({path.parts[-3] for path in SUBJECTS.glob("*/*/fan-specs")})
     figures = {protocol: figures_of(protocol) for protocol in protocols}
     if arguments.latex:
         print_latex(protocols, figures)
+        print_key_figures("adaptation_table.py", key_figures(figures))
     else:
         print_table(protocols, figures)
     return 0

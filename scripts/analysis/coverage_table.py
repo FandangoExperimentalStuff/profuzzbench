@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import json
 import pathlib
 import re
 import statistics
@@ -24,6 +25,13 @@ TARGETS = (("forked-daapd", "DAAP", "forked-daapd"), ("dcmtk", "DICOM", "DCMTK")
            ("proftpd", "FTP", "ProFTPD"), ("pure-ftpd", "FTP", "Pure-FTPd"), ("live555", "RTSP", "Live555"),
            ("kamailio", "SIP", "Kamailio"), ("exim", "SMTP", "Exim"), ("openssh", "SSH", "OpenSSH"),
            ("openssl", "TLS", "OpenSSL"))
+# The years of the versions of the targets in the benchmark, in the order of TARGETS
+VERSION_YEARS = (2020, 2020, 2015, 2020, 2021, 2019, 2020, 2019, 2018, 2020, 2017, 2017, 2020)
+# A target whose coverage differs by at most this share from the best baseline counts as similar
+SIMILAR = 0.01
+# The code of forked-daapd that handles DAAP: the source files with one of these words in their name
+DAAP_TARGET = "forked-daapd"
+DAAP_FILE_WORDS = ("daap", "dmap")
 MISSING = "[--]"
 NOT_REACHED = "--"
 NOT_RUN = "n/a"
@@ -102,6 +110,33 @@ def target_figures(results: pathlib.Path, target: str, metric: str) -> tuple[lis
     return [*baseline_finals, final_median(fandango_runs, metric)], hours, seeded
 
 
+def daap_branches(archive: pathlib.Path) -> int | None:
+    """The branches the run covered in the DAAP code at its end; None if the archive has no line coverage."""
+    with tarfile.open(archive, "r:gz") as tar:
+        for member in tar:
+            if member.name.count("/") == 1 and member.name.endswith("/cov_over_time_lines.json"):
+                files = json.load(tar.extractfile(member))["files"]
+                return sum(branch["count"] > 0
+                           for file in files if any(word in pathlib.Path(file["file"]).name for word in DAAP_FILE_WORDS)
+                           for line in file["lines"] for branch in line["branches"])
+    return None
+
+
+def daap_medians(results: pathlib.Path) -> list[float]:
+    """The median of the branches covered in the DAAP code, for each baseline and Fandango."""
+    medians = []
+    for fuzzer, _ in (*BASELINES, FANDANGO):
+        counts = []
+        for archive in sorted((results / f"results-{DAAP_TARGET}").glob(f"out-{DAAP_TARGET}-{fuzzer}_[0-9]*.tar.gz")):
+            branches = daap_branches(archive)
+            if branches is None:
+                print(f"skipped {archive}: no cov_over_time_lines.json", file=sys.stderr)
+                continue
+            counts.append(branches)
+        medians.append(statistics.median(counts))
+    return medians
+
+
 def time_cell(hours: float | None, unit: str = "") -> str:
     if hours is None:
         return MISSING
@@ -133,6 +168,36 @@ def print_latex(figures: dict) -> None:
     print("\\end{tabular}")
 
 
+def key_figures(figures: dict, results: pathlib.Path) -> dict:
+    """The key figures, by the name of their macro."""
+    gains = {target: finals[-1] / max(final for final in finals[:-1] if final is not None) - 1
+             for target, (finals, _, _) in figures.items()}
+    # Only for the targets with higher coverage
+    hours = [figures[target][1] for target, gain in gains.items() if gain > SIMILAR]
+    seed_gains = [seeded / finals[-1] - 1 for target, (finals, _, seeded) in figures.items() if target != DAAP_TARGET]
+    *daap_baselines, daap_fandango = daap_medians(results)
+    chatafl = [fuzzer for fuzzer, _ in BASELINES].index("chatafl")
+    return {
+        "NumProFuzzBenchTargets": len(TARGETS),
+        "YearOldestTargetVersion": min(VERSION_YEARS),
+        "YearNewestTargetVersion": max(VERSION_YEARS),
+        "NumTargetsSupportedByChatAFL": sum(finals[chatafl] is not None for finals, _, _ in figures.values()),
+        "NumTargetsWithHigherCoverage": len(hours),
+        "NumTargetsWithSimilarCoverage": sum(abs(gain) <= SIMILAR for gain in gains.values()),
+        "MaxHoursToReachBestBaseline": f"{max(hours):.1f}",
+        "NumTargetsReachingBestBaselineInFirstHour": sum(hour <= 1 for hour in hours),
+        "MaxDAAPBranchesCoveredByBaselines": count(max(daap_baselines)),
+        "NumDAAPBranchesCoveredByFANDANGO": count(daap_fandango),
+        "MaxCoverageGainBySeedsPercent": f"{100 * max(seed_gains):.1f}"}
+
+
+def print_key_figures(script: str, values: dict) -> None:
+    """Prints the key figures as LaTeX macros."""
+    print(f"\n% Key figures from {script}")
+    for name, value in values.items():
+        print(f"\\newcommand{{\\{name}}}{{{value}\\xspace}}")
+
+
 def print_table(figures: dict, metric: str) -> None:
     lines = [["Protocol", "Target", *(fuzzer for fuzzer, _ in (*BASELINES, FANDANGO)), "Time [h]", "fandango + seeds"]]
     for target, protocol, name in TARGETS:
@@ -147,11 +212,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("results", type=pathlib.Path)
     parser.add_argument("--metric", default="b_abs", choices=("b_abs", "l_abs"), help="branches (default) or lines")
-    parser.add_argument("--latex", action="store_true", help="print the tabular of a LaTeX table")
+    parser.add_argument("--latex", action="store_true", help="print the table and the key figures as LaTeX")
     arguments = parser.parse_args()
     figures = {target: target_figures(arguments.results, target, arguments.metric) for target, _, _ in TARGETS}
     if arguments.latex:
         print_latex(figures)
+        print_key_figures("coverage_table.py", key_figures(figures, arguments.results))
     else:
         print_table(figures, arguments.metric)
     return 0
