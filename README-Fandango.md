@@ -35,6 +35,7 @@ Every target has a `fan-specs/` directory and an entry `OPTS[<target>,fandango]`
 
 These scripts evaluate the results of campaigns and the specifications:
 - [remeasure_campaign.py](scripts/analysis/coverage/remeasure_campaign.py) `INPUT OUTPUT` measures the coverage of every result archive of a campaign again with `measure-queue-coverage`, in the image of its fuzzer, and writes the archives with the new coverage files to `OUTPUT`. `--cores` and `--sibling-offset` must match the CPUs of the machine (one replay per core, never core 0).
+- [check_runs.py](scripts/analysis/check_runs.py) `RESULTS_DIR` checks that all runs of a campaign fuzzed for 24 h. It prints the number of runs per target and fuzzer and lists the runs that are too short.
 - [coverage_table.py](scripts/analysis/coverage_table.py) `RESULTS_DIR [--latex]` prints the coverage per target and fuzzer, the time Fandango needed to reach the best baseline, and Fandango's coverage with seeds.
 - [adaptation_table.py](scripts/analysis/adaptation_table.py) `[--latex]` prints the size of each grammar, the lines its adaptation changed, and its corrections and tolerances. With `--latex`, this script and `coverage_table.py` print the table and its key figures as LaTeX.
 
