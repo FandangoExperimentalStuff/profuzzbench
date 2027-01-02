@@ -10,6 +10,7 @@ import argparse
 import csv
 import io
 import json
+import math
 import pathlib
 import re
 import statistics
@@ -29,6 +30,8 @@ TARGETS = (("forked-daapd", "DAAP", "forked-daapd"), ("dcmtk", "DICOM", "DCMTK")
 VERSION_YEARS = (2020, 2020, 2015, 2020, 2021, 2019, 2020, 2019, 2018, 2020, 2017, 2017, 2020)
 # A target whose coverage differs by at most this share from the best baseline counts as similar
 SIMILAR = 0.01
+# A difference between Fandango and the best baseline is significant below this p-value
+SIGNIFICANT = 0.05
 # The code of forked-daapd that handles DAAP: the source files with one of these words in their name
 DAAP_TARGET = "forked-daapd"
 DAAP_FILE_WORDS = ("daap", "dmap")
@@ -92,14 +95,41 @@ def final_median(runs: list[tuple[list[dict], int]], metric: str) -> float | Non
     return statistics.median(int(rows[-1][metric]) for rows, _ in runs)
 
 
-def target_figures(results: pathlib.Path, target: str, metric: str) -> tuple[list, float | None, float | None]:
+def mann_whitney_p(first: list[int], second: list[int]) -> float:
+    """The p-value of the two-sided exact Mann-Whitney U test, with the mean rank for ties."""
+    values = sorted(first + second)
+    # Twice the mean rank of every value, so that the rank sums are integers
+    ranks = [2 * values.index(value) + values.count(value) + 1 for value in first + second]
+    # How many selections of a number of runs have a rank sum: {(number of runs, rank sum): selections}
+    selections = {(0, 0): 1}
+    for rank in ranks:
+        for (size, rank_sum), number in list(selections.items()):
+            key = (size + 1, rank_sum + rank)
+            selections[key] = selections.get(key, 0) + number
+    expected = len(first) * (len(ranks) + 1)
+    difference = abs(sum(ranks[:len(first)]) - expected)
+    extreme = sum(number for (size, rank_sum), number in selections.items()
+                  if size == len(first) and abs(rank_sum - expected) >= difference)
+    return extreme / math.comb(len(ranks), len(first))
+
+
+def p_value(fandango_runs: list, baselines: list[list], metric: str) -> float | None:
+    """The p-value of the difference in final coverage between Fandango and the baseline with the highest median."""
+    baselines = [runs for runs in baselines if runs]
+    if not fandango_runs or not baselines:
+        return None
+    best = max(baselines, key=lambda runs: final_median(runs, metric))
+    return mann_whitney_p(*([int(rows[-1][metric]) for rows, _ in runs] for runs in (fandango_runs, best)))
+
+
+def target_figures(results: pathlib.Path, target: str, metric: str) -> tuple:
     """
     The final coverage of the baselines and Fandango, the hours Fandango needed to reach the best baseline (infinity if
-    it never did), and the final coverage with the seeds.
+    it never did), the final coverage with the seeds, and the p-value of the difference to the best baseline.
     """
     fandango_runs = runs_of(results, target, FANDANGO[0], "cov_over_time.csv")
-    baseline_finals = [final_median(runs_of(results, target, fuzzer, "cov_over_time.csv"), metric)
-                       for fuzzer, _ in BASELINES]
+    baselines = [runs_of(results, target, fuzzer, "cov_over_time.csv") for fuzzer, _ in BASELINES]
+    baseline_finals = [final_median(runs, metric) for runs in baselines]
     reached = [final for final in baseline_finals if final is not None]
     if not fandango_runs or not reached:
         hours = None
@@ -107,7 +137,8 @@ def target_figures(results: pathlib.Path, target: str, metric: str) -> tuple[lis
         hours = statistics.median(minutes_to_reach(rows, start, metric, max(reached))
                                   for rows, start in fandango_runs) / 60
     seeded = final_median(runs_of(results, target, FANDANGO[0], "cov_over_time_with_seeds.csv"), metric)
-    return [*baseline_finals, final_median(fandango_runs, metric)], hours, seeded
+    return ([*baseline_finals, final_median(fandango_runs, metric)], hours, seeded,
+            p_value(fandango_runs, baselines, metric))
 
 
 def daap_branches(archive: pathlib.Path) -> int | None:
@@ -161,7 +192,7 @@ def print_latex(figures: dict) -> None:
     header.append(f"\\rule[-2ex]{{0pt}}{{5.2ex}}$\\vcenter{{\\hbox{{\\shortstack[r]{{\\textbf{{{FANDANGO[1]}}}\\\\\\textbf{{+ Seeds}}}}}}}}$")
     print("  \\rowcolor{orange!50} " + " & ".join(header) + " \\\\")
     for target, protocol, name in TARGETS:
-        finals, hours, seeded = figures[target]
+        finals, hours, seeded, _ = figures[target]
         cells = [f"\\{protocol}", name, *coverage_cells(finals, lambda text: f"\\textbf{{{text}}}"),
                  time_cell(hours, "\\,h"), count(seeded)]
         print("  " + " & ".join(cells) + " \\\\")
@@ -171,18 +202,19 @@ def print_latex(figures: dict) -> None:
 def key_figures(figures: dict, results: pathlib.Path) -> dict:
     """The key figures, by the name of their macro."""
     gains = {target: finals[-1] / max(final for final in finals[:-1] if final is not None) - 1
-             for target, (finals, _, _) in figures.items()}
-    # Only for the targets with higher coverage
-    hours = [figures[target][1] for target, gain in gains.items() if gain > SIMILAR]
-    seed_gains = [seeded / finals[-1] - 1 for target, (finals, _, seeded) in figures.items() if target != DAAP_TARGET]
+             for target, (finals, *_) in figures.items()}
+    higher = [figures[target] for target, gain in gains.items() if gain > SIMILAR]
+    hours = [hours for _, hours, _, _ in higher]
+    seed_gains = [seeded / finals[-1] - 1 for target, (finals, _, seeded, _) in figures.items() if target != DAAP_TARGET]
     *daap_baselines, daap_fandango = daap_medians(results)
     chatafl = [fuzzer for fuzzer, _ in BASELINES].index("chatafl")
     return {
         "NumProFuzzBenchTargets": len(TARGETS),
         "YearOldestTargetVersion": min(VERSION_YEARS),
         "YearNewestTargetVersion": max(VERSION_YEARS),
-        "NumTargetsSupportedByChatAFL": sum(finals[chatafl] is not None for finals, _, _ in figures.values()),
-        "NumTargetsWithHigherCoverage": len(hours),
+        "NumTargetsSupportedByChatAFL": sum(finals[chatafl] is not None for finals, *_ in figures.values()),
+        "NumTargetsWithHigherCoverage": len(higher),
+        "NumTargetsWithSignificantlyHigherCoverage": sum(p < SIGNIFICANT for *_, p in higher),
         "NumTargetsWithSimilarCoverage": sum(abs(gain) <= SIMILAR for gain in gains.values()),
         "MaxHoursToReachBestBaseline": f"{max(hours):.1f}",
         "NumTargetsReachingBestBaselineInFirstHour": sum(hour <= 1 for hour in hours),
@@ -199,12 +231,14 @@ def print_key_figures(script: str, values: dict) -> None:
 
 
 def print_table(figures: dict, metric: str) -> None:
-    lines = [["Protocol", "Target", *(fuzzer for fuzzer, _ in (*BASELINES, FANDANGO)), "Time [h]", "fandango + seeds"]]
+    lines = [["Protocol", "Target", *(fuzzer for fuzzer, _ in (*BASELINES, FANDANGO)), "Time [h]", "fandango + seeds",
+              "p-value"]]
     for target, protocol, name in TARGETS:
-        finals, hours, seeded = figures[target]
+        finals, hours, seeded, p = figures[target]
         lines.append([protocol, name, *coverage_cells(finals, lambda text: f"{text}*"), time_cell(hours),
-                      count(seeded)])
-    print(f"Median final coverage ({metric}); *: highest without the seeds\n")
+                      count(seeded), MISSING if p is None else f"{p:.4f}"])
+    print(f"Median final coverage ({metric}); *: highest without the seeds; p-value: Fandango and the best "
+          "baseline (Mann-Whitney U test)\n")
     print_text(lines)
 
 

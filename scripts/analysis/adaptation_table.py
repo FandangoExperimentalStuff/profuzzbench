@@ -80,7 +80,8 @@ def key_figures(figures: dict) -> dict:
         "MaxChangedGrammarLinesPercentExceptDAAP": max((cells["changed"] for protocol, cells in figures.items()
                                                         if protocol != "DAAP"), key=float),
         "NumCorrections": sum(corrections),
-        "MaxCorrectionsPerProtocol": max(corrections)}
+        "MaxCorrectionsPerProtocol": max(corrections),
+        "NumAdaptationCauses": sum(corrections) + sum(int(cells["deviation"]) for cells in figures.values())}
 
 
 def print_table(protocols: list[str], figures: dict) -> None:
